@@ -9,7 +9,6 @@ import {
 } from "@/lib/onboarding";
 
 const ALLOWED_EMAIL_DOMAIN = "@ontariotechu.net";
-// im
 
 const CSP_SHARED_DIRECTIVES = [
   "object-src 'none'",
@@ -21,7 +20,9 @@ const CSP_SHARED_DIRECTIVES = [
   "font-src 'self' data:",
   "style-src 'self' 'unsafe-inline'",
   "frame-src https://accounts.google.com",
-  "upgrade-insecure-requests",
+  ...(process.env.NODE_ENV === "production"
+    ? ["upgrade-insecure-requests"]
+    : []),
 ];
 
 // Enforced CSP deliberately omits `default-src` and `script-src` so Next.js
