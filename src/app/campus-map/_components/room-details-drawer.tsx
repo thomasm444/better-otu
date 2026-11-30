@@ -41,8 +41,8 @@ interface RoomDetailsDrawerProps {
 }
 
 const DAY_START_MIN = 480; // 8:00 AM
-const DAY_END_MIN = 1320; // 10:00 PM
-const DAY_SPAN_MIN = DAY_END_MIN - DAY_START_MIN;
+const DAY_END_MIN = 1320; // 10:00 PM (regular classrooms)
+const LIBRARY_DAY_END_MIN = 1410; // 11:30 PM (library study rooms)
 
 function getEventBadgeStyles(type: ScheduleInterval["type"]): {
   bar: string;
@@ -159,14 +159,17 @@ export function RoomDetailsDrawer({
         selectedIsoDate > weekData.libraryWindowEnd),
   );
 
-  // Selected window marker percentages on the 8 AM - 10 PM bar
+  const dayEndMin = p.isLibraryRoom ? LIBRARY_DAY_END_MIN : DAY_END_MIN;
+  const daySpanMin = dayEndMin - DAY_START_MIN;
+
+  // Selected window marker percentages on the 8 AM - 10 PM (or 11:30 PM for library) bar
   const windowLeftPct = Math.max(
     0,
-    Math.min(100, ((currentSlotStart - DAY_START_MIN) / DAY_SPAN_MIN) * 100),
+    Math.min(100, ((currentSlotStart - DAY_START_MIN) / daySpanMin) * 100),
   );
   const windowWidthPct = Math.max(
     1.5,
-    Math.min(100 - windowLeftPct, (currentDuration / DAY_SPAN_MIN) * 100),
+    Math.min(100 - windowLeftPct, (currentDuration / daySpanMin) * 100),
   );
 
   const activeBookingUuid = p.isBuildingContainer
@@ -578,16 +581,16 @@ export function RoomDetailsDrawer({
             </span>
           </div>
 
-          {/* Compact 8 AM - 10 PM Day Bar */}
+          {/* Compact 8 AM - 10 PM (or 11:30 PM for library) Day Bar */}
           {status.isScheduled && (
             <div className="mb-3 rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-zinc-800 dark:bg-zinc-800/50">
               <div className="relative h-5 w-full overflow-hidden rounded bg-emerald-100/80 dark:bg-emerald-950/40">
                 {todayIntervals.map((ev, idx) => {
                   const clampedStart = Math.max(DAY_START_MIN, ev.start);
-                  const clampedEnd = Math.min(DAY_END_MIN, ev.end);
+                  const clampedEnd = Math.min(dayEndMin, ev.end);
                   if (clampedEnd <= clampedStart) return null;
-                  const left = ((clampedStart - DAY_START_MIN) / DAY_SPAN_MIN) * 100;
-                  const width = ((clampedEnd - clampedStart) / DAY_SPAN_MIN) * 100;
+                  const left = ((clampedStart - DAY_START_MIN) / daySpanMin) * 100;
+                  const width = ((clampedEnd - clampedStart) / daySpanMin) * 100;
                   const evStyles = getEventBadgeStyles(ev.type);
                   return (
                     <div
@@ -613,7 +616,7 @@ export function RoomDetailsDrawer({
                 <span>12 PM</span>
                 <span>4 PM</span>
                 <span>8 PM</span>
-                <span>10 PM</span>
+                <span>{p.isLibraryRoom ? "11:30 PM" : "10 PM"}</span>
               </div>
             </div>
           )}

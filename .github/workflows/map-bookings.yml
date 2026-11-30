@@ -1,5 +1,8 @@
 name: Map Bookings
 
+permissions:
+  contents: read
+
 on:
   schedule:
     # Every 30 minutes during daytime (~7am-11pm EST / 8am-12am EDT)

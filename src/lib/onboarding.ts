@@ -71,17 +71,23 @@ export function hasResolvedOnboarding(
 }
 
 export function getSafeNextPath(rawNext: string | null | undefined): string {
+  if (!rawNext || /[\\\u0000-\u001F\u007F]/.test(rawNext)) return "/";
+  if (!rawNext.startsWith("/") || rawNext.startsWith("//")) return "/";
   if (
-    !rawNext ||
-    !rawNext.startsWith("/") ||
-    rawNext.startsWith("//") ||
     rawNext === "/login" ||
     rawNext.startsWith("/login?") ||
     rawNext.startsWith("/onboarding")
   ) {
     return "/";
   }
-  return rawNext;
+  const base = "https://app.invalid";
+  try {
+    const url = new URL(rawNext, base);
+    if (url.origin !== base) return "/";
+    return url.pathname + url.search + url.hash;
+  } catch {
+    return "/";
+  }
 }
 
 export function buildOnboardingCookieOptions() {

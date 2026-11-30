@@ -21,15 +21,19 @@ export function CalendarExportModal({
 }: CalendarExportModalProps) {
   const [copied, setCopied] = useState(false);
   const [feedToken, setFeedToken] = useState<string | null>(null);
+  const [feedExpiresAt, setFeedExpiresAt] = useState<number | null>(null);
 
   useEffect(() => {
     if (!isOpen || !userId) return;
     let cancelled = false;
     fetch("/api/course-schedules/calendar/token")
       .then((res) => (res.ok ? res.json() : null))
-      .then((data: { token?: string } | null) => {
+      .then((data: { token?: string; expiresAt?: number } | null) => {
         if (!cancelled && data?.token) {
           setFeedToken(data.token);
+          setFeedExpiresAt(
+            typeof data.expiresAt === "number" ? data.expiresAt : null,
+          );
         }
       })
       .catch(() => {
@@ -39,6 +43,15 @@ export function CalendarExportModal({
       cancelled = true;
     };
   }, [isOpen, userId]);
+
+  const expiryLabel = useMemo(() => {
+    if (!feedExpiresAt) return null;
+    return new Intl.DateTimeFormat("en-CA", {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+    }).format(new Date(feedExpiresAt * 1000));
+  }, [feedExpiresAt]);
 
   const origin =
     typeof window !== "undefined" ? window.location.origin : "";
@@ -163,6 +176,16 @@ export function CalendarExportModal({
                 {copied ? "Copied" : "Copy link"}
               </button>
             </div>
+            {userId && expiryLabel && (
+              <p className="mt-1.5 text-[11px] text-ink-muted">
+                This subscription link expires on{" "}
+                <span className="font-medium text-ink-secondary">
+                  {expiryLabel}
+                </span>
+                . When it expires, generate a new link here and re-add the
+                subscription in your calendar app.
+              </p>
+            )}
           </div>
 
           {/* One-Click Actions */}

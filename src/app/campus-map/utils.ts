@@ -259,7 +259,7 @@ export function getLiveTorontoMapState(now: Date = new Date()): {
 
   const weekStart = clampWeekStart(date);
   const dayIndex = getDayOfWeekMon1(date);
-  const slotStart = Math.max(480, Math.min(minutes, 1290));
+  const slotStart = Math.max(480, Math.min(minutes, 1380));
   return { weekStart, dayIndex, date, slotStart };
 }
 
@@ -293,6 +293,7 @@ export function escapeHtml(raw: string): string {
 export function assignOverlapLanes(
   day: number,
   events: ScheduleInterval[],
+  dayEndMin: number = 1320,
 ): PositionedEvent[] {
   const filtered = events
     .filter(
@@ -300,7 +301,7 @@ export function assignOverlapLanes(
         Number.isFinite(ev.start) &&
         Number.isFinite(ev.end) &&
         ev.end > 480 &&
-        ev.start < 1320,
+        ev.start < dayEndMin,
     )
     .sort((a, b) => a.start - b.start || a.end - b.end);
 
@@ -385,7 +386,7 @@ export function parseTimeInputToMinutes(val: string): number | null {
   const h = Number(match[1]);
   const m = Number(match[2]);
   if (!Number.isInteger(h) || !Number.isInteger(m) || h > 23 || m > 59) return null;
-  return Math.max(480, Math.min(1290, h * 60 + m));
+  return Math.max(480, Math.min(1380, h * 60 + m));
 }
 
 export function getContainerColor(ratio: number): string {

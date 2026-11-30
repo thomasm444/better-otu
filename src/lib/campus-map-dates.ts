@@ -185,7 +185,7 @@ export function getDefaultCampusMapState(now: Date = new Date()): {
   const weekStart = clampWeekStart(date);
   const dayIndex = getDayOfWeekMon1(date);
   const rounded = Math.floor(minutes / 30) * 30;
-  const slotStart = Math.max(480, Math.min(rounded, 1290));
+  const slotStart = Math.max(480, Math.min(rounded, 1380));
   return { weekStart, dayIndex, date, slotStart };
 }
 

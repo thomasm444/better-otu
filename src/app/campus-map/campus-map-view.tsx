@@ -440,7 +440,7 @@ export function CampusMapView() {
       if (parsedTime === null && /^\d+$/.test(rawTime)) {
         const mins = Number(rawTime);
         if (Number.isFinite(mins) && mins >= 0 && mins <= 1439) {
-          parsedTime = Math.max(480, Math.min(1290, Math.round(mins)));
+          parsedTime = Math.max(480, Math.min(1380, Math.round(mins)));
         }
       }
     }
@@ -1249,18 +1249,24 @@ export function CampusMapView() {
   // Highlight selected polygon smoothly without rebuilding the entire GeoJSON layer
   useEffect(() => {
     selectedFeatureIdRef.current = selectedFeature?.id ?? null;
+    const map = mapInstanceRef.current;
 
     const prevId = prevSelectedIdRef.current;
     if (prevId && prevId !== selectedFeature?.id) {
       const prevLayer = featureLayerMapRef.current.get(prevId);
-      if (prevLayer && geojsonLayerRef.current) {
+      if (
+        prevLayer &&
+        geojsonLayerRef.current &&
+        map?.hasLayer(prevLayer) &&
+        geojsonLayerRef.current.hasLayer(prevLayer)
+      ) {
         geojsonLayerRef.current.resetStyle(prevLayer);
       }
     }
 
     if (selectedFeature?.id) {
       const nextLayer = featureLayerMapRef.current.get(selectedFeature.id);
-      if (nextLayer) {
+      if (nextLayer && map?.hasLayer(nextLayer)) {
         nextLayer.setStyle(SELECTED_POLYGON_STYLE);
         nextLayer.bringToFront();
       }
@@ -1497,6 +1503,11 @@ export function CampusMapView() {
     return buildWeekDays(modalEffectiveWeekStart);
   }, [modalActiveWeekData, modalEffectiveWeekStart]);
 
+  const isModalLibrary = Boolean(activeModalFeature?.properties.isLibraryRoom);
+  const modalDayEndMin = isModalLibrary ? 1410 : 1320; // 11:30 PM for library, 10:00 PM otherwise
+  const modalDaySpanMin = modalDayEndMin - 480; // 930 min (15.5h) vs 840 min (14h)
+  const modalFullHours = isModalLibrary ? 15 : 14; // 8 AM..10 PM (15h) + 11:00–11:30 PM half-hour for library
+
   const modalCalendarEvents = useMemo(() => {
     if (!activeModalFeature || !modalActiveWeekData) return [];
     const p = activeModalFeature.properties;
@@ -1510,10 +1521,10 @@ export function CampusMapView() {
       } else if (p.externalId) {
         dayList = modalActiveWeekData.schedules?.[p.externalId]?.[dayKey] || [];
       }
-      events.push(...assignOverlapLanes(day, dayList));
+      events.push(...assignOverlapLanes(day, dayList, modalDayEndMin));
     }
     return events;
-  }, [activeModalFeature, activeModalSubRoom, modalActiveWeekData]);
+  }, [activeModalFeature, activeModalSubRoom, modalActiveWeekData, modalDayEndMin]);
 
   const isModalLibraryOutsideWindow = Boolean(
     activeModalFeature?.properties.isLibraryRoom &&
@@ -2402,17 +2413,21 @@ export function CampusMapView() {
                 </div>
 
                 {/* Calendar Body */}
-                <div className="relative grid min-h-0 flex-1 grid-cols-[38px_repeat(7,minmax(0,1fr))] lg:h-[728px] lg:flex-none lg:grid-cols-8">
+                <div
+                  className={`relative grid min-h-0 flex-1 grid-cols-[38px_repeat(7,minmax(0,1fr))] lg:flex-none lg:grid-cols-8 ${
+                    isModalLibrary ? "lg:h-[806px]" : "lg:h-[728px]"
+                  }`}
+                >
                   {/* Time Labels Column */}
                   <div className="sticky left-0 z-10 flex h-full flex-col border-r border-slate-200 bg-white lg:static lg:block dark:border-zinc-800 dark:bg-zinc-900">
-                    {Array.from({ length: 14 }).map((_, i) => {
+                    {Array.from({ length: modalFullHours }).map((_, i) => {
                       const hourMin = 480 + i * 60;
                       const h24 = 8 + i;
                       const compactHour = `${h24 % 12 || 12}${h24 >= 12 ? "p" : "a"}`;
                       return (
                         <div
                           key={i}
-                          className="flex-1 border-b border-slate-100 pr-1 pt-0.5 text-right text-[9px] font-medium leading-none text-slate-600 lg:h-[52px] lg:flex-none lg:pr-2 lg:pt-0 lg:text-[11px] lg:leading-normal dark:border-zinc-800/80 dark:text-zinc-400"
+                          className="flex-[2] border-b border-slate-100 pr-1 pt-0.5 text-right text-[9px] font-medium leading-none text-slate-600 lg:h-[52px] lg:flex-none lg:pr-2 lg:pt-0 lg:text-[11px] lg:leading-normal dark:border-zinc-800/80 dark:text-zinc-400"
                         >
                           <span className="lg:hidden">{compactHour}</span>
                           <span className="hidden lg:inline">
@@ -2421,6 +2436,12 @@ export function CampusMapView() {
                         </div>
                       );
                     })}
+                    {isModalLibrary && (
+                      <div className="flex-[1] border-b border-slate-100 pr-1 pt-0.5 text-right text-[9px] font-medium leading-none text-slate-600 lg:h-[26px] lg:flex-none lg:pr-2 lg:pt-0 lg:text-[11px] lg:leading-normal dark:border-zinc-800/80 dark:text-zinc-400">
+                        <span className="lg:hidden">11p</span>
+                        <span className="hidden lg:inline">11:00 PM</span>
+                      </div>
+                    )}
                   </div>
 
                   {/* 7 Day Columns with Events */}
@@ -2442,21 +2463,24 @@ export function CampusMapView() {
                         }`}
                       >
                         {/* Hour background guide lines */}
-                        {Array.from({ length: 14 }).map((_, i) => (
+                        {Array.from({ length: modalFullHours }).map((_, i) => (
                           <div
                             key={i}
-                            className="flex-1 border-b border-slate-100 lg:h-[52px] lg:flex-none dark:border-zinc-800/60"
+                            className="flex-[2] border-b border-slate-100 lg:h-[52px] lg:flex-none dark:border-zinc-800/60"
                           />
                         ))}
+                        {isModalLibrary && (
+                          <div className="flex-[1] border-b border-slate-100 lg:h-[26px] lg:flex-none dark:border-zinc-800/60" />
+                        )}
 
                         {/* Event blocks */}
                         {dayEvents.map((ev, idx) => {
                           const visibleStart = Math.max(480, ev.start);
-                          const visibleEnd = Math.min(1320, ev.end);
-                          const topPct = ((visibleStart - 480) / 840) * 100;
+                          const visibleEnd = Math.min(modalDayEndMin, ev.end);
+                          const topPct = ((visibleStart - 480) / modalDaySpanMin) * 100;
                           const heightPct = Math.max(
                             3.3,
-                            ((visibleEnd - visibleStart) / 840) * 100,
+                            ((visibleEnd - visibleStart) / modalDaySpanMin) * 100,
                           );
                           const isActiveNow =
                             isToday &&

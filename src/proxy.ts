@@ -10,11 +10,44 @@ import {
 
 const ALLOWED_EMAIL_DOMAIN = "@ontariotechu.net";
 
+const CSP_SHARED_DIRECTIVES = [
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+  "img-src 'self' data: blob: https://*.gstatic.com https://*.googleusercontent.com https://pbs.twimg.com https://shared.ontariotechu.ca https://tile.openstreetmap.org https://server.arcgisonline.com",
+  "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.github.com",
+  "font-src 'self' data:",
+  "style-src 'self' 'unsafe-inline'",
+  "frame-src https://accounts.google.com",
+  "upgrade-insecure-requests",
+];
+
+// Enforced CSP deliberately omits `default-src` and `script-src` so Next.js
+// inline bootstrap/RSC scripts continue to work with `cacheComponents` /
+// `'use cache'`, while locking down framing, objects, forms, images, and APIs.
+const CSP_ENFORCED = CSP_SHARED_DIRECTIVES.join("; ");
+
+// Report-Only CSP adds `default-src` and `script-src` so inline/eval script
+// violations remain visible while evaluating nonce support.
+const CSP_REPORT_ONLY = [
+  "default-src 'self'",
+  "script-src 'self' https://accounts.google.com https://www.gstatic.com",
+  ...CSP_SHARED_DIRECTIVES,
+].join("; ");
+
+function withCspHeaders(res: NextResponse): NextResponse {
+  res.headers.set("Content-Security-Policy", CSP_ENFORCED);
+  res.headers.set("Content-Security-Policy-Report-Only", CSP_REPORT_ONLY);
+  return res;
+}
+
 function isPublicAuthPath(pathname: string): boolean {
   return (
     pathname === "/login" ||
     pathname === "/privacy-policy" ||
-    pathname.startsWith("/auth/")
+    pathname.startsWith("/auth/") ||
+    pathname.startsWith("/api/auth/")
   );
 }
 
@@ -37,7 +70,7 @@ function redirectWithCookies(
   sourceResponse.cookies.getAll().forEach((cookie) => {
     redirectResponse.cookies.set(cookie);
   });
-  return redirectResponse;
+  return withCspHeaders(redirectResponse);
 }
 
 /**
@@ -48,10 +81,13 @@ function redirectWithCookies(
 export default async function proxy(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
 
-  // Static campus map geometry is public, non-sensitive data; bypass auth
-  // proxy so Vercel's Edge CDN and browsers can cache the GeoJSON cleanly.
+  // INTENTIONALLY PUBLIC & UNAUTHENTICATED: Static campus floorplan GeoJSON
+  // contains no user or private data and is also published directly at
+  // `/data/campus-map.json` (rewritten at `/api/geodata/campus-map`). Bypass
+  // the auth gate here so Vercel's Edge CDN and browsers can cache it cleanly;
+  // do not gate this dataset behind auth or assume it is private.
   if (pathname === "/api/campus-map") {
-    return NextResponse.next();
+    return withCspHeaders(NextResponse.next());
   }
 
   let response = NextResponse.next({ request });
@@ -60,6 +96,11 @@ export default async function proxy(request: NextRequest) {
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
+      cookieOptions: {
+        path: "/",
+        sameSite: "lax",
+        secure: process.env.NODE_ENV === "production",
+      },
       cookies: {
         getAll: () => request.cookies.getAll(),
         setAll: (cookiesToSet, headers) => {
@@ -97,19 +138,27 @@ export default async function proxy(request: NextRequest) {
 
   if (!isAuthorizedUser) {
     if (isPublicAuthPath(pathname)) {
-      return response;
+      return withCspHeaders(response);
     }
 
     // Allow external calendar apps (Google Calendar / Apple iCal) to poll the
     // HMAC-signed .ics feed without session cookies.
     if (pathname === "/api/course-schedules/calendar") {
-      return response;
+      return withCspHeaders(response);
     }
 
     if (pathname.startsWith("/api/")) {
-      return NextResponse.json(
-        { error: "Authentication required." },
-        { status: 401 },
+      return withCspHeaders(
+        NextResponse.json(
+          { error: "Authentication required." },
+          {
+            status: 401,
+            headers: {
+              "Cache-Control": "private, no-store",
+              Vary: "Cookie",
+            },
+          },
+        ),
       );
     }
 
@@ -120,7 +169,7 @@ export default async function proxy(request: NextRequest) {
       loginUrl.searchParams.set("next", `${pathname}${search}`);
     }
 
-    return NextResponse.redirect(loginUrl);
+    return withCspHeaders(NextResponse.redirect(loginUrl));
   }
 
   // Signed-in users visiting /login are redirected to their destination or home.
@@ -147,7 +196,7 @@ export default async function proxy(request: NextRequest) {
       .maybeSingle();
 
     if (profileError) {
-      return response;
+      return withCspHeaders(response);
     }
 
     if (hasResolvedOnboarding(profile)) {
@@ -156,7 +205,7 @@ export default async function proxy(request: NextRequest) {
         userId!,
         buildOnboardingCookieOptions(),
       );
-      return response;
+      return withCspHeaders(response);
     }
 
     const onboardingUrl = request.nextUrl.clone();
@@ -168,7 +217,7 @@ export default async function proxy(request: NextRequest) {
     return redirectWithCookies(onboardingUrl, response);
   }
 
-  return response;
+  return withCspHeaders(response);
 }
 
 export const config = {

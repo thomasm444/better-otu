@@ -21,6 +21,35 @@ import {
 } from "../utils";
 
 const DURATION_OPTIONS = [30, 60, 120, 180] as const;
+const SLIDER_MIN_MINUTES = 480; // 8:00 AM
+const SLIDER_MAX_MINUTES = 1380; // 11:00 PM (last 30-min slot: 11:00 PM - 11:30 PM)
+const SLIDER_SPAN_MINUTES = SLIDER_MAX_MINUTES - SLIDER_MIN_MINUTES; // 900 min = 15h
+
+/**
+ * Evenly spaced 3-hour labels positioned at their exact offset along the
+ * 8:00 AM – 11:00 PM (15-hour) range: 0%, 20%, 40%, 60%, 80%, 100%.
+ */
+const SLIDER_LABELS: ReadonlyArray<{
+  minutes: number;
+  label: string;
+  align: "start" | "center" | "end";
+}> = [
+  { minutes: 480, label: "8 AM", align: "start" },
+  { minutes: 660, label: "11 AM", align: "center" },
+  { minutes: 840, label: "2 PM", align: "center" },
+  { minutes: 1020, label: "5 PM", align: "center" },
+  { minutes: 1200, label: "8 PM", align: "center" },
+  { minutes: 1380, label: "11 PM", align: "end" },
+];
+
+/** Ruler tick marks every 30 minutes from 8:00 AM to 11:00 PM (hours taller). */
+const SLIDER_RULER_MARKS: ReadonlyArray<{
+  minutes: number;
+  isHour: boolean;
+}> = Array.from({ length: SLIDER_SPAN_MINUTES / 30 + 1 }, (_, i) => {
+  const minutes = SLIDER_MIN_MINUTES + i * 30;
+  return { minutes, isHour: minutes % 60 === 0 };
+});
 const WEEKDAY_HEADERS = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] as const;
 const MONTH_NAMES = [
   "January",
@@ -121,6 +150,7 @@ export function TimeScrubber({
   onSetNow,
 }: TimeScrubberProps) {
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
+  const [isScrubbing, setIsScrubbing] = useState(false);
   const [viewYearMonth, setViewYearMonth] = useState<YearMonth>(() =>
     parseYearMonth(selectedIsoDate),
   );
@@ -131,6 +161,21 @@ export function TimeScrubber({
   useEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
+
+  useEffect(() => {
+    if (!isScrubbing) return;
+    const stopScrubbing = () => setIsScrubbing(false);
+    window.addEventListener("pointerup", stopScrubbing);
+    window.addEventListener("pointercancel", stopScrubbing);
+    window.addEventListener("blur", stopScrubbing);
+    return () => {
+      window.removeEventListener("pointerup", stopScrubbing);
+      window.removeEventListener("pointercancel", stopScrubbing);
+      window.removeEventListener("blur", stopScrubbing);
+    };
+  }, [isScrubbing]);
+
+  const activeScrubbing = isOpen && isScrubbing;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -193,7 +238,11 @@ export function TimeScrubber({
         <div
           role="dialog"
           aria-label="Select date, time, and duration"
-          className={`absolute left-1/2 w-[320px] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-y-auto rounded-2xl border border-line bg-surface/98 p-3 text-xs shadow-[var(--shadow-lg)] backdrop-blur-md ${
+          className={`absolute left-1/2 w-[320px] max-w-[calc(100vw-1.5rem)] -translate-x-1/2 overflow-y-auto rounded-2xl border p-3 text-xs transition-[background-color,border-color,box-shadow] duration-150 ${
+            activeScrubbing
+              ? "border-transparent bg-transparent shadow-none backdrop-blur-none"
+              : "border-line bg-surface/98 shadow-[var(--shadow-lg)] backdrop-blur-md"
+          } ${
             isDrawerOpen
               ? "bottom-[calc(100%+5.75rem)] max-h-[calc(100dvh-var(--site-nav-height,2.75rem)-var(--site-footer-height,2rem)-14.5rem)] phone-landscape:bottom-full! phone-landscape:mb-2! phone-landscape:max-w-[calc(50vw-1rem)] phone-landscape:max-h-[calc(100dvh-var(--site-nav-height,2.75rem)-var(--site-footer-height,2rem)-6.5rem)] lg:bottom-full lg:mb-2 lg:max-h-[calc(100dvh-var(--site-nav-height,2.75rem)-var(--site-footer-height,2rem)-7.5rem)]"
               : "bottom-full mb-2 max-h-[calc(100dvh-var(--site-nav-height,2.75rem)-var(--site-footer-height,2rem)-9.5rem)] phone-landscape:max-h-[calc(100dvh-var(--site-nav-height,2.75rem)-var(--site-footer-height,2rem)-6.5rem)] lg:max-h-[calc(100dvh-var(--site-nav-height,2.75rem)-var(--site-footer-height,2rem)-7.5rem)]"
@@ -201,7 +250,11 @@ export function TimeScrubber({
         >
           {/* Upward-expanding custom calendar (sits at top of bottom-anchored popover) */}
           {isCalendarOpen && (
-            <div className="mb-2.5 rounded-xl border border-line-subtle bg-surface-subtle p-2">
+            <div
+              className={`mb-2.5 rounded-xl border border-line-subtle bg-surface-subtle p-2 transition-opacity duration-150 ${
+                activeScrubbing ? "pointer-events-none opacity-0" : "opacity-100"
+              }`}
+            >
               <div className="mb-1.5 flex items-center justify-between gap-1">
                 <button
                   type="button"
@@ -273,7 +326,11 @@ export function TimeScrubber({
           )}
 
           {/* Window Summary + Now */}
-          <div className="flex items-center justify-between gap-2 border-b border-line-subtle pb-2">
+          <div
+            className={`flex items-center justify-between gap-2 border-b border-line-subtle pb-2 transition-opacity duration-150 ${
+              activeScrubbing ? "pointer-events-none opacity-0" : "opacity-100"
+            }`}
+          >
             <span className="font-mono font-medium tabular-nums text-accent-ink">
               {formatMinutesToTime(currentSlotStart)} &ndash;{" "}
               {formatMinutesToTime(currentSlotStart + currentDuration)}
@@ -292,14 +349,22 @@ export function TimeScrubber({
           </div>
 
           {selectedDayInfo?.note && (
-            <div className="mt-2 rounded-lg border border-warning-line bg-warning-soft px-2 py-1 text-[11px] font-medium text-warning">
+            <div
+              className={`mt-2 rounded-lg border border-warning-line bg-warning-soft px-2 py-1 text-[11px] font-medium text-warning transition-opacity duration-150 ${
+                activeScrubbing ? "pointer-events-none opacity-0" : "opacity-100"
+              }`}
+            >
               {formatShortIsoDate(selectedDayInfo.date)}: {selectedDayInfo.note}
             </div>
           )}
 
           <div className="mt-2.5 space-y-2.5">
             {/* Date Row (opens calendar upward) */}
-            <div>
+            <div
+              className={`transition-opacity duration-150 ${
+                activeScrubbing ? "pointer-events-none opacity-0" : "opacity-100"
+              }`}
+            >
               <div className="mb-1 text-[11px] font-medium text-ink-muted">
                 Date
               </div>
@@ -353,7 +418,11 @@ export function TimeScrubber({
 
             {/* Time Section: Exact input + smooth slider */}
             <div>
-              <div className="mb-1 flex items-center justify-between gap-2">
+              <div
+                className={`mb-1 flex items-center justify-between gap-2 transition-opacity duration-150 ${
+                  activeScrubbing ? "pointer-events-none opacity-0" : "opacity-100"
+                }`}
+              >
                 <span className="text-[11px] font-medium text-ink-muted">
                   Time
                 </span>
@@ -361,7 +430,7 @@ export function TimeScrubber({
                   type="time"
                   aria-label="Select exact time"
                   min="08:00"
-                  max="21:30"
+                  max="23:00"
                   step={60}
                   value={minutesToTimeInputValue(currentSlotStart)}
                   onChange={(e) => {
@@ -371,27 +440,96 @@ export function TimeScrubber({
                   className="rounded-md border border-line bg-surface-subtle px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-ink outline-none focus:border-accent"
                 />
               </div>
-              <input
-                type="range"
-                aria-label="Time of day slider"
-                min={480}
-                max={1290}
-                step={15}
-                value={currentSlotStart}
-                onChange={(e) => onChangeSlotStart(Number(e.target.value))}
-                className="h-2 w-full cursor-pointer accent-accent"
-              />
-              <div className="mt-0.5 flex items-center justify-between text-[10px] font-medium text-ink-muted">
-                <span>8 AM</span>
-                <span>12 PM</span>
-                <span>4 PM</span>
-                <span>8 PM</span>
-                <span>9:30 PM</span>
+              <div
+                className={`relative -mx-2 rounded-xl px-2 py-1.5 transition-[background-color,box-shadow] duration-150 ${
+                  activeScrubbing
+                    ? "bg-[#0b1018]/65 shadow-[var(--shadow-md)] backdrop-blur-xs"
+                    : "bg-transparent"
+                }`}
+              >
+                <div
+                  aria-hidden={!activeScrubbing}
+                  className={`pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-full bg-[#0b1018]/75 px-2.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-white shadow-[var(--shadow-sm)] backdrop-blur-xs transition-opacity duration-150 ${
+                    activeScrubbing ? "opacity-100" : "opacity-0"
+                  }`}
+                >
+                  {formatMinutesToTime(currentSlotStart)} &ndash;{" "}
+                  {formatMinutesToTime(currentSlotStart + currentDuration)}
+                </div>
+                <input
+                  type="range"
+                  aria-label="Time of day slider"
+                  min={SLIDER_MIN_MINUTES}
+                  max={SLIDER_MAX_MINUTES}
+                  step={15}
+                  value={currentSlotStart}
+                  onPointerDown={() => setIsScrubbing(true)}
+                  onChange={(e) => onChangeSlotStart(Number(e.target.value))}
+                  className="h-2 w-full cursor-pointer accent-accent"
+                />
+                {/* 30-min ruler ticks (whole hours taller) */}
+                <div
+                  aria-hidden="true"
+                  className="relative mt-0.5 h-2.5 select-none"
+                >
+                  {SLIDER_RULER_MARKS.map((mark) => {
+                    const ratio =
+                      (mark.minutes - SLIDER_MIN_MINUTES) / SLIDER_SPAN_MINUTES;
+                    const leftStyle = `calc(8px + (100% - 16px) * ${ratio})`;
+                    return (
+                      <span
+                        key={mark.minutes}
+                        style={{ left: leftStyle }}
+                        className={`absolute top-0 -translate-x-1/2 rounded-full transition-colors duration-150 ${
+                          mark.isHour ? "h-2.5 w-[1.5px]" : "h-1.5 w-px"
+                        } ${
+                          activeScrubbing
+                            ? mark.isHour
+                              ? "bg-white/80"
+                              : "bg-white/40"
+                            : mark.isHour
+                              ? "bg-ink-muted/75"
+                              : "bg-line-strong"
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+                <div className="relative mt-0.5 h-4 select-none">
+                  {SLIDER_LABELS.map((tick) => {
+                    const ratio =
+                      (tick.minutes - SLIDER_MIN_MINUTES) / SLIDER_SPAN_MINUTES;
+                    const leftStyle = `calc(8px + (100% - 16px) * ${ratio})`;
+                    const alignClass =
+                      tick.align === "start"
+                        ? "left-0 translate-x-0"
+                        : tick.align === "end"
+                          ? "right-0 translate-x-0"
+                          : "-translate-x-1/2";
+                    return (
+                      <span
+                        key={tick.minutes}
+                        style={
+                          tick.align === "center" ? { left: leftStyle } : undefined
+                        }
+                        className={`absolute top-0 whitespace-nowrap text-[10px] font-medium tabular-nums transition-colors duration-150 ${alignClass} ${
+                          activeScrubbing ? "text-white/90" : "text-ink-muted"
+                        }`}
+                      >
+                        {tick.label}
+                      </span>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
             {/* Duration Choices */}
-            <div>
+            <div
+              className={`transition-opacity duration-150 ${
+                activeScrubbing ? "pointer-events-none opacity-0" : "opacity-100"
+              }`}
+            >
               <div className="mb-1 text-[11px] font-medium text-ink-muted">
                 Duration
               </div>
@@ -426,7 +564,9 @@ export function TimeScrubber({
         }}
         aria-expanded={isOpen}
         aria-label="Change date, time, and duration"
-        className="flex max-w-[calc(100vw-1.5rem)] items-center gap-1.5 whitespace-nowrap rounded-full border border-line bg-surface/95 px-3.5 py-1.5 text-xs font-medium text-ink shadow-[var(--shadow-md)] backdrop-blur-md transition-colors hover:border-line-strong hover:bg-surface"
+        className={`flex max-w-[calc(100vw-1.5rem)] items-center gap-1.5 whitespace-nowrap rounded-full border border-line bg-surface/95 px-3.5 py-1.5 text-xs font-medium text-ink shadow-[var(--shadow-md)] backdrop-blur-md transition-[opacity,color,background-color,border-color] duration-150 hover:border-line-strong hover:bg-surface ${
+          activeScrubbing ? "pointer-events-none opacity-0" : "opacity-100"
+        }`}
       >
         <span className="h-2 w-2 shrink-0 rounded-full bg-accent" />
         <span>

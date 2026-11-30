@@ -9,6 +9,16 @@ import {
 import { createClient } from "@/lib/supabase/server";
 
 const ALLOWED_EMAIL_DOMAIN = "@ontariotechu.net";
+const PRIVATE_NO_STORE_HEADERS = {
+  "Cache-Control": "private, no-store",
+} as const;
+
+function jsonResponse(body: unknown, status = 200) {
+  return NextResponse.json(body, {
+    status,
+    headers: PRIVATE_NO_STORE_HEADERS,
+  });
+}
 
 interface OnboardingPayload {
   action?: unknown;
@@ -76,27 +86,21 @@ export async function POST(request: Request) {
 
   const email = user?.email?.toLowerCase().trim() ?? "";
   if (authError || !user || !email.endsWith(ALLOWED_EMAIL_DOMAIN)) {
-    return NextResponse.json(
-      { error: "Authentication required." },
-      { status: 401 },
-    );
+    return jsonResponse({ error: "Authentication required." }, 401);
   }
 
   let body: OnboardingPayload;
   try {
     body = (await request.json()) as OnboardingPayload;
   } catch {
-    return NextResponse.json(
-      { error: "Invalid JSON request body." },
-      { status: 400 },
-    );
+    return jsonResponse({ error: "Invalid JSON request body." }, 400);
   }
 
   const action = body.action;
   if (action !== "complete" && action !== "skip") {
-    return NextResponse.json(
+    return jsonResponse(
       { error: "Action must be 'complete' or 'skip'." },
-      { status: 400 },
+      400,
     );
   }
 
@@ -108,10 +112,7 @@ export async function POST(request: Request) {
 
   if (existingProfileError) {
     console.error("Onboarding profile lookup failed:", existingProfileError);
-    return NextResponse.json(
-      { error: "Failed to save onboarding data." },
-      { status: 500 },
-    );
+    return jsonResponse({ error: "Failed to save onboarding data." }, 500);
   }
 
   const fullName =
@@ -136,10 +137,7 @@ export async function POST(request: Request) {
 
       if (insertError) {
         console.error("Onboarding skip profile insert failed:", insertError);
-        return NextResponse.json(
-          { error: "Failed to save onboarding data." },
-          { status: 500 },
-        );
+        return jsonResponse({ error: "Failed to save onboarding data." }, 500);
       }
     } else if (!existingProfile.onboarding_completed_at) {
       const { error: updateError } = await supabase
@@ -151,14 +149,11 @@ export async function POST(request: Request) {
 
       if (updateError) {
         console.error("Onboarding skip profile update failed:", updateError);
-        return NextResponse.json(
-          { error: "Failed to save onboarding data." },
-          { status: 500 },
-        );
+        return jsonResponse({ error: "Failed to save onboarding data." }, 500);
       }
     }
 
-    const response = NextResponse.json({ ok: true, skipped: true });
+    const response = jsonResponse({ ok: true, skipped: true });
     response.cookies.set(
       ONBOARDING_COOKIE_NAME,
       user.id,
@@ -175,28 +170,22 @@ export async function POST(request: Request) {
       body.yearOfStudy < 1 ||
       body.yearOfStudy > 4
     ) {
-      return NextResponse.json(
-        { error: "yearOfStudy must be 1, 2, 3, or 4." },
-        { status: 400 },
-      );
+      return jsonResponse({ error: "yearOfStudy must be 1, 2, 3, or 4." }, 400);
     }
     yearOfStudy = body.yearOfStudy as YearOfStudy;
   }
 
   const parsedDegree = parseOptionalStringId(body.degreeProgramId);
   if (!parsedDegree.valid) {
-    return NextResponse.json(
-      { error: "Invalid degreeProgramId." },
-      { status: 400 },
-    );
+    return jsonResponse({ error: "Invalid degreeProgramId." }, 400);
   }
 
   let hasMinor: boolean | null = null;
   if (body.hasMinor !== null && body.hasMinor !== undefined) {
     if (typeof body.hasMinor !== "boolean") {
-      return NextResponse.json(
+      return jsonResponse(
         { error: "hasMinor must be a boolean or null." },
-        { status: 400 },
+        400,
       );
     }
     hasMinor = body.hasMinor;
@@ -204,10 +193,7 @@ export async function POST(request: Request) {
 
   const parsedMinor = parseOptionalStringId(body.minorProgramId);
   if (!parsedMinor.valid) {
-    return NextResponse.json(
-      { error: "Invalid minorProgramId." },
-      { status: 400 },
-    );
+    return jsonResponse({ error: "Invalid minorProgramId." }, 400);
   }
 
   const degreeProgramId = parsedDegree.value;
@@ -226,10 +212,7 @@ export async function POST(request: Request) {
 
     if (programError) {
       console.error("Onboarding degree_programs lookup failed:", programError);
-      return NextResponse.json(
-        { error: "Failed to save onboarding data." },
-        { status: 500 },
-      );
+      return jsonResponse({ error: "Failed to save onboarding data." }, 500);
     }
 
     for (const row of (programRows ?? []) as ProgramLookupRow[]) {
@@ -241,9 +224,9 @@ export async function POST(request: Request) {
     ? (programMap.get(degreeProgramId) ?? null)
     : null;
   if (degreeProgramId && (!degreeProgram || degreeProgram.credential === "Minor")) {
-    return NextResponse.json(
+    return jsonResponse(
       { error: "Selected degree program was not found." },
-      { status: 400 },
+      400,
     );
   }
 
@@ -251,9 +234,9 @@ export async function POST(request: Request) {
     ? (programMap.get(minorProgramId) ?? null)
     : null;
   if (minorProgramId && (!minorProgram || minorProgram.credential !== "Minor")) {
-    return NextResponse.json(
+    return jsonResponse(
       { error: "Selected minor program was not found." },
-      { status: 400 },
+      400,
     );
   }
 
@@ -269,10 +252,7 @@ export async function POST(request: Request) {
 
     if (existingPlanError) {
       console.error("Onboarding degree_plans lookup failed:", existingPlanError);
-      return NextResponse.json(
-        { error: "Failed to save onboarding data." },
-        { status: 500 },
-      );
+      return jsonResponse({ error: "Failed to save onboarding data." }, 500);
     }
 
     const userPlans = (userPlansRaw ?? []) as ExistingPlanRow[];
@@ -359,10 +339,7 @@ export async function POST(request: Request) {
 
   if (profileSaveError) {
     console.error("Onboarding profile save failed:", profileSaveError);
-    return NextResponse.json(
-      { error: "Failed to save onboarding data." },
-      { status: 500 },
-    );
+    return jsonResponse({ error: "Failed to save onboarding data." }, 500);
   }
 
   if (degreeProgram) {
@@ -385,10 +362,7 @@ export async function POST(request: Request) {
 
       if (planInsertError) {
         console.error("Onboarding degree_plans insert failed:", planInsertError);
-        return NextResponse.json(
-          { error: "Failed to save onboarding data." },
-          { status: 500 },
-        );
+        return jsonResponse({ error: "Failed to save onboarding data." }, 500);
       }
     } else {
       const hasTerms =
@@ -417,15 +391,12 @@ export async function POST(request: Request) {
 
       if (planUpdateError) {
         console.error("Onboarding degree_plans update failed:", planUpdateError);
-        return NextResponse.json(
-          { error: "Failed to save onboarding data." },
-          { status: 500 },
-        );
+        return jsonResponse({ error: "Failed to save onboarding data." }, 500);
       }
     }
   }
 
-  const response = NextResponse.json({
+  const response = jsonResponse({
     ok: true,
     profile: updatedProfile,
   });

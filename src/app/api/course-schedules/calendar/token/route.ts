@@ -1,21 +1,13 @@
-import crypto from "node:crypto";
 import { NextResponse, connection } from "next/server";
 
+import { createCalendarToken } from "@/lib/calendar-token";
 import { createClient } from "@/lib/supabase/server";
 
 const ALLOWED_EMAIL_DOMAIN = "@ontariotechu.net";
-
-function signCalendarUser(userId: string): string {
-  const secret =
-    process.env.SUPABASE_SERVICE_KEY ||
-    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-    "better-otu-cal";
-  return crypto
-    .createHmac("sha256", secret)
-    .update(userId)
-    .digest("hex")
-    .slice(0, 32);
-}
+const NO_STORE_HEADERS = {
+  "Cache-Control": "private, no-store",
+  Vary: "Cookie",
+} as const;
 
 export async function GET() {
   await connection();
@@ -30,17 +22,12 @@ export async function GET() {
   if (error || !user || !email.endsWith(ALLOWED_EMAIL_DOMAIN)) {
     return NextResponse.json(
       { error: "Authentication required." },
-      { status: 401 },
+      { status: 401, headers: NO_STORE_HEADERS },
     );
   }
 
-  const token = signCalendarUser(user.id);
   return NextResponse.json(
-    { token },
-    {
-      headers: {
-        "Cache-Control": "no-store",
-      },
-    },
+    { ...createCalendarToken(user.id) },
+    { headers: NO_STORE_HEADERS },
   );
 }

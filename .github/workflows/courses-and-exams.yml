@@ -1,5 +1,8 @@
 name: Courses & Exam Schedule
 
+permissions:
+  contents: read
+
 on:
   schedule:
     # Active cadence (uncomment the one matching the current registration phase):

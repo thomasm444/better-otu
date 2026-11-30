@@ -6,6 +6,7 @@ import Script from "next/script";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ONTARIO_TECH_DOMAIN, signInWithOntarioTechGoogle } from "@/lib/auth";
+import { getSafeNextPath } from "@/lib/onboarding";
 
 const GOOGLE_CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID?.trim() ?? "";
 
@@ -79,8 +80,8 @@ export function LoginCard() {
     void Promise.resolve().then(() => {
       const url = new URL(window.location.href);
       const next = url.searchParams.get("next");
-      if (next && next.startsWith("/") && !next.startsWith("//")) {
-        setNextPath(next);
+      if (next) {
+        setNextPath(getSafeNextPath(next));
       }
 
       const authError = url.searchParams.get("auth_error");
