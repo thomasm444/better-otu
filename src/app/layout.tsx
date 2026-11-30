@@ -38,7 +38,7 @@ export const metadata: Metadata = {
         media: "(prefers-color-scheme: dark)",
       },
     ],
-    apple: "/images/better-otu-logo-light.svg",
+    apple: "/images/better-otu-logo-light.png",
   },
 };
 
@@ -58,10 +58,10 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <Suspense fallback={<SiteNavFallback />}>
           <SiteNav />
         </Suspense>
-        <div className="flex min-h-0 flex-1 flex-col pb-[var(--site-footer-height,2.5rem)]">
+        <div className="flex flex-1 flex-col">
           {children}
         </div>
-        <footer className="fixed inset-x-0 bottom-0 z-30 flex h-[var(--site-footer-height,2.5rem)] items-center justify-center border-t border-line-subtle bg-surface px-3 py-1 text-center text-[10.5px] leading-tight text-ink-muted sm:px-4 sm:text-[11px]">
+        <footer className="relative z-10 flex h-[var(--site-footer-height,2.5rem)] shrink-0 items-center justify-center border-t border-line-subtle bg-surface px-3 py-1 text-center text-[10.5px] leading-tight text-ink-muted sm:px-4 sm:text-[11px]">
           Unofficial student project &mdash; not affiliated with or endorsed by
           Ontario Tech University
         </footer>

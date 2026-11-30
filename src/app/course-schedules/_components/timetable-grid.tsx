@@ -1521,7 +1521,7 @@ export function WeekScheduleGrid({
   );
 
   return (
-    <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[var(--shadow-sm)]">
+    <div className="flex flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[var(--shadow-sm)]">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/50 px-4 py-2.5">
         <div className="flex items-center gap-2.5">
