@@ -46,6 +46,14 @@ function redirectWithCookies(
  * mandatory @ontariotechu.net authentication across the application.
  */
 export default async function proxy(request: NextRequest) {
+  const { pathname, search } = request.nextUrl;
+
+  // Static campus map geometry is public, non-sensitive data; bypass auth
+  // proxy so Vercel's Edge CDN and browsers can cache the GeoJSON cleanly.
+  if (pathname === "/api/campus-map") {
+    return NextResponse.next();
+  }
+
   let response = NextResponse.next({ request });
 
   const supabase = createServerClient(
@@ -74,16 +82,18 @@ export default async function proxy(request: NextRequest) {
     },
   );
 
-  // Refreshes the session if expired and returns the verified user.
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  // Cryptographically verifies the JWT (via cached JWKS, or falls back to
+  // Auth server for legacy HS256) and refreshes expiring sessions without
+  // hitting /auth/v1/user on every request.
+  const { data: claimsData } = await supabase.auth.getClaims();
+  const claims = claimsData?.claims;
+  const userId = typeof claims?.sub === "string" ? claims.sub : null;
+  const userEmail = typeof claims?.email === "string" ? claims.email : null;
 
   const isAuthorizedUser =
-    Boolean(user?.email) &&
-    user!.email!.toLowerCase().trim().endsWith(ALLOWED_EMAIL_DOMAIN);
-
-  const { pathname, search } = request.nextUrl;
+    Boolean(userId) &&
+    Boolean(userEmail) &&
+    userEmail!.toLowerCase().trim().endsWith(ALLOWED_EMAIL_DOMAIN);
 
   if (!isAuthorizedUser) {
     if (isPublicAuthPath(pathname)) {
@@ -128,12 +138,12 @@ export default async function proxy(request: NextRequest) {
     request.method === "GET" &&
     !isPrefetch &&
     !isOnboardingExemptPath(pathname) &&
-    request.cookies.get(ONBOARDING_COOKIE_NAME)?.value !== user!.id
+    request.cookies.get(ONBOARDING_COOKIE_NAME)?.value !== userId
   ) {
     const { data: profile, error: profileError } = await supabase
       .from("profiles")
       .select("onboarding_completed_at, onboarding_skipped_at")
-      .eq("id", user!.id)
+      .eq("id", userId!)
       .maybeSingle();
 
     if (profileError) {
@@ -143,7 +153,7 @@ export default async function proxy(request: NextRequest) {
     if (hasResolvedOnboarding(profile)) {
       response.cookies.set(
         ONBOARDING_COOKIE_NAME,
-        user!.id,
+        userId!,
         buildOnboardingCookieOptions(),
       );
       return response;
@@ -162,8 +172,8 @@ export default async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // Everything except Next's static output and public assets.
+  // Everything except Next's static output, static campus map GeoJSON, and public assets.
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|woff2?)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|api/geodata/campus-map|data/campus-map\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|woff2?)$).*)",
   ],
 };

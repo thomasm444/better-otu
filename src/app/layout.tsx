@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Suspense } from "react";
 import { Geist, Geist_Mono, Outfit } from "next/font/google";
 import "./globals.css";
+import { AuthProvider } from "@/components/auth-provider";
 import { SiteNav, SiteNavFallback } from "@/components/site-nav";
 
 const geistSans = Geist({
@@ -55,12 +56,14 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
       </head>
       <body className="flex min-h-dvh flex-col font-sans">
-        <Suspense fallback={<SiteNavFallback />}>
-          <SiteNav />
-        </Suspense>
-        <div className="flex flex-1 flex-col">
-          {children}
-        </div>
+        <AuthProvider>
+          <Suspense fallback={<SiteNavFallback />}>
+            <SiteNav />
+          </Suspense>
+          <div className="flex flex-1 flex-col">
+            {children}
+          </div>
+        </AuthProvider>
         <footer className="relative z-10 flex h-[var(--site-footer-height,2.5rem)] shrink-0 items-center justify-center border-t border-line-subtle bg-surface px-3 py-1 text-center text-[10.5px] leading-tight text-ink-muted sm:px-4 sm:text-[11px]">
           Unofficial student project &mdash; not affiliated with or endorsed by
           Ontario Tech University

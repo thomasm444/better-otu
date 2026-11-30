@@ -328,7 +328,7 @@ def main() -> int:
     upserted = 0
     for batch in batches(rows):
         supabase.table("library_study_rooms").upsert(
-            batch, on_conflict="room_id"
+            batch, on_conflict="room_id", returning="minimal"
         ).execute()
         upserted += len(batch)
 

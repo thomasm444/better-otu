@@ -22,6 +22,7 @@ import {
   type DegreePlanImportOption,
 } from "@/lib/schedule-storage";
 import { fetchStudentProfileWithPrograms } from "@/lib/student-courses";
+import { useAuth } from "@/components/auth-provider";
 import { createClient } from "@/lib/supabase/client";
 
 import {
@@ -126,8 +127,7 @@ export function ScheduleContainer({
   const [catalog, setCatalog] = useState<TermScheduleCatalog>(initialCatalog);
   const [loadingTerm, setLoadingTerm] = useState(false);
 
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const { user, authReady } = useAuth();
 
   const [viewMode, setViewMode] = useState<ScheduleViewMode>("combined");
   const [showRmp, setShowRmp] = useState(false);
@@ -329,29 +329,6 @@ export function ScheduleContainer({
   }, [importMenuOpen]);
 
   const [userYearOfStudy, setUserYearOfStudy] = useState<number | null>(null);
-
-  // Auth listener
-  useEffect(() => {
-    let active = true;
-    supabase.auth.getUser().then(({ data }) => {
-      if (!active) return;
-      setUser(data.user ?? null);
-      setAuthReady(true);
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (!active) return;
-      setUser(session?.user ?? null);
-      setAuthReady(true);
-    });
-
-  return () => {
-      active = false;
-      subscription.unsubscribe();
-    };
-  }, [supabase]);
 
   // Load user's year_of_study from student profile for default course level
   useEffect(() => {

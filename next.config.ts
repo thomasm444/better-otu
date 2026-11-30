@@ -22,6 +22,24 @@ const nextConfig: NextConfig = {
           },
         ],
       },
+      {
+        source: "/(api/geodata/campus-map|data/campus-map.json)",
+        headers: [
+          {
+            key: "Cache-Control",
+            value:
+              "public, max-age=86400, s-maxage=604800, stale-while-revalidate=2592000",
+          },
+        ],
+      },
+    ];
+  },
+  async rewrites() {
+    return [
+      {
+        source: "/api/geodata/campus-map",
+        destination: "/data/campus-map.json",
+      },
     ];
   },
   turbopack: {

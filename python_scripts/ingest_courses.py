@@ -305,16 +305,16 @@ def ingest_term_into_supabase(supabase, sections: list[dict]) -> None:
 
     for term in terms:
         for table in ("course_faculty", "course_meetings"):
-            supabase.table(table).delete().eq("term", term).execute()
+            supabase.table(table).delete(returning="minimal").eq("term", term).execute()
 
     for batch in batches(course_rows):
-        supabase.table("courses").upsert(batch, on_conflict="id").execute()
+        supabase.table("courses").upsert(batch, on_conflict="id", returning="minimal").execute()
     print(f"  courses: {len(course_rows)} upserted")
 
     for table, rows in (("course_faculty", faculty_rows), ("course_meetings", meeting_rows)):
         done = 0
         for batch in batches(rows):
-            supabase.table(table).insert(batch).execute()
+            supabase.table(table).insert(batch, returning="minimal").execute()
             done += len(batch)
         print(f"  {table}: {done} inserted")
 

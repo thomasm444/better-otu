@@ -128,6 +128,7 @@ type RawCourseMeeting = {
 };
 
 type RawProfessorSalary = {
+  rmp_professor_id: string | null;
   calendar_year: number | null;
   salary_paid: number | string | null;
   taxable_benefits: number | string | null;
@@ -144,7 +145,6 @@ type RawRmpProfessor = {
   avg_difficulty: number | string | null;
   num_ratings: number | null;
   would_take_again_percent: number | string | null;
-  professor_salaries?: RawProfessorSalary[] | null;
 };
 
 type RawCourseFaculty = {
@@ -182,7 +182,11 @@ const VIRTUAL_ROOMS = new Set([
   "SYNCHRONOUS ONLINE",
 ]);
 
-function normalizeSection(row: RawCourseRow, term: string): ScheduleSection | null {
+function normalizeSection(
+  row: RawCourseRow,
+  term: string,
+  salariesByProfessorId: Record<string, ProfessorSalaryRecord[]>,
+): ScheduleSection | null {
   const crn = (row.crn ?? "").trim();
   const subject = (row.subject ?? "").trim().toUpperCase();
   const courseNumber = (row.course_number ?? "").trim().toUpperCase();
@@ -229,30 +233,9 @@ function normalizeSection(row: RawCourseRow, term: string): ScheduleSection | nu
         }
       : null;
 
-  const salaryByYear = new Map<number, ProfessorSalaryRecord>();
-  for (const s of rawRmp?.professor_salaries ?? []) {
-    const year = s.calendar_year != null ? Number(s.calendar_year) : NaN;
-    const paid = s.salary_paid != null ? Number(s.salary_paid) : NaN;
-    if (!Number.isFinite(year) || !Number.isFinite(paid)) continue;
-    const benefits =
-      s.taxable_benefits != null && Number.isFinite(Number(s.taxable_benefits))
-        ? Number(s.taxable_benefits)
-        : 0;
-    const existing = salaryByYear.get(year);
-    if (!existing || paid > existing.salaryPaid) {
-      salaryByYear.set(year, {
-        calendarYear: year,
-        salaryPaid: paid,
-        taxableBenefits: benefits,
-        jobTitle: s.job_title?.trim() || null,
-        firstName: s.first_name?.trim() || null,
-        lastName: s.last_name?.trim() || null,
-      });
-    }
-  }
-  const salaries = Array.from(salaryByYear.values()).sort(
-    (a, b) => a.calendarYear - b.calendarYear,
-  );
+  const salaries = rawRmp?.id
+    ? (salariesByProfessorId[rawRmp.id] ?? [])
+    : [];
 
   // Group meeting rows by (day, startTime, endTime) so biweekly dates & shared rooms merge cleanly.
   const slotGroups = new Map<
@@ -438,6 +421,68 @@ function inferCourseLevel(courseNumber: string): number {
   return Math.floor(Number(m[1]) / 1000) * 1000;
 }
 
+/**
+ * Fetches all professor salaries once flat instead of nesting them under every
+ * course section (which duplicated each professor's multi-year salary history
+ * across every section they teach).
+ */
+async function getProfessorSalariesByProfessorId(): Promise<
+  Record<string, ProfessorSalaryRecord[]>
+> {
+  "use cache: remote";
+  cacheLife("weeks");
+  cacheTag("professor-salaries");
+
+  const supabase = getPublicClient();
+  const rows = (await collectPages((from, to) =>
+    supabase
+      .from("professor_salaries")
+      .select(
+        "rmp_professor_id, calendar_year, salary_paid, taxable_benefits, job_title, first_name, last_name",
+      )
+      .order("id", { ascending: true })
+      .range(from, to),
+  ).catch(() => [])) as RawProfessorSalary[];
+
+  const byProf = new Map<string, Map<number, ProfessorSalaryRecord>>();
+  for (const s of rows) {
+    const profId = s.rmp_professor_id?.trim();
+    if (!profId) continue;
+    const year = s.calendar_year != null ? Number(s.calendar_year) : NaN;
+    const paid = s.salary_paid != null ? Number(s.salary_paid) : NaN;
+    if (!Number.isFinite(year) || !Number.isFinite(paid)) continue;
+    const benefits =
+      s.taxable_benefits != null && Number.isFinite(Number(s.taxable_benefits))
+        ? Number(s.taxable_benefits)
+        : 0;
+
+    let byYear = byProf.get(profId);
+    if (!byYear) {
+      byYear = new Map<number, ProfessorSalaryRecord>();
+      byProf.set(profId, byYear);
+    }
+    const existing = byYear.get(year);
+    if (!existing || paid > existing.salaryPaid) {
+      byYear.set(year, {
+        calendarYear: year,
+        salaryPaid: paid,
+        taxableBenefits: benefits,
+        jobTitle: s.job_title?.trim() || null,
+        firstName: s.first_name?.trim() || null,
+        lastName: s.last_name?.trim() || null,
+      });
+    }
+  }
+
+  const result: Record<string, ProfessorSalaryRecord[]> = {};
+  for (const [profId, byYear] of byProf.entries()) {
+    result[profId] = Array.from(byYear.values()).sort(
+      (a, b) => a.calendarYear - b.calendarYear,
+    );
+  }
+  return result;
+}
+
 async function fetchTermSections(
   supabase: ReturnType<typeof getPublicClient>,
   termCode: string,
@@ -463,7 +508,7 @@ async function fetchTermSections(
         open_section,
         link_identifier,
         is_section_linked,
-        course_faculty ( display_name, primary_indicator, rmp_professors ( id, legacy_id, full_name, avg_rating, avg_difficulty, num_ratings, would_take_again_percent, professor_salaries ( calendar_year, salary_paid, taxable_benefits, job_title, first_name, last_name ) ) ),
+        course_faculty ( display_name, primary_indicator, rmp_professors ( id, legacy_id, full_name, avg_rating, avg_difficulty, num_ratings, would_take_again_percent ) ),
         course_meetings ( building, room, begin_time, end_time, start_date, end_date, meeting_schedule_type, monday, tuesday, wednesday, thursday, friday, saturday, sunday )
       `,
       )
@@ -479,8 +524,8 @@ export async function getTermScheduleCatalog(
   term: string = getDefaultScheduleTerm(),
   previewTerm?: string,
 ): Promise<TermScheduleCatalog> {
-  "use cache";
-  cacheLife("hours");
+  "use cache: remote";
+  cacheLife("days");
   cacheTag(
     "schedule-catalog",
     `schedule-catalog-${term}`,
@@ -492,11 +537,13 @@ export async function getTermScheduleCatalog(
   const termInfo =
     SCHEDULE_TERMS.find((t) => t.code === term) ?? SCHEDULE_TERMS[0];
 
-  const [rawSections, catalogCourses, degreeSubjects] = await Promise.all([
-    fetchTermSections(supabase, termInfo.code),
-    getCatalogCourses(),
-    getDegreeSubjects(),
-  ]);
+  const [rawSections, catalogCourses, degreeSubjects, salariesByProfessorId] =
+    await Promise.all([
+      fetchTermSections(supabase, termInfo.code),
+      getCatalogCourses(),
+      getDegreeSubjects(),
+      getProfessorSalariesByProfessorId(),
+    ]);
 
   const hasOfficialCourses = rawSections.length > 0;
   let isPreview = false;
@@ -544,7 +591,7 @@ export async function getTermScheduleCatalog(
 
   const normalizationTerm = activePreviewTerm?.code ?? termInfo.code;
   for (const row of effectiveSections) {
-    const sec = normalizeSection(row, normalizationTerm);
+    const sec = normalizeSection(row, normalizationTerm, salariesByProfessorId);
     if (!sec) continue;
     if (sec.rmp && sec.salaries && sec.salaries.length > 0) {
       const rmpKey = String(sec.rmp.legacyId ?? sec.rmp.fullName);

@@ -1,13 +1,16 @@
 "use client";
 
-import type { User } from "@supabase/supabase-js";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import { useAuth } from "@/components/auth-provider";
 import { ProfileDrawer } from "@/components/profile-drawer";
 import { signInWithOntarioTechGoogle, signOut } from "@/lib/auth";
 import { invalidateStudentProfileCache } from "@/lib/student-courses";
-import { createClient } from "@/lib/supabase/client";
+
+const emptySubscribe = () => () => {};
+const getClientSnapshot = () => true;
+const getServerSnapshot = () => false;
 
 export function AuthButton({
   compact = false,
@@ -21,8 +24,13 @@ export function AuthButton({
   const router = useRouter();
   const profileTriggerRef = useRef<HTMLButtonElement>(null);
   const onAuthChangeRef = useRef(onAuthChange);
-  const [user, setUser] = useState<User | null>(null);
-  const [loading, setLoading] = useState(true);
+  const isHydrated = useSyncExternalStore(
+    emptySubscribe,
+    getClientSnapshot,
+    getServerSnapshot,
+  );
+  const { user, authReady, lastEvent } = useAuth();
+  const loading = !isHydrated || !authReady;
   const [submitting, setSubmitting] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -32,45 +40,27 @@ export function AuthButton({
   }, [onAuthChange]);
 
   useEffect(() => {
-    const supabase = createClient();
-    let active = true;
+    // Surface OAuth or domain-restriction errors redirected from /auth/callback.
+    const url = new URL(window.location.href);
+    const authError = url.searchParams.get("auth_error");
+    if (authError) {
+      queueMicrotask(() => setErrorMessage(authError));
+      url.searchParams.delete("auth_error");
+      window.history.replaceState({}, "", url.toString());
+    }
+  }, []);
 
-    supabase.auth.getUser().then(({ data }) => {
-      if (!active) return;
+  useEffect(() => {
+    if (!authReady) return;
+    onAuthChangeRef.current?.(Boolean(user));
+  }, [authReady, user]);
 
-      // Surface OAuth or domain-restriction errors redirected from /auth/callback.
-      const url = new URL(window.location.href);
-      const authError = url.searchParams.get("auth_error");
-      if (authError) {
-        setErrorMessage(authError);
-        url.searchParams.delete("auth_error");
-        window.history.replaceState({}, "", url.toString());
-      }
-
-      setUser(data.user ?? null);
-      setLoading(false);
-      onAuthChangeRef.current?.(Boolean(data.user));
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((event, session) => {
-      if (!active) return;
-      setUser(session?.user ?? null);
-      setLoading(false);
-      onAuthChangeRef.current?.(Boolean(session?.user));
-
-      if (event === "SIGNED_OUT" && window.location.pathname !== "/login") {
-        router.replace("/login");
-        router.refresh();
-      }
-    });
-
-    return () => {
-      active = false;
-      subscription.unsubscribe();
-    };
-  }, [router]);
+  useEffect(() => {
+    if (lastEvent === "SIGNED_OUT" && window.location.pathname !== "/login") {
+      router.replace("/login");
+      router.refresh();
+    }
+  }, [lastEvent, router]);
 
   async function handleSignIn() {
     setErrorMessage(null);

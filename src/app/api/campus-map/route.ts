@@ -8,11 +8,19 @@ export async function GET(request: Request) {
     const floor = searchParams.get("floor") || undefined;
     const building = searchParams.get("building") || undefined;
 
+    if (!floor && !building) {
+      return NextResponse.redirect(
+        new URL("/api/geodata/campus-map", request.url),
+        307,
+      );
+    }
+
     const data = await getCampusMapData(floor, building);
 
     return NextResponse.json(data, {
       headers: {
-        "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=86400",
+        "Cache-Control":
+          "public, max-age=86400, s-maxage=86400, stale-while-revalidate=604800",
       },
     });
   } catch (error) {

@@ -61,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
             supabase.table("professor_salaries").upsert(
                 batch,
                 on_conflict="rmp_professor_id,calendar_year,last_name,first_name",
+                returning="minimal",
             ).execute()
             upserted += len(batch)
     except Exception as exc:

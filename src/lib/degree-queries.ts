@@ -61,7 +61,7 @@ import type {
 } from "@/lib/degree-types";
 
 export async function getDegreeSubjects(): Promise<DegreeSubject[]> {
-  "use cache";
+  "use cache: remote";
   cacheLife("days");
   cacheTag("degree-subjects");
 
@@ -79,7 +79,7 @@ export async function getDegreeSubjects(): Promise<DegreeSubject[]> {
 }
 
 export async function getProgramSummaries(): Promise<ProgramSummary[]> {
-  "use cache";
+  "use cache: remote";
   cacheLife("days");
   cacheTag("degree-programs");
 
@@ -113,7 +113,7 @@ export async function getProgramSummaries(): Promise<ProgramSummary[]> {
 }
 
 export async function getCatalogCourses(): Promise<CatalogCourse[]> {
-  "use cache";
+  "use cache: remote";
   cacheLife("days");
   cacheTag("catalog-courses");
 
@@ -171,7 +171,7 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
 export async function getNonStandardCourseCredits(): Promise<
   Record<string, number>
 > {
-  "use cache";
+  "use cache: remote";
   cacheLife("days");
   cacheTag("catalog-courses");
 
@@ -199,7 +199,7 @@ export async function getNonStandardCourseCredits(): Promise<
 }
 
 export async function getCourseOfferings(): Promise<CourseOffering[]> {
-  "use cache";
+  "use cache: remote";
   cacheLife("days");
   cacheTag("course-offerings");
 
@@ -232,7 +232,7 @@ export async function getCourseOfferings(): Promise<CourseOffering[]> {
 }
 
 export async function getDegreeBootstrap(): Promise<DegreeBootstrapData> {
-  "use cache";
+  "use cache: remote";
   cacheLife("days");
   cacheTag("degree-bootstrap");
 
@@ -470,7 +470,7 @@ function buildProgramDetail(
 export async function getProgramDetail(
   programId: string,
 ): Promise<DegreeProgramDetail | null> {
-  "use cache";
+  "use cache: remote";
   cacheLife("days");
   cacheTag("degree-programs", `degree-program-${programId}`);
 

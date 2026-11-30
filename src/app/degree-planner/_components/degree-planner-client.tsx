@@ -29,6 +29,7 @@ import { yearOfStudyToStartYear } from "@/lib/onboarding";
 import {
   fetchStudentProfile,
 } from "@/lib/student-courses";
+import { useAuth } from "@/components/auth-provider";
 import { createClient } from "@/lib/supabase/client";
 
 import {
@@ -402,7 +403,9 @@ export function DegreePlannerClient({
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const supabase = useMemo(() => createClient(), []);
+  const { user: authUser, authReady } = useAuth();
   const [user, setUser] = useState<User | null>(null);
+  const hydratedUserKeyRef = useRef<string | undefined>(undefined);
   const [profileDefaultStartYear, setProfileDefaultStartYear] =
     useState<number>(DEFAULT_START_YEAR);
   const [savedPlans, setSavedPlans] = useState<DegreePlanRecord[]>([]);
@@ -708,9 +711,15 @@ export function DegreePlannerClient({
     programCacheRef.current.set(initialProgram.program_id, initialProgram);
   }, [initialProgram]);
 
-  // Sync auth state and load the student's saved Supabase plan on mount / sign-in
+  // Sync auth state and load the student's saved Supabase plan once per user
   useEffect(() => {
+    if (!authReady) return;
+    const userKey = authUser?.id ?? "";
+    if (hydratedUserKeyRef.current === userKey) return;
+    hydratedUserKeyRef.current = userKey;
+
     let active = true;
+    let completed = false;
 
     async function hydrateForUser(nextUser: User | null) {
       userRef.current = nextUser;
@@ -1021,23 +1030,19 @@ export function DegreePlannerClient({
       }
     }
 
-    supabase.auth.getUser().then(({ data }) => {
-      if (!active) return;
-      void hydrateForUser(data.user ?? null);
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (!active) return;
-      void hydrateForUser(session?.user ?? null);
+    void hydrateForUser(authUser ?? null).finally(() => {
+      if (active) completed = true;
     });
 
     return () => {
       active = false;
-      subscription.unsubscribe();
+      if (!completed && hydratedUserKeyRef.current === userKey) {
+        hydratedUserKeyRef.current = undefined;
+      }
     };
   }, [
+    authReady,
+    authUser,
     applyProgramWithSaved,
     availableCatalogYears,
     catalogMap,

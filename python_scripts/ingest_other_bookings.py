@@ -530,7 +530,9 @@ def main(argv: list[str] | None = None) -> int:
     if detail_rows:
         upserted_details = 0
         for batch in batches(detail_rows):
-            supabase.table("room_booking_details").upsert(batch, on_conflict="room").execute()
+            supabase.table("room_booking_details").upsert(
+                batch, on_conflict="room", returning="minimal"
+            ).execute()
             upserted_details += len(batch)
         print(f"room_booking_details: {upserted_details} upserted.")
 
@@ -538,13 +540,15 @@ def main(argv: list[str] | None = None) -> int:
         {r["room"] for r in detail_rows} | {r["room_id"] for r in reservation_rows}
     )
     for id_batch in batches(scraped_room_ids, size=100):
-        supabase.table("room_detailed_reservations").delete().in_(
+        supabase.table("room_detailed_reservations").delete(returning="minimal").in_(
             "room_id", id_batch
         ).execute()
 
     inserted_res = 0
     for batch in batches(reservation_rows):
-        supabase.table("room_detailed_reservations").insert(batch).execute()
+        supabase.table("room_detailed_reservations").insert(
+            batch, returning="minimal"
+        ).execute()
         inserted_res += len(batch)
     print(
         f"room_detailed_reservations: {inserted_res} inserted across "

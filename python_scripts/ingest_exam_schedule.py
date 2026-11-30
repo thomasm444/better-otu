@@ -94,11 +94,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Fetched {len(rows)} exam rows.")
 
     supabase = get_supabase()
-    supabase.table("exam_schedules").delete().eq("term_id", args.term).execute()
+    supabase.table("exam_schedules").delete(returning="minimal").eq("term_id", args.term).execute()
 
     inserted = 0
     for batch in batches(rows):
-        supabase.table("exam_schedules").insert(batch).execute()
+        supabase.table("exam_schedules").insert(batch, returning="minimal").execute()
         inserted += len(batch)
 
     print(f"exam_schedules: replaced term_id={args.term} with {inserted} rows.")

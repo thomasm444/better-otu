@@ -168,7 +168,7 @@ async function collectPagesById<IdType extends string | number>(
 export async function getSearchVocab(
   term: string = CURRENT_TERM,
 ): Promise<Vocab> {
-  "use cache";
+  "use cache: remote";
   cacheLife("days");
   cacheTag("search-vocab");
 
@@ -290,7 +290,7 @@ export async function searchSections(
   filters: SectionSearchFilters,
   page = 1,
 ): Promise<SearchResults> {
-  "use cache";
+  "use cache: remote";
   cacheLife("hours");
   cacheTag("sections");
 
@@ -515,7 +515,7 @@ type RoomBookingDetailRow = {
   building: string | null;
   room_type: string | null;
   capacity: number | null;
-  raw_data: Record<string, unknown> | null;
+  booking_uuid: string | null;
 };
 
 type CampusUnmappedRow = {
@@ -727,8 +727,8 @@ function getContainerSubRooms(externalId: string | null, dbSubRooms: string[] | 
  * Lightweight cached room-ID lookup for weekly schedule normalization.
  */
 async function getCampusMapRoomLookup(): Promise<RoomLookupData> {
-  "use cache";
-  cacheLife("days");
+  "use cache: remote";
+  cacheLife("weeks");
   cacheTag("campus-map-base");
 
   const supabase = getPublicClient();
@@ -784,9 +784,7 @@ async function getCampusMapRoomLookup(): Promise<RoomLookupData> {
 
 const ROOM_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function extractBookingUuid(rawData: unknown): string | null {
-  if (!rawData || typeof rawData !== "object") return null;
-  const candidate = (rawData as Record<string, unknown>).rowId;
+function normalizeBookingUuid(candidate: unknown): string | null {
   return typeof candidate === "string" && ROOM_UUID_RE.test(candidate.trim())
     ? candidate.trim()
     : null;
@@ -795,19 +793,19 @@ function extractBookingUuid(rawData: unknown): string | null {
 /**
  * Returns the live GeoJSON FeatureCollection of all campus spaces & rooms directly
  * from `campus_spaces` + `room_booking_details` + `library_study_rooms` + `campus_unmapped_spaces`,
- * without stale baked schedules. Cached using Next.js 'use cache'.
+ * without stale baked schedules. Cached using Next.js 'use cache: remote'.
  */
 export async function getCampusMapData(
   floor?: string,
   building?: string,
 ): Promise<CampusMapData> {
-  "use cache";
-  cacheLife("days");
+  "use cache: remote";
+  cacheLife("weeks");
   cacheTag("campus-map-base");
 
   const supabase = getPublicClient();
 
-  const [spacesRaw, rbdRowsRaw, unmappedRes, libRes, meetingBuildingRowsRaw] = await Promise.all([
+  const [spacesRaw, rbdRowsRaw, unmappedRes, libRes] = await Promise.all([
     collectPagesById<string>((lastId, limit) => {
       let query = supabase
         .from("campus_spaces")
@@ -824,7 +822,7 @@ export async function getCampusMapData(
     collectPages((from, to) =>
       supabase
         .from("room_booking_details")
-        .select("room, building, room_type, capacity, raw_data")
+        .select("room, building, room_type, capacity, booking_uuid:raw_data->>rowId")
         .order("room", { ascending: true })
         .range(from, to),
     ),
@@ -833,16 +831,6 @@ export async function getCampusMapData(
       .select("room_id, building, room_type, capacity, description")
       .order("room_id", { ascending: true }),
     supabase.from("library_study_rooms").select("room_id, min_capacity, max_capacity"),
-    collectPagesById<number>((lastId, limit) => {
-      let query = supabase
-        .from("course_meetings")
-        .select("id, building, building_description")
-        .eq("term", CURRENT_TERM)
-        .order("id", { ascending: true })
-        .limit(limit);
-      if (lastId !== null) query = query.gt("id", lastId);
-      return query;
-    }).catch(() => []),
   ]);
 
   if (unmappedRes.error) {
@@ -934,7 +922,7 @@ export async function getCampusMapData(
           capacitySource: subRbd?.capacity != null ? "Room Booking System" : null,
           type: subRbd?.room_type || row.room_type || "Classroom",
           isBookable: Boolean(subRbd),
-          bookingUuid: extractBookingUuid(subRbd?.raw_data),
+          bookingUuid: normalizeBookingUuid(subRbd?.booking_uuid),
         };
       }
     }
@@ -959,7 +947,7 @@ export async function getCampusMapData(
         hasSchedule,
         isLibraryRoom,
         isBookable: Boolean(rbdInfo),
-        bookingUuid: extractBookingUuid(rbdInfo?.raw_data),
+        bookingUuid: normalizeBookingUuid(rbdInfo?.booking_uuid),
         ...(rooms ? { rooms } : {}),
         ...(roomsData ? { roomsData } : {}),
       },
@@ -985,27 +973,6 @@ export async function getCampusMapData(
       ? name.slice(0, -suffix.length).trim()
       : name.trim();
   };
-
-  for (const row of meetingBuildingRowsRaw as Array<{
-    building: string | null;
-    building_description: string | null;
-  }>) {
-    const code = row.building?.trim().toUpperCase();
-    const rawDesc = row.building_description?.trim();
-    if (!code || !rawDesc || code === "SYN" || code === "OFFSIT") continue;
-    // Banner truncates building_description at 30 chars (e.g. SIR -> "Software and Informatics Resea")
-    if (
-      rawDesc.length >= 30 &&
-      !rawDesc.endsWith(")") &&
-      !/\b(Building|Hall|Centre|Theatre|Pavilion|Library|Arena)$/i.test(rawDesc)
-    ) {
-      continue;
-    }
-    const cleaned = stripTrailingCode(rawDesc, code);
-    if (cleaned && cleaned.toUpperCase() !== code && !buildingNames[code]) {
-      buildingNames[code] = cleaned;
-    }
-  }
 
   for (const feat of features) {
     const props = feat.properties;
@@ -1035,8 +1002,8 @@ export async function getCampusMapData(
 export async function getCampusMapWeekSchedule(
   rawWeekStart: string,
 ): Promise<CampusMapWeekData> {
-  "use cache";
-  cacheLife({ stale: 300, revalidate: 900, expire: 3600 });
+  "use cache: remote";
+  cacheLife({ stale: 600, revalidate: 1800, expire: 7200 });
   cacheTag("campus-map-week");
 
   const weekStart = clampWeekStart(rawWeekStart);
@@ -1502,8 +1469,8 @@ type ScheduledRoomMeta = {
  * geometry payloads.
  */
 async function getCampusScheduledRoomsMeta(): Promise<ScheduledRoomMeta[]> {
-  "use cache";
-  cacheLife("days");
+  "use cache: remote";
+  cacheLife("weeks");
   cacheTag("campus-map-base");
 
   const supabase = getPublicClient();
@@ -1629,8 +1596,8 @@ export async function getCampusLiveFreeRoomCount(
   dayIndex: number,
   slotStart: number,
 ): Promise<number> {
-  "use cache";
-  cacheLife({ stale: 300, revalidate: 900, expire: 3600 });
+  "use cache: remote";
+  cacheLife({ stale: 600, revalidate: 1800, expire: 7200 });
   cacheTag("campus-map-base", "campus-map-week");
 
   const [scheduledRooms, weekData] = await Promise.all([
@@ -1713,7 +1680,7 @@ export async function getSampleScheduleSections(
   week1Only: Section[];
   week2Only: Section[];
 }> {
-  "use cache";
+  "use cache: remote";
   cacheLife("hours");
   cacheTag("sections");
 
@@ -1821,7 +1788,7 @@ const GITHUB_ACTIONS_URL = `https://github.com/${GITHUB_ACTIONS_REPO}/actions`;
  * across the Supabase tables updated by those workflows.
  */
 export async function getLastUpdatedInfo(): Promise<LastUpdatedInfo | null> {
-  "use cache";
+  "use cache: remote";
   cacheLife("minutes");
 
   try {

@@ -534,7 +534,9 @@ export function CampusMapView() {
     const controller = new AbortController();
     async function loadBaseMap() {
       try {
-        const res = await fetch("/api/campus-map", { signal: controller.signal });
+        const res = await fetch("/api/geodata/campus-map", {
+          signal: controller.signal,
+        });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json: CampusMapData = await res.json();
         if (!controller.signal.aborted) {

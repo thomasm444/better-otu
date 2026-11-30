@@ -834,19 +834,19 @@ def upsert_into_supabase(
     current_ids = {row["id"] for row in prof_rows}
     stale_ids = sorted(existing_ids - current_ids)
     for id_batch in batches(stale_ids, size=200):
-        supabase.table("rmp_professors").delete().in_("id", id_batch).execute()
+        supabase.table("rmp_professors").delete(returning="minimal").in_("id", id_batch).execute()
 
     for batch in batches(prof_rows):
-        supabase.table("rmp_professors").upsert(batch, on_conflict="id").execute()
+        supabase.table("rmp_professors").upsert(batch, on_conflict="id", returning="minimal").execute()
     print(f"rmp_professors: {len(prof_rows)} upserted ({len(stale_ids)} stale deleted)")
 
     # Replace rmp_professor_courses per professor cleanly
     for id_batch in batches(sorted(current_ids), size=200):
-        supabase.table("rmp_professor_courses").delete().in_("professor_id", id_batch).execute()
+        supabase.table("rmp_professor_courses").delete(returning="minimal").in_("professor_id", id_batch).execute()
 
     inserted_courses = 0
     for batch in batches(course_rows):
-        supabase.table("rmp_professor_courses").insert(batch).execute()
+        supabase.table("rmp_professor_courses").insert(batch, returning="minimal").execute()
         inserted_courses += len(batch)
     print(f"rmp_professor_courses: {inserted_courses} inserted")
 

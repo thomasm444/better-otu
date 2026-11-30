@@ -56,6 +56,7 @@ import {
   isPhoneViewport,
   subscribePhoneViewport,
 } from "@/lib/preferences";
+import { useAuth } from "@/components/auth-provider";
 import { createClient } from "@/lib/supabase/client";
 
 interface PortalDashboardProps {
@@ -307,8 +308,11 @@ export function PortalDashboard({
     };
   }, []);
 
+  const { user, authReady } = useAuth();
+
   // Load signed-in user profile, saved schedule courses, and latest degree plan
   useEffect(() => {
+    if (!authReady) return;
     const supabase = createClient();
     let active = true;
 
@@ -510,21 +514,12 @@ export function PortalDashboard({
       if (active) setMiniScheduleBlocks(blocks);
     };
 
-    supabase.auth.getUser().then(({ data }) => {
-      void loadUserData(data.user ?? null);
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      void loadUserData(session?.user ?? null);
-    });
+    void loadUserData(user);
 
     return () => {
       active = false;
-      subscription.unsubscribe();
     };
-  }, []);
+  }, [authReady, user]);
 
   // Fetch live currently available rooms for Campus Map card & Campus Pulse
   useEffect(() => {

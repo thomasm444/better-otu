@@ -1,9 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 
-import { createClient } from "@/lib/supabase/client";
+import { useAuth } from "@/components/auth-provider";
+
+const emptySubscribe = () => () => {};
+const getClientSnapshot = () => true;
+const getServerSnapshot = () => false;
 
 /**
  * Auth-aware footer action on the Privacy Policy page.
@@ -11,29 +15,13 @@ import { createClient } from "@/lib/supabase/client";
  * signed-in users see "Back to Home" linking to `/`.
  */
 export function PrivacyPolicyFooterLink() {
-  const [signedIn, setSignedIn] = useState(false);
-
-  useEffect(() => {
-    const supabase = createClient();
-    let active = true;
-
-    supabase.auth.getUser().then(({ data }) => {
-      if (!active) return;
-      setSignedIn(Boolean(data.user));
-    });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (!active) return;
-      setSignedIn(Boolean(session?.user));
-    });
-
-    return () => {
-      active = false;
-      subscription.unsubscribe();
-    };
-  }, []);
+  const isHydrated = useSyncExternalStore(
+    emptySubscribe,
+    getClientSnapshot,
+    getServerSnapshot,
+  );
+  const { user } = useAuth();
+  const signedIn = isHydrated && Boolean(user);
 
   return (
     <Link
