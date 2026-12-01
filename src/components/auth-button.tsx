@@ -137,17 +137,6 @@ export function AuthButton({
               <span className="hidden max-w-[140px] truncate text-xs text-ink-secondary md:inline">
                 {displayName}
               </span>
-              <Link
-                href="/feedback"
-                aria-current={isFeedbackActive ? "page" : undefined}
-                className={`inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium leading-none transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none ${
-                  isFeedbackActive
-                    ? "border-accent-line bg-accent-soft text-accent-ink"
-                    : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
-                }`}
-              >
-                Feedback
-              </Link>
               <button
                 ref={profileTriggerRef}
                 type="button"
@@ -161,14 +150,17 @@ export function AuthButton({
               >
                 Settings
               </button>
-              <button
-                type="button"
-                onClick={handleSignOut}
-                disabled={submitting}
-                className="inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-md border border-line bg-surface px-2 text-xs font-medium leading-none text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-50"
+              <Link
+                href="/feedback"
+                aria-current={isFeedbackActive ? "page" : undefined}
+                className={`inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium leading-none transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none ${
+                  isFeedbackActive
+                    ? "border-accent-line bg-accent-soft text-accent-ink"
+                    : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
+                }`}
               >
-                {submitting ? "Signing out..." : "Sign out"}
-              </button>
+                Feedback
+              </Link>
             </div>
           ) : (
             <button
