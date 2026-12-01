@@ -761,15 +761,15 @@ export function RequirementsSidebar({
       }
     >
       <div className="sticky top-0 z-10 border-b border-line-subtle bg-surface-subtle/60 px-4 pt-3 pb-2.5 backdrop-blur-sm phone-landscape:static!">
-        <div className="flex items-center justify-between gap-2">
-          <h2 className="text-xs font-medium text-ink">
+        <div>
+          <h2 className="text-sm font-semibold text-ink">
             What you need
           </h2>
-          <span className="truncate text-[11px] text-ink-muted">
+          <p className="mt-0.5 truncate text-xs text-ink-muted">
             {activeTab === "major"
               ? subheader || "—"
               : minorProgram?.name || "No minor selected"}
-          </span>
+          </p>
         </div>
 
         {activeTab === "major" && (

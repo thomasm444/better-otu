@@ -39,6 +39,8 @@ import {
   buildEquivalenceMap,
   buildModel,
   buildOfferingContext,
+  isOffered,
+  offeredIn,
   buildOfferingsMap,
   catalogYearToStartYear,
   courseOf,
@@ -422,6 +424,8 @@ export function DegreePlannerClient({
 
   const menuContainerRef = useRef<HTMLDivElement>(null);
   const plansMenuContainerRef = useRef<HTMLDivElement>(null);
+  const [planSettingsOpen, setPlanSettingsOpen] = useState(false);
+  const planSettingsRef = useRef<HTMLDivElement>(null);
   const degreeEditContainerRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
   const activePickerTermRef = useRef<number | null>(null);
@@ -1069,6 +1073,12 @@ export function DegreePlannerClient({
         !plansMenuContainerRef.current.contains(target)
       ) {
         setPlansMenuOpen(false);
+      }
+      if (
+        planSettingsRef.current &&
+        !planSettingsRef.current.contains(target)
+      ) {
+        setPlanSettingsOpen(false);
       }
       if (
         degreeEditContainerRef.current &&
@@ -1832,6 +1842,18 @@ export function DegreePlannerClient({
       const nextTerms = terms.map((t) => ({ ...t, slots: t.slots.slice() }));
       const targetTerm = nextTerms[termIndex];
       if (!targetTerm) return;
+
+      if (
+        isOffered(code, offeringsMap, nextCustoms) &&
+        !offeredIn(code, targetTerm.season, offeringsMap, nextCustoms, {
+          calendarYear: targetTerm.year,
+          context: offeringContext,
+        })
+      ) {
+        showToast(`${code} is not offered in ${targetTerm.season}`);
+        if (!options?.keepOpen) setPicker(null);
+        return;
+      }
 
       if (slotIndex >= MAX_SLOTS_PER_TERM) {
         showToast(`Maximum of ${MAX_SLOTS_PER_TERM} courses per term`);
@@ -2619,16 +2641,52 @@ export function DegreePlannerClient({
       {/* Sticky Top Header */}
       <header
         ref={headerRef}
-        className="relative z-40 border-b border-line-subtle bg-surface px-4 py-3 phone-landscape:relative! phone-landscape:top-auto! md:sticky md:top-[var(--site-nav-height,2.75rem)] md:bg-surface/95 md:backdrop-blur-sm"
+        className="relative z-40 bg-surface px-4 pt-2 pb-10 phone-landscape:relative! phone-landscape:top-auto! md:sticky md:top-[var(--site-nav-height,2.75rem)] md:bg-surface/95 md:backdrop-blur-sm"
       >
-        <div className="mx-auto flex max-w-[1440px] flex-col gap-3 md:flex-row md:flex-wrap md:items-start md:justify-between lg:flex-nowrap">
-          {/* Left Side: Plans + (+); Plan name; Start year */}
-          <div className="flex flex-col items-start gap-2 md:order-1 md:max-w-[58%] lg:max-w-none">
-            {/* Saved Plans Dropdown + Add Plan (+) */}
-            <div
-              ref={plansMenuContainerRef}
-              className="relative flex items-center gap-1.5"
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-4 md:flex-row md:flex-wrap md:items-center md:justify-between lg:flex-nowrap">
+          {/* Left Side: Compact Plan Settings Dropdown */}
+          <div ref={planSettingsRef} className="relative md:order-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                setPlanSettingsOpen((open) => !open);
+              }}
+              className="inline-flex min-h-8 max-w-[240px] items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink shadow-xs transition-colors hover:border-line-strong hover:bg-surface-subtle"
             >
+              <div className="min-w-0 text-left leading-tight">
+                {program ? (
+                  program.name.includes(" – ") ? (
+                    <>
+                      <div className="truncate font-semibold">
+                        {program.name.split(" – ")[0]}
+                      </div>
+                      <div className="truncate text-[10px] font-normal text-ink-muted">
+                        {program.name.split(" – ").slice(1).join(" – ")}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="truncate font-semibold">{program.name}</div>
+                  )
+                ) : (
+                  <div className="truncate font-semibold">Plan Settings</div>
+                )}
+              </div>
+              <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-accent-ink">
+                {savedPlans.length}
+              </span>
+              <span className="shrink-0 text-[11px] font-medium text-ink-muted">
+                Edit {planSettingsOpen ? "▲" : "▼"}
+              </span>
+            </button>
+
+            {planSettingsOpen && (
+              <div className="absolute top-full left-0 z-50 mt-2 flex w-[min(430px,calc(100vw-2rem))] flex-col items-start gap-2.5 rounded-2xl border border-line bg-surface p-3.5 shadow-xl">
+                {/* Saved Plans Dropdown + Add Plan (+) */}
+                <div
+                  ref={plansMenuContainerRef}
+                  className="relative flex items-center gap-1.5"
+                >
                 <button
                   type="button"
                   onClick={() => {
@@ -2996,11 +3054,13 @@ export function DegreePlannerClient({
                 </select>
               </label>
             </div>
+              </div>
+            )}
           </div>
 
           {/* Middle: Centered Program Search */}
           <div className="flex w-full flex-col items-start md:order-3 lg:order-2 lg:w-auto lg:flex-1 lg:items-center lg:px-4">
-            <div ref={menuContainerRef} className="relative w-full max-w-[300px] md:max-w-sm lg:max-w-[300px] lg:-translate-x-8">
+            <div ref={menuContainerRef} className="relative w-full max-w-[300px] md:max-w-sm lg:max-w-[300px]">
               <svg
                 aria-hidden="true"
                 viewBox="0 0 20 20"
@@ -3023,7 +3083,7 @@ export function DegreePlannerClient({
                 placeholder="Search programs"
                 aria-label="Search programs"
                 autoComplete="off"
-                className="w-full rounded-lg border border-line bg-surface-subtle py-1.5 pr-3 pl-8 text-sm text-ink transition-colors placeholder:text-ink-muted focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
+                className="h-8 w-full rounded-lg border border-line bg-surface-subtle pr-3 pl-8 text-xs text-ink transition-colors placeholder:text-ink-muted focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
               />
               {menuOpen && (
                 <div className="absolute top-10 left-0 z-50 max-h-[60vh] w-[min(430px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)] lg:left-1/2 lg:-translate-x-1/2">
@@ -3067,8 +3127,17 @@ export function DegreePlannerClient({
           {/* Right Side: Credits on top; Reset controls directly below */}
           <div className="flex flex-col items-start gap-1.5 md:order-2 md:items-end lg:order-3">
             {/* Credit Progress Hero */}
-            <div className="flex flex-col items-start gap-0.5 rounded-xl border border-slate-200/80 bg-white/85 px-2.5 py-1 shadow-[0_1px_4px_rgba(15,23,42,0.03)] md:items-end dark:border-slate-800 dark:bg-slate-800/60">
-              <div className="flex items-center gap-1.5">
+            <div
+              title={
+                program
+                  ? creditBreakdown.transfer > 0
+                    ? `${creditBreakdown.planned} cr planned + ${creditBreakdown.transfer} cr transfer = ${creditBreakdown.total} cr`
+                    : `${creditBreakdown.planned} cr planned`
+                  : undefined
+              }
+              className="flex h-8 items-center justify-between rounded-lg border border-slate-200/80 bg-white/85 px-3 shadow-[0_1px_4px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-800/60"
+            >
+              <div className="flex items-center gap-2.5">
                 <strong className="text-sm leading-none font-semibold tracking-tight tabular-nums text-emerald-600 dark:text-emerald-400">
                   {totalPlacedCredits}
                 </strong>
@@ -3076,7 +3145,7 @@ export function DegreePlannerClient({
                   / {totalTarget} cr
                 </span>
                 <div
-                  className="h-2 w-20 overflow-hidden rounded-full bg-slate-200/85 ring-1 ring-inset ring-slate-300/40 sm:w-24 dark:bg-slate-900 dark:ring-slate-700/60"
+                  className="h-2 w-16 overflow-hidden rounded-full bg-slate-200/85 ring-1 ring-inset ring-slate-300/40 sm:w-20 dark:bg-slate-900 dark:ring-slate-700/60"
                   title={`${totalPlacedCredits} completed · ${Math.max(0, totalTarget - totalPlacedCredits)} remaining`}
                 >
                   <div
@@ -3087,35 +3156,24 @@ export function DegreePlannerClient({
                 <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] leading-none font-semibold tabular-nums text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
                   {Math.round(heroPct)}%
                 </span>
-              </div>
-              {program && (
-                <div className="text-[10px] leading-tight text-slate-500 tabular-nums dark:text-slate-400">
-                  {creditBreakdown.transfer > 0
-                    ? `${creditBreakdown.planned} cr planned + ${creditBreakdown.transfer} cr transfer = ${creditBreakdown.total} cr`
-                    : `${creditBreakdown.planned} cr planned`}
-                </div>
-              )}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2 md:justify-end">
-              {previousPlan && (
+                {previousPlan && (
+                  <button
+                    type="button"
+                    onClick={handleRestorePrevious}
+                    className="rounded-md border border-positive-line bg-positive-soft px-2 py-0.5 text-[11px] font-medium text-positive transition-colors hover:opacity-90"
+                  >
+                    Undo reset
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={handleRestorePrevious}
-                  className="rounded-lg border border-positive-line bg-positive-soft px-2.5 py-1 text-xs font-medium text-positive transition-colors hover:opacity-90"
+                  disabled={!program}
+                  onClick={() => setResetConfirmOpen(true)}
+                  className="rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
                 >
-                  Undo reset
+                  Reset to defaults
                 </button>
-              )}
-
-              <button
-                type="button"
-                disabled={!program}
-                onClick={() => setResetConfirmOpen(true)}
-                className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
-              >
-                Reset to defaults
-              </button>
+              </div>
             </div>
           </div>
         </div>
@@ -3531,7 +3589,7 @@ export function DegreePlannerClient({
       )}
 
       {/* Main Layout */}
-      <main className="mx-auto max-w-[1440px] p-4">
+      <main className="mx-auto max-w-[1440px] px-4 pt-2 pb-4">
         {program && model && (
           <div className="sticky top-[var(--site-nav-height,2.75rem)] z-20 -mx-4 -mt-2 mb-3 border-b border-line-subtle bg-canvas px-4 py-2 md:hidden">
             <div className="grid grid-cols-2 rounded-xl border border-line bg-surface p-1 text-xs font-medium shadow-[var(--shadow-sm)]">
