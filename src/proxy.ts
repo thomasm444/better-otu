@@ -48,6 +48,7 @@ function isPublicAuthPath(pathname: string): boolean {
   return (
     pathname === "/login" ||
     pathname === "/privacy-policy" ||
+    pathname.startsWith("/privacy-policy/") ||
     pathname.startsWith("/auth/") ||
     pathname.startsWith("/api/auth/")
   );

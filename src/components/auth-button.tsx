@@ -12,6 +12,15 @@ const emptySubscribe = () => () => {};
 const getClientSnapshot = () => true;
 const getServerSnapshot = () => false;
 
+function isPublicAuthRoute(pathname: string): boolean {
+  return (
+    pathname === "/login" ||
+    pathname.startsWith("/login/") ||
+    pathname === "/privacy-policy" ||
+    pathname.startsWith("/privacy-policy/")
+  );
+}
+
 export function AuthButton({
   compact = false,
   isProfileActive = false,
@@ -30,6 +39,7 @@ export function AuthButton({
     getServerSnapshot,
   );
   const { user, authReady, lastEvent } = useAuth();
+  const prevLastEventRef = useRef(lastEvent);
   const loading = !isHydrated || !authReady;
   const [submitting, setSubmitting] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
@@ -56,7 +66,13 @@ export function AuthButton({
   }, [authReady, user]);
 
   useEffect(() => {
-    if (lastEvent === "SIGNED_OUT" && window.location.pathname !== "/login") {
+    const prevEvent = prevLastEventRef.current;
+    prevLastEventRef.current = lastEvent;
+    if (
+      lastEvent === "SIGNED_OUT" &&
+      prevEvent !== "SIGNED_OUT" &&
+      !isPublicAuthRoute(window.location.pathname)
+    ) {
       router.replace("/login");
       router.refresh();
     }

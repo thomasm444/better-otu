@@ -69,6 +69,7 @@ export function LoginCard() {
   const [nextPath, setNextPath] = useState<string>("/");
   const [gsiReady, setGsiReady] = useState(false);
   const buttonContainerRef = useRef<HTMLDivElement | null>(null);
+  const gsiInitializedRef = useRef(false);
   const nextPathRef = useRef(nextPath);
 
   useEffect(() => {
@@ -93,6 +94,23 @@ export function LoginCard() {
     });
   }, []);
 
+  const renderGsiButton = useCallback(() => {
+    const gsi = window.google?.accounts?.id;
+    const container = buttonContainerRef.current;
+    if (!gsi || !container) return;
+
+    const isDark = document.documentElement.classList.contains("dark");
+    container.innerHTML = "";
+    const width = Math.min(Math.max(container.clientWidth || 360, 240), 400);
+    gsi.renderButton(container, {
+      theme: isDark ? "filled_black" : "outline",
+      size: "large",
+      text: "continue_with",
+      shape: "rectangular",
+      width,
+    });
+  }, []);
+
   const initGsi = useCallback(async () => {
     const gsi = window.google?.accounts?.id;
     const container = buttonContainerRef.current;
@@ -101,7 +119,6 @@ export function LoginCard() {
     const { nonce, hashedNonce } = await generateNoncePair();
     if (!buttonContainerRef.current) return;
 
-    const isDark = document.documentElement.classList.contains("dark");
     gsi.initialize({
       client_id: GOOGLE_CLIENT_ID,
       nonce: hashedNonce,
@@ -141,23 +158,30 @@ export function LoginCard() {
       },
     });
 
-    container.innerHTML = "";
-    const width = Math.min(Math.max(container.clientWidth || 360, 240), 400);
-    gsi.renderButton(container, {
-      theme: isDark ? "filled_black" : "outline",
-      size: "large",
-      text: "continue_with",
-      shape: "rectangular",
-      width,
-    });
+    gsiInitializedRef.current = true;
+    renderGsiButton();
     setGsiReady(true);
-  }, []);
+  }, [renderGsiButton]);
 
   useEffect(() => {
     if (GOOGLE_CLIENT_ID && window.google?.accounts?.id) {
       void initGsi();
     }
   }, [initGsi]);
+
+  useEffect(() => {
+    if (!GOOGLE_CLIENT_ID) return;
+    const observer = new MutationObserver(() => {
+      if (gsiInitializedRef.current) {
+        renderGsiButton();
+      }
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    return () => observer.disconnect();
+  }, [renderGsiButton]);
 
   async function handleGoogleSignIn() {
     setErrorMessage(null);
@@ -258,6 +282,7 @@ export function LoginCard() {
           />
           <div
             ref={buttonContainerRef}
+            style={{ colorScheme: "light" }}
             className="flex min-h-[44px] w-full items-center justify-center"
           />
           {!gsiReady && !submitting && (
