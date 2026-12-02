@@ -8,6 +8,7 @@ import {
   MAX_FEEDBACK_ATTACHMENTS,
   sanitizeAttachmentName,
 } from "@/lib/feedback";
+import { getUserFeedbackUsage } from "@/lib/feedback-server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
@@ -50,6 +51,45 @@ function jsonResponse(body: unknown, status = 200) {
     status,
     headers: PRIVATE_NO_STORE_HEADERS,
   });
+}
+
+async function cleanupAttachments(
+  admin: ReturnType<typeof createAdminClient>,
+  attachments: Array<{ path: string }>,
+) {
+  if (attachments.length === 0) return;
+  await admin.storage
+    .from(FEEDBACK_ATTACHMENTS_BUCKET)
+    .remove(attachments.map((item) => item.path))
+    .catch(() => {});
+}
+
+export async function GET() {
+  const supabase = await createClient();
+  const {
+    data: { user },
+    error: authError,
+  } = await supabase.auth.getUser();
+
+  const userEmail = user?.email?.toLowerCase().trim() ?? "";
+  if (authError || !user || !userEmail.endsWith(ALLOWED_EMAIL_DOMAIN)) {
+    return jsonResponse({ error: "Authentication required." }, 401);
+  }
+
+  try {
+    const usage = await getUserFeedbackUsage(user.id);
+    return jsonResponse({
+      used: usage.used,
+      limit: usage.limit,
+      remaining: usage.remaining,
+    });
+  } catch (err) {
+    console.error("Failed to check feedback submission usage:", err);
+    return jsonResponse(
+      { error: "Failed to check feedback submission limit." },
+      500,
+    );
+  }
 }
 
 export async function POST(request: Request) {
@@ -187,6 +227,32 @@ export async function POST(request: Request) {
   const tableName = type === "bug" ? "bug_reports" : "feature_suggestions";
   const admin = createAdminClient();
 
+  let usage;
+  try {
+    usage = await getUserFeedbackUsage(user.id);
+  } catch (err) {
+    console.error("Failed to check feedback submission usage:", err);
+    await cleanupAttachments(admin, attachments);
+    return jsonResponse(
+      { error: "Failed to check feedback submission limit." },
+      500,
+    );
+  }
+
+  if (usage.used >= usage.limit) {
+    await cleanupAttachments(admin, attachments);
+    return jsonResponse(
+      {
+        error:
+          "You have reached the limit of 5 open feedback submissions. Wait until an existing submission is resolved before submitting another.",
+        used: usage.used,
+        limit: usage.limit,
+        remaining: 0,
+      },
+      409,
+    );
+  }
+
   const { data, error: insertError } = await admin
     .from(tableName)
     .insert({
@@ -196,23 +262,33 @@ export async function POST(request: Request) {
       contact_email: contactEmail,
       is_anonymous: contactEmail === null,
       attachments,
+      submitter_hash: usage.submitterHash,
     })
     .select("id")
     .single();
 
   if (insertError) {
-    console.error(`Failed to insert into ${tableName}:`, insertError);
-    if (attachments.length > 0) {
-      await admin.storage
-        .from(FEEDBACK_ATTACHMENTS_BUCKET)
-        .remove(attachments.map((item) => item.path))
-        .catch(() => {});
+    await cleanupAttachments(admin, attachments);
+    if (insertError.code === "23514") {
+      return jsonResponse(
+        {
+          error:
+            "You have reached the limit of 5 open feedback submissions. Wait until an existing submission is resolved before submitting another.",
+          used: usage.limit,
+          limit: usage.limit,
+          remaining: 0,
+        },
+        409,
+      );
     }
+    console.error(`Failed to insert into ${tableName}:`, insertError);
     return jsonResponse(
       { error: "Failed to submit feedback. Please try again later." },
       500,
     );
   }
+
+  const nextUsed = usage.used + 1;
 
   return jsonResponse(
     {
@@ -221,6 +297,9 @@ export async function POST(request: Request) {
       type,
       anonymous: contactEmail === null,
       attachmentCount: attachments.length,
+      used: nextUsed,
+      limit: usage.limit,
+      remaining: Math.max(0, usage.limit - nextUsed),
     },
     201,
   );

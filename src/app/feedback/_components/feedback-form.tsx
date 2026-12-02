@@ -12,6 +12,7 @@ import {
   isAllowedAttachmentMimeType,
   MAX_FEEDBACK_ATTACHMENT_BYTES,
   MAX_FEEDBACK_ATTACHMENTS,
+  MAX_OPEN_FEEDBACK_SUBMISSIONS,
   type FeedbackAttachment,
   type FeedbackType,
 } from "@/lib/feedback";
@@ -41,6 +42,12 @@ interface SignedUploadSlot {
   sizeBytes: number;
 }
 
+interface FeedbackUsageState {
+  used: number;
+  limit: number;
+  remaining: number;
+}
+
 export function FeedbackForm() {
   const { user } = useAuth();
   const [type, setType] = useState<FeedbackType>("feature");
@@ -53,6 +60,8 @@ export function FeedbackForm() {
   const [isDragging, setIsDragging] = useState(false);
   const [includeEmail, setIncludeEmail] = useState(false);
   const [contactEmail, setContactEmail] = useState("");
+  const [usage, setUsage] = useState<FeedbackUsageState | null>(null);
+  const [usageLoading, setUsageLoading] = useState(true);
   const [submitPhase, setSubmitPhase] = useState<
     "idle" | "uploading" | "submitting"
   >("idle");
@@ -64,6 +73,10 @@ export function FeedbackForm() {
   } | null>(null);
 
   const submitting = submitPhase !== "idle";
+  const effectiveLimit = usage?.limit ?? MAX_OPEN_FEEDBACK_SUBMISSIONS;
+  const effectiveUsed = usage?.used ?? 0;
+  const limitReached = usage !== null && usage.remaining <= 0;
+  const formDisabled = submitting || limitReached;
 
   useEffect(() => {
     attachmentsRef.current = attachments;
@@ -77,6 +90,35 @@ export function FeedbackForm() {
     };
   }, []);
 
+  useEffect(() => {
+    let active = true;
+
+    fetch("/api/feedback", { cache: "no-store" })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as FeedbackUsageState;
+      })
+      .then((data) => {
+        if (!active) return;
+        if (
+          data &&
+          typeof data.used === "number" &&
+          typeof data.limit === "number" &&
+          typeof data.remaining === "number"
+        ) {
+          setUsage(data);
+        }
+        setUsageLoading(false);
+      })
+      .catch(() => {
+        if (active) setUsageLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   function handleToggleIncludeEmail(checked: boolean) {
     setIncludeEmail(checked);
     if (checked && !contactEmail.trim() && user?.email) {
@@ -85,6 +127,7 @@ export function FeedbackForm() {
   }
 
   function addFiles(incoming: FileList | File[]) {
+    if (limitReached) return;
     const fileArray = Array.from(incoming);
     if (fileArray.length === 0) return;
 
@@ -138,7 +181,7 @@ export function FeedbackForm() {
   }
 
   function handlePaste(e: React.ClipboardEvent<HTMLFormElement>) {
-    if (submitting) return;
+    if (formDisabled) return;
     const pastedImages = Array.from(e.clipboardData.files).filter((file) =>
       file.type.startsWith("image/"),
     );
@@ -167,7 +210,21 @@ export function FeedbackForm() {
     const urlPayload = (await urlRes.json().catch(() => ({}))) as {
       uploads?: SignedUploadSlot[];
       error?: string;
+      used?: number;
+      limit?: number;
+      remaining?: number;
     };
+    if (
+      typeof urlPayload.used === "number" &&
+      typeof urlPayload.limit === "number" &&
+      typeof urlPayload.remaining === "number"
+    ) {
+      setUsage({
+        used: urlPayload.used,
+        limit: urlPayload.limit,
+        remaining: urlPayload.remaining,
+      });
+    }
     if (
       !urlRes.ok ||
       !urlPayload.uploads ||
@@ -216,6 +273,7 @@ export function FeedbackForm() {
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    if (limitReached) return;
     setErrorMessage(null);
 
     const trimmedTitle = title.trim();
@@ -263,7 +321,21 @@ export function FeedbackForm() {
         error?: string;
         anonymous?: boolean;
         attachmentCount?: number;
+        used?: number;
+        limit?: number;
+        remaining?: number;
       };
+      if (
+        typeof payload.used === "number" &&
+        typeof payload.limit === "number" &&
+        typeof payload.remaining === "number"
+      ) {
+        setUsage({
+          used: payload.used,
+          limit: payload.limit,
+          remaining: payload.remaining,
+        });
+      }
       if (!res.ok) {
         throw new Error(payload.error ?? "Failed to submit feedback.");
       }
@@ -314,19 +386,29 @@ export function FeedbackForm() {
               ? "anonymously."
               : "with your contact email in case we need to follow up."}
           </p>
+          {usage && (
+            <p className="mt-2 text-xs font-medium text-ink-muted tabular-nums">
+              {usage.used} of {usage.limit} open submissions used
+              {limitReached
+                ? " — limit reached until an existing submission is resolved."
+                : "."}
+            </p>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-3 border-t border-line-subtle pt-5">
-          <button
-            type="button"
-            onClick={() => {
-              setSubmittedState(null);
-              setErrorMessage(null);
-            }}
-            className="inline-flex cursor-pointer items-center rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
-          >
-            Submit another
-          </button>
+          {!limitReached && (
+            <button
+              type="button"
+              onClick={() => {
+                setSubmittedState(null);
+                setErrorMessage(null);
+              }}
+              className="inline-flex cursor-pointer items-center rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
+            >
+              Submit another
+            </button>
+          )}
           <Link
             href="/"
             className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-4 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
@@ -343,8 +425,69 @@ export function FeedbackForm() {
 
   return (
     <form onSubmit={handleSubmit} onPaste={handlePaste} className="space-y-6">
+      {/* Open Feedback Submission Cap Banner */}
+      <div
+        role={limitReached ? "status" : undefined}
+        className={`rounded-xl border px-4 py-3 ${
+          limitReached
+            ? "border-warning-line bg-warning-soft"
+            : "border-line bg-surface-subtle/50"
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span
+            className={`text-xs font-semibold ${
+              limitReached ? "text-warning" : "text-ink"
+            }`}
+          >
+            {limitReached
+              ? `Submission limit reached (${effectiveUsed}/${effectiveLimit})`
+              : "Feedback submission limit"}
+          </span>
+          <span
+            className={`font-mono text-xs font-medium tabular-nums ${
+              limitReached ? "text-warning" : "text-ink-secondary"
+            }`}
+          >
+            {usageLoading
+              ? `— / ${effectiveLimit} open`
+              : usage
+                ? `${usage.used} / ${usage.limit} open`
+                : `Max ${effectiveLimit} open`}
+          </span>
+        </div>
+
+        <div
+          aria-hidden="true"
+          className="mt-2 grid grid-cols-5 gap-1.5"
+        >
+          {Array.from({ length: effectiveLimit }).map((_, idx) => (
+            <span
+              key={idx}
+              className={`h-1.5 rounded-full transition-colors ${
+                usage && idx < usage.used
+                  ? limitReached
+                    ? "bg-warning"
+                    : "bg-accent"
+                  : "bg-line"
+              }`}
+            />
+          ))}
+        </div>
+
+        <p
+          className={`mt-2 text-xs leading-relaxed ${
+            limitReached ? "text-warning" : "text-ink-muted"
+          }`}
+        >
+          {limitReached
+            ? `You have ${effectiveUsed} unresolved feedback submissions across bug reports and feature suggestions. Wait until an existing submission is resolved before submitting another.`
+            : `Each user can have up to ${effectiveLimit} open submissions at a time (bugs and feature ideas combined). Slots free up once existing submissions are resolved.`}
+        </p>
+      </div>
+
       {/* Feedback Type Selector — Feature Suggestion first & default */}
-      <fieldset>
+      <fieldset disabled={formDisabled}>
         <legend className="text-xs font-semibold text-ink">
           What kind of feedback is this?
         </legend>
@@ -353,8 +496,8 @@ export function FeedbackForm() {
             type="button"
             onClick={() => setType("feature")}
             aria-pressed={type === "feature"}
-            disabled={submitting}
-            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-60 ${
+            disabled={formDisabled}
+            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
               type === "feature"
                 ? "border-accent-line bg-accent-soft text-ink ring-1 ring-inset ring-accent-line"
                 : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
@@ -372,8 +515,8 @@ export function FeedbackForm() {
             type="button"
             onClick={() => setType("bug")}
             aria-pressed={type === "bug"}
-            disabled={submitting}
-            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-60 ${
+            disabled={formDisabled}
+            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
               type === "bug"
                 ? "border-accent-line bg-accent-soft text-ink ring-1 ring-inset ring-accent-line"
                 : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
@@ -399,7 +542,7 @@ export function FeedbackForm() {
           id="feedback-area"
           value={pageArea}
           onChange={(e) => setPageArea(e.target.value)}
-          disabled={submitting}
+          disabled={formDisabled}
           className="mt-1.5 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
         >
           {PAGE_AREAS.map((area) => (
@@ -430,7 +573,7 @@ export function FeedbackForm() {
           maxLength={200}
           value={title}
           onChange={(e) => setTitle(e.target.value)}
-          disabled={submitting}
+          disabled={formDisabled}
           placeholder={
             type === "bug"
               ? "e.g. Course details modal closes immediately on phone"
@@ -460,7 +603,7 @@ export function FeedbackForm() {
           maxLength={4000}
           value={description}
           onChange={(e) => setDescription(e.target.value)}
-          disabled={submitting}
+          disabled={formDisabled}
           placeholder={
             type === "bug"
               ? "Include what you were doing, what you expected to happen, and whether you're on phone or computer..."
@@ -489,7 +632,7 @@ export function FeedbackForm() {
           id="feedback-screenshots"
           type="file"
           accept={ALLOWED_ATTACHMENT_MIME_TYPES.join(",")}
-          disabled={submitting || !canAttachMore}
+          disabled={formDisabled || !canAttachMore}
           onChange={(e) => {
             if (e.target.files) {
               addFiles(e.target.files);
@@ -503,13 +646,13 @@ export function FeedbackForm() {
           <div
             onDragOver={(e) => {
               e.preventDefault();
-              if (!submitting) setIsDragging(true);
+              if (!formDisabled) setIsDragging(true);
             }}
             onDragLeave={() => setIsDragging(false)}
             onDrop={(e) => {
               e.preventDefault();
               setIsDragging(false);
-              if (!submitting && e.dataTransfer.files.length > 0) {
+              if (!formDisabled && e.dataTransfer.files.length > 0) {
                 addFiles(e.dataTransfer.files);
               }
             }}
@@ -521,7 +664,7 @@ export function FeedbackForm() {
           >
             <button
               type="button"
-              disabled={submitting}
+              disabled={formDisabled}
               onClick={() => fileInputRef.current?.click()}
               className="flex w-full cursor-pointer flex-col items-center justify-center gap-1 px-4 py-5 text-center focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -553,7 +696,7 @@ export function FeedbackForm() {
                   />
                   <button
                     type="button"
-                    disabled={submitting}
+                    disabled={formDisabled}
                     onClick={() => removeAttachment(item.id)}
                     aria-label={`Remove ${item.file.name}`}
                     className="absolute top-1.5 right-1.5 inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full bg-[#0b1018]/75 text-xs font-semibold text-white transition-colors hover:bg-[#0b1018] focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-50"
@@ -582,7 +725,7 @@ export function FeedbackForm() {
             type="checkbox"
             checked={includeEmail}
             onChange={(e) => handleToggleIncludeEmail(e.target.checked)}
-            disabled={submitting}
+            disabled={formDisabled}
             className="mt-0.5 h-4 w-4 rounded border-line text-accent focus:ring-2 focus:ring-focus"
           />
           <span className="min-w-0">
@@ -591,8 +734,8 @@ export function FeedbackForm() {
             </span>
             <span className="mt-0.5 block text-xs text-ink-muted">
               {includeEmail
-                ? "We'll only use this if we need more context or want to let you know when it's fixed."
-                : "Leave unchecked to submit anonymously — your email and account will not be recorded."}
+                ? "We'll only use this if we need more context or want to let you know when it's resolved. All submissions count toward your 5-item limit."
+                : "Leave unchecked to submit anonymously — your email won't be recorded, though this still counts toward your 5-item limit."}
             </span>
           </span>
         </label>
@@ -609,7 +752,7 @@ export function FeedbackForm() {
               maxLength={320}
               value={contactEmail}
               onChange={(e) => setContactEmail(e.target.value)}
-              disabled={submitting}
+              disabled={formDisabled}
               placeholder="name@ontariotechu.net"
               className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
             />
@@ -639,16 +782,18 @@ export function FeedbackForm() {
 
         <button
           type="submit"
-          disabled={submitting}
+          disabled={formDisabled}
           className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-brand px-5 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60"
         >
-          {submitPhase === "uploading"
-            ? "Uploading screenshot..."
-            : submitPhase === "submitting"
-              ? "Submitting..."
-              : type === "bug"
-                ? "Submit Bug Report"
-                : "Submit Feature Suggestion"}
+          {limitReached
+            ? `Limit reached (${effectiveUsed}/${effectiveLimit})`
+            : submitPhase === "uploading"
+              ? "Uploading screenshot..."
+              : submitPhase === "submitting"
+                ? "Submitting..."
+                : type === "bug"
+                  ? "Submit Bug Report"
+                  : "Submit Feature Suggestion"}
         </button>
       </div>
     </form>

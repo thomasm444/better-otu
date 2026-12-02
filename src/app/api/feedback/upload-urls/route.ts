@@ -8,6 +8,7 @@ import {
   MIME_TO_EXTENSION,
   sanitizeAttachmentName,
 } from "@/lib/feedback";
+import { getUserFeedbackUsage } from "@/lib/feedback-server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
@@ -44,6 +45,28 @@ export async function POST(request: Request) {
   const userEmail = user?.email?.toLowerCase().trim() ?? "";
   if (authError || !user || !userEmail.endsWith(ALLOWED_EMAIL_DOMAIN)) {
     return jsonResponse({ error: "Authentication required." }, 401);
+  }
+
+  try {
+    const usage = await getUserFeedbackUsage(user.id);
+    if (usage.used >= usage.limit) {
+      return jsonResponse(
+        {
+          error:
+            "You have reached the limit of 5 open feedback submissions. Wait until an existing submission is resolved before submitting another.",
+          used: usage.used,
+          limit: usage.limit,
+          remaining: 0,
+        },
+        409,
+      );
+    }
+  } catch (err) {
+    console.error("Failed to check feedback submission usage:", err);
+    return jsonResponse(
+      { error: "Failed to check feedback submission limit." },
+      500,
+    );
   }
 
   let body: UploadUrlsPayload;

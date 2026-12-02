@@ -8,6 +8,7 @@ export interface FeedbackAttachment {
 }
 
 export const FEEDBACK_ATTACHMENTS_BUCKET = "feedback-attachments";
+export const MAX_OPEN_FEEDBACK_SUBMISSIONS = 5;
 export const MAX_FEEDBACK_ATTACHMENTS = 1;
 export const MAX_FEEDBACK_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB
 
