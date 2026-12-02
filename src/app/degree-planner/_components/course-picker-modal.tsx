@@ -10,10 +10,13 @@ import {
   createCourseRecommender,
   creditsOf,
   earnedCodes,
+  evalBannerRestrictions,
   evalPrereq,
   evaluateDegreeRules,
   findBucket,
   findEquivalentInSet,
+  futureOfferingCaveat,
+  lastOfferedInSeason,
   matchesBucket,
   matchingBuckets,
   MAX_SLOTS_PER_TERM,
@@ -624,7 +627,21 @@ export function CoursePickerModal({
     }
     if (filterPrereq) {
       rows = rows.filter((c) => {
-        if (evalPrereq(c.prerequisite_ast, completed, evalCtx) === false) {
+        const concSet = new Set([
+          ...(c.prerequisite_concurrency_codes ?? []),
+          ...(c.corequisite_codes ?? []),
+        ]);
+        const effCompleted =
+          concSet.size > 0
+            ? (() => {
+                const s = new Set(completed);
+                for (const cc of concSet) {
+                  if (completedOrCurrent.has(cc)) s.add(cc);
+                }
+                return s;
+              })()
+            : completed;
+        if (evalPrereq(c.prerequisite_ast, effCompleted, evalCtx) === false) {
           return false;
         }
         if (
@@ -633,12 +650,20 @@ export function CoursePickerModal({
         ) {
           return false;
         }
-        if ((c.credit_restriction_codes ?? []).length > 0) {
-          const hasConflict = (c.credit_restriction_codes ?? []).some(
-            (rc) =>
-              rc !== c.code && Boolean(findEquivalentInSet(rc, placed, equivMap)),
-          );
+        const conflictCodes = [
+          ...(c.credit_restriction_codes ?? []),
+          ...(c.mutual_exclusion_codes ?? []),
+        ];
+        if (conflictCodes.length > 0) {
+          const hasConflict = conflictCodes.some((rc) => {
+            if (rc === c.code) return false;
+            const matched = findEquivalentInSet(rc, placed, equivMap);
+            return Boolean(matched && matched !== c.code);
+          });
           if (hasConflict) return false;
+        }
+        if (evalBannerRestrictions(c.banner_restrictions, evalCtx).status === "blocked") {
+          return false;
         }
         return true;
       });
@@ -1000,15 +1025,36 @@ export function CoursePickerModal({
   };
 
   const renderCourseRow = (course: CatalogCourse) => {
-    const check = evalPrereq(course.prerequisite_ast, completed, evalCtx);
+    const concSet = new Set([
+      ...(course.prerequisite_concurrency_codes ?? []),
+      ...(course.corequisite_codes ?? []),
+    ]);
+    const effCompleted =
+      concSet.size > 0
+        ? (() => {
+            const s = new Set(completed);
+            for (const cc of concSet) {
+              if (completedOrCurrent.has(cc)) s.add(cc);
+            }
+            return s;
+          })()
+        : completed;
+    const check = evalPrereq(course.prerequisite_ast, effCompleted, evalCtx);
     const coreqCheck = course.corequisite_ast
       ? evalPrereq(course.corequisite_ast, completedOrCurrent, evalCtx)
       : true;
-    const restrictionConflicts = (course.credit_restriction_codes ?? []).filter(
-      (rc) =>
-        rc !== course.code &&
-        Boolean(findEquivalentInSet(rc, placed, equivMap)),
-    );
+    const conflictCodes = [
+      ...new Set([
+        ...(course.credit_restriction_codes ?? []),
+        ...(course.mutual_exclusion_codes ?? []),
+      ]),
+    ];
+    const restrictionConflicts = conflictCodes.filter((rc) => {
+      if (rc === course.code) return false;
+      const matched = findEquivalentInSet(rc, placed, equivMap);
+      return Boolean(matched && matched !== course.code);
+    });
+    const bannerRestr = evalBannerRestrictions(course.banner_restrictions, evalCtx);
     const used = placed.has(course.code);
     const rec = !used ? recommendationMap.get(course.code) : undefined;
     const isExpanded = expandedCourseCode === course.code;
@@ -1051,16 +1097,38 @@ export function CoursePickerModal({
           academicBaseYear,
           context: offeringContext,
         });
+    const lastSeasonLabel = isOfferedThisTerm
+      ? lastOfferedInSeason(
+          course.code,
+          term.season,
+          calYear,
+          offeringsMap,
+          customs,
+          offeringContext,
+        )
+      : null;
     const offered = isOfferedThisTerm
-      ? `Offered in ${term.season} ${calYear}`
+      ? lastSeasonLabel
+        ? `Last offered in ${lastSeasonLabel}`
+        : `Offered in ${term.season} ${calYear}`
       : yearTerms.length > 0
         ? `Offered in ${yearTerms.join(" · ")}`
         : `Not offered in ${academicBaseYear}–${academicBaseYear + 1}`;
+    const futureCaveat = isOfferedThisTerm
+      ? futureOfferingCaveat(
+          course.code,
+          term.season,
+          calYear,
+          offeringsMap,
+          customs,
+          offeringContext,
+        )
+      : null;
 
     let missingText = "";
     if (check === false) {
       const missing = course.prerequisite_codes.filter(
-        (c) => !completed.has(c),
+        (c) => !effCompleted.has(c),
       );
       if (missing.length > 0) {
         missingText = `needs ${missing.join(" / ")}`;
@@ -1076,14 +1144,18 @@ export function CoursePickerModal({
       );
       missingText = `needs coreq ${missingCoreqs.join(" / ") || "required"}`;
     } else if (restrictionConflicts.length > 0) {
-      missingText = `credit restriction with ${restrictionConflicts.join(" / ")}`;
+      missingText = `mutual exclusion / credit restriction with ${restrictionConflicts.join(" / ")}`;
+    } else if (bannerRestr.status === "blocked") {
+      missingText = bannerRestr.reason ?? "restricted";
     }
     const hasUnmetGate =
       check === false ||
       coreqCheck === false ||
-      restrictionConflicts.length > 0;
+      restrictionConflicts.length > 0 ||
+      bannerRestr.status === "blocked";
     const hasUnknownGate =
-      !hasUnmetGate && (check === null || coreqCheck === null);
+      !hasUnmetGate &&
+      (check === null || coreqCheck === null || bannerRestr.status === "approval");
 
     const { title: displayTitle, isFallback: isTitleFallback } =
       getCourseDisplayTitle(course);
@@ -1152,8 +1224,18 @@ export function CoursePickerModal({
                   · {missingText}
                 </span>
               )}
+              {!hasUnmetGate && futureCaveat && (
+                <span
+                  title={futureCaveat}
+                  className="text-amber-700/90 dark:text-amber-400/90"
+                >
+                  · not in latest {term.season}, may not run in {term.season} {calYear}
+                </span>
+              )}
               {hasUnknownGate && (
-                <span className="text-zinc-400">· conditions</span>
+                <span className="text-zinc-400">
+                  · {bannerRestr.status === "approval" ? bannerRestr.reason : "conditions"}
+                </span>
               )}
             </div>
           </div>
@@ -1273,6 +1355,34 @@ export function CoursePickerModal({
                   </span>
                 </div>
               )}
+              {(course.mutual_exclusion_text ||
+                (course.mutual_exclusion_codes ?? []).length > 0) && (
+                <div>
+                  <span className="font-medium text-ink">
+                    Mutual exclusions:{" "}
+                  </span>
+                  <span>
+                    {course.mutual_exclusion_text ||
+                      (course.mutual_exclusion_codes ?? []).join(", ")}
+                  </span>
+                </div>
+              )}
+              {course.banner_restrictions_text && (
+                <div>
+                  <span className="font-medium text-ink">
+                    Enrollment restrictions:{" "}
+                  </span>
+                  <span
+                    className={
+                      bannerRestr.status === "blocked"
+                        ? "text-amber-700 dark:text-amber-400"
+                        : undefined
+                    }
+                  >
+                    {course.banner_restrictions_text}
+                  </span>
+                </div>
+              )}
               <div>
                 <span className="font-medium text-ink">
                   Offerings ({academicBaseYear}–{academicBaseYear + 1}):{" "}
@@ -1282,6 +1392,11 @@ export function CoursePickerModal({
                     ? detailOfferings.join(" · ")
                     : "None recorded for this year"}
                 </span>
+                {futureCaveat && (
+                  <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                    ℹ {futureCaveat}
+                  </div>
+                )}
               </div>
               {detailBuckets.length > 0 && (
                 <div>

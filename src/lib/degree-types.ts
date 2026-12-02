@@ -11,6 +11,39 @@ export type PrereqAstNode =
   | { type: "and"; items: PrereqAstNode[] }
   | { type: "or"; items: PrereqAstNode[] };
 
+export type BannerRestrictionCategories = {
+  levels?: string[];
+  colleges?: string[];
+  majors?: string[];
+  classes?: string[];
+  degrees?: string[];
+  fields_of_study?: string[];
+  programs?: string[];
+  concentrations?: string[];
+  cohorts?: string[];
+};
+
+export type BannerRestrictions = {
+  must?: BannerRestrictionCategories;
+  cannot?: BannerRestrictionCategories;
+  special_approvals?: string[];
+};
+
+export type CourseBannerRule = {
+  subject_course: string;
+  code: string;
+  source_term: string;
+  prerequisite_ast: PrereqAstNode | null;
+  prerequisite_codes: string[];
+  prerequisite_text: string | null;
+  corequisite_codes: string[];
+  corequisite_text: string | null;
+  mutual_exclusion_codes: string[];
+  mutual_exclusion_text: string | null;
+  restrictions: BannerRestrictions | null;
+  restrictions_text: string | null;
+};
+
 export type CatalogCourse = {
   code: string;
   catalog_year?: string;
@@ -32,11 +65,22 @@ export type CatalogCourse = {
   prerequisite_codes: string[];
   prerequisite_text: string | null;
   prerequisite_ast: PrereqAstNode | null;
+  prerequisite_concurrency_codes?: string[];
+  prerequisite_concurrency_text?: string | null;
   corequisite_codes?: string[];
   corequisite_text?: string | null;
   corequisite_ast?: PrereqAstNode | null;
   credit_restriction_codes?: string[];
   credit_restriction_text?: string | null;
+  banner_prerequisite_ast?: PrereqAstNode | null;
+  banner_prerequisite_codes?: string[];
+  banner_prerequisite_text?: string | null;
+  banner_corequisite_codes?: string[];
+  banner_corequisite_text?: string | null;
+  mutual_exclusion_codes?: string[];
+  mutual_exclusion_text?: string | null;
+  banner_restrictions?: BannerRestrictions | null;
+  banner_restrictions_text?: string | null;
   formerly_codes?: string[];
   calendar_url: string | null;
 };

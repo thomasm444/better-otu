@@ -53,6 +53,7 @@ import {
   findEquivalentInSet,
   findProgramInCatalogYear,
   firstFreeSlot,
+  futureOfferingCaveat,
   matchesBucket,
   MAX_SLOTS_PER_TERM,
   MAX_START_YEAR,
@@ -3889,6 +3890,17 @@ export function DegreePlannerClient({
                                 },
                               ),
                           );
+                          const dragOfferedCaveat =
+                            isOfferedForDrag && draggingCourse
+                              ? futureOfferingCaveat(
+                                  draggingCourse.code,
+                                  term.season,
+                                  calYear,
+                                  offeringsMap,
+                                  customs,
+                                  offeringContext,
+                                )
+                              : null;
                           const isAppendOfferedHint =
                             isOfferedForDrag && firstEmpty === -1;
 
@@ -4067,16 +4079,25 @@ export function DegreePlannerClient({
                                             effectiveDropSlot,
                                           );
                                         }}
+                                        title={
+                                          isSlotOfferedHint && dragOfferedCaveat
+                                            ? dragOfferedCaveat
+                                            : undefined
+                                        }
                                         className={`flex min-h-[38px] w-full items-center justify-center rounded-xl border border-dashed px-2 text-[12px] font-medium whitespace-nowrap transition-colors ${
                                           isDragOver
                                             ? "border-sky-400 bg-sky-50 text-sky-600 ring-2 ring-sky-400/35 dark:bg-sky-950/40"
                                             : isSlotOfferedHint
-                                              ? "border-emerald-400 bg-emerald-50/45 text-emerald-700 ring-1 ring-emerald-400/40 dark:border-emerald-500/80 dark:bg-emerald-950/30 dark:text-emerald-300"
+                                              ? dragOfferedCaveat
+                                                ? "border-amber-400 bg-amber-50/55 text-amber-800 ring-1 ring-amber-400/45 dark:border-amber-500/80 dark:bg-amber-950/35 dark:text-amber-300"
+                                                : "border-emerald-400 bg-emerald-50/45 text-emerald-700 ring-1 ring-emerald-400/40 dark:border-emerald-500/80 dark:bg-emerald-950/30 dark:text-emerald-300"
                                               : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
                                         }`}
                                       >
                                         {isSlotOfferedHint
-                                          ? `Offered ${term.season} · Drop here`
+                                          ? dragOfferedCaveat
+                                            ? `May not run ${term.season} · Drop here`
+                                            : `Offered ${term.season} · Drop here`
                                           : "+ Add course"}
                                       </button>
                                     );
@@ -4326,16 +4347,25 @@ export function DegreePlannerClient({
                                         targetSlot,
                                       );
                                     }}
+                                    title={
+                                      isAppendOfferedHint && dragOfferedCaveat
+                                        ? dragOfferedCaveat
+                                        : undefined
+                                    }
                                     className={`flex min-h-[36px] w-full items-center justify-center rounded-xl border border-dashed px-2 text-[12px] font-medium whitespace-nowrap transition-colors ${
                                       isAppendDragOver
                                         ? "border-sky-400 bg-sky-50 text-sky-600 ring-2 ring-sky-400/35 dark:bg-sky-950/40"
                                         : isAppendOfferedHint
-                                          ? "border-emerald-400 bg-emerald-50/45 text-emerald-700 ring-1 ring-emerald-400/40 dark:border-emerald-500/80 dark:bg-emerald-950/30 dark:text-emerald-300"
+                                          ? dragOfferedCaveat
+                                            ? "border-amber-400 bg-amber-50/55 text-amber-800 ring-1 ring-amber-400/45 dark:border-amber-500/80 dark:bg-amber-950/35 dark:text-amber-300"
+                                            : "border-emerald-400 bg-emerald-50/45 text-emerald-700 ring-1 ring-emerald-400/40 dark:border-emerald-500/80 dark:bg-emerald-950/30 dark:text-emerald-300"
                                           : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
                                     }`}
                                   >
                                     {isAppendOfferedHint
-                                      ? `Offered ${term.season} · Drop here`
+                                      ? dragOfferedCaveat
+                                        ? `May not run ${term.season} · Drop here`
+                                        : `Offered ${term.season} · Drop here`
                                       : "+ Add course"}
                                   </button>
                                 )}
@@ -4898,6 +4928,16 @@ function CourseDetailsModal({
     academicBaseYear,
     context: offeringContext,
   });
+  const futureCaveat = term
+    ? futureOfferingCaveat(
+        selectedCourse.code,
+        term.season,
+        calYear,
+        offeringsMap,
+        customs,
+        offeringContext,
+      )
+    : null;
   const countsToward = course
     ? computeCountsTowardEntries({
         code: selectedCourse.code,
@@ -5000,6 +5040,11 @@ function CourseDetailsModal({
                 : `Not offered in ${academicBaseYear}–${academicBaseYear + 1}`}
             </span>
           </div>
+          {futureCaveat && flag?.title !== futureCaveat && (
+            <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-300">
+              ℹ {futureCaveat}
+            </div>
+          )}
 
           {course && !("custom" in course) && (
             <div className="flex justify-between gap-4">
@@ -5039,6 +5084,34 @@ function CourseDetailsModal({
                 <span className="text-right text-ink-secondary">
                   {course.credit_restriction_text ||
                     (course.credit_restriction_codes ?? []).join(", ")}
+                </span>
+              </div>
+            )}
+
+          {course &&
+            !("custom" in course) &&
+            (course.mutual_exclusion_text ||
+              (course.mutual_exclusion_codes ?? []).length > 0) && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-ink-muted">
+                  Mutual exclusions
+                </span>
+                <span className="text-right text-ink-secondary">
+                  {course.mutual_exclusion_text ||
+                    (course.mutual_exclusion_codes ?? []).join(", ")}
+                </span>
+              </div>
+            )}
+
+          {course &&
+            !("custom" in course) &&
+            course.banner_restrictions_text && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-ink-muted">
+                  Enrollment restrictions
+                </span>
+                <span className="text-right text-ink-secondary">
+                  {course.banner_restrictions_text}
                 </span>
               </div>
             )}

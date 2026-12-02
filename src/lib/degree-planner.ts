@@ -1,4 +1,5 @@
 import type {
+  BannerRestrictions,
   CatalogCourse,
   ChooseGroup,
   CourseOffering,
@@ -372,6 +373,86 @@ export function offeredIn(
   return false;
 }
 
+/**
+ * For future terms not yet in `context.knownTermKeys`, returns the latest
+ * recorded `<Season> <Year>` (prior to `calendarYear`) in which `code` ran.
+ * Returns `null` when `calendarYear` is a known term or no prior year exists.
+ */
+export function lastOfferedInSeason(
+  code: string,
+  season: TermSeason,
+  calendarYear: number,
+  offeringsMap: Map<string, OfferingEntry>,
+  customs: Map<string, CustomCourse>,
+  context?: OfferingContext,
+): string | null {
+  if (!context || customs.has(code)) return null;
+  if (context.knownTermKeys.has(termKey(season, calendarYear))) return null;
+
+  const entry = offeringOf(code, offeringsMap);
+  if (!entry) return null;
+
+  let lastYear: number | null = null;
+  for (const k of entry.termKeys) {
+    const [kSeason, kYearStr] = k.split(":");
+    if (kSeason !== season) continue;
+    const y = Number(kYearStr);
+    if (Number.isFinite(y) && y < calendarYear && (lastYear === null || y > lastYear)) {
+      lastYear = y;
+    }
+  }
+  return lastYear !== null ? `${season} ${lastYear}` : null;
+}
+
+/**
+ * For future years only (after the latest recorded calendar year for `season`),
+ * returns a caveat when a course is predicted as offered from an older term
+ * but did NOT run in the most recent recorded semester of that season.
+ */
+export function futureOfferingCaveat(
+  code: string,
+  season: TermSeason,
+  calendarYear: number,
+  offeringsMap: Map<string, OfferingEntry>,
+  customs: Map<string, CustomCourse>,
+  context?: OfferingContext,
+): string | null {
+  if (!context || customs.has(code)) return null;
+  const key = termKey(season, calendarYear);
+  if (context.knownTermKeys.has(key)) return null;
+
+  let latestSeasonYear: number | null = null;
+  for (const k of context.knownTermKeys) {
+    const [kSeason, kYearStr] = k.split(":");
+    if (kSeason !== season) continue;
+    const y = Number(kYearStr);
+    if (Number.isFinite(y) && (latestSeasonYear === null || y > latestSeasonYear)) {
+      latestSeasonYear = y;
+    }
+  }
+  if (latestSeasonYear === null || calendarYear <= latestSeasonYear) return null;
+
+  const entry = offeringOf(code, offeringsMap);
+  if (!entry || entry.termKeys.has(termKey(season, latestSeasonYear))) {
+    return null;
+  }
+
+  let lastOfferedYear: number | null = null;
+  for (const k of entry.termKeys) {
+    const [kSeason, kYearStr] = k.split(":");
+    if (kSeason !== season) continue;
+    const y = Number(kYearStr);
+    if (Number.isFinite(y) && (lastOfferedYear === null || y > lastOfferedYear)) {
+      lastOfferedYear = y;
+    }
+  }
+  if (lastOfferedYear === null || lastOfferedYear >= latestSeasonYear) {
+    return null;
+  }
+
+  return `Last offered ${season} ${lastOfferedYear} (not in ${season} ${latestSeasonYear}) — may not run in ${season} ${calendarYear}`;
+}
+
 export function seasonsOf(
   code: string,
   offeringsMap: Map<string, OfferingEntry>,
@@ -724,7 +805,10 @@ export function evalPrereq(
 ): boolean | null {
   if (!node) return true;
   if (node.type === "course") return completed.has(node.code);
-  if (node.type === "condition") return evalConditionText(node.text ?? "", ctx);
+  if (node.type === "condition") {
+    if (node.kind === "test") return false;
+    return evalConditionText(node.text ?? "", ctx);
+  }
   if (node.type === "and") {
     let unknown = false;
     for (const item of node.items) {
@@ -762,6 +846,293 @@ export function evalPrereq(
     return unknown ? null : false;
   }
   return null;
+}
+
+const BANNER_COLLEGE_MAP: Array<{
+  pattern: RegExp;
+  faculty: string;
+}> = [
+  {
+    pattern: /\bsocial\s+science\b|\bhumanities\b/i,
+    faculty: "Faculty of Social Science and Humanities",
+  },
+  {
+    pattern: /\bengineering\b|\benergy\s+systems/i,
+    faculty: "Faculty of Engineering and Applied Science",
+  },
+  {
+    pattern: /\bbusiness\b|\binformation\s+tech/i,
+    faculty: "Faculty of Business and Information Technology",
+  },
+  { pattern: /\bhealth\s+sciences?\b/i, faculty: "Faculty of Health Sciences" },
+  { pattern: /\beducation\b/i, faculty: "Faculty of Education" },
+  { pattern: /\bscience\b/i, faculty: "Faculty of Science" },
+];
+
+function resolveBannerCollegeFaculty(raw: string): string | null {
+  const cleaned = raw.replace(/\(\d+\)\s*$/, "").trim();
+  // Check Energy Systems & Nuclear Sci before plain "science"
+  if (/energy\s+systems/i.test(cleaned)) {
+    return "Faculty of Engineering and Applied Science";
+  }
+  for (const entry of BANNER_COLLEGE_MAP) {
+    if (entry.pattern.test(cleaned)) return entry.faculty;
+  }
+  return null;
+}
+
+function extractBannerClassYear(raw: string): number | null {
+  const m = raw.match(/\bY([1-5])\b/i);
+  if (m) return Number(m[1]);
+  const low = raw.toLowerCase();
+  if (low.includes("first")) return 1;
+  if (low.includes("second")) return 2;
+  if (low.includes("third")) return 3;
+  if (low.includes("fourth")) return 4;
+  if (low.includes("fifth")) return 5;
+  return null;
+}
+
+function isGradProgramIdentity(p: ProgramIdentity | null | undefined): boolean {
+  if (!p) return false;
+  const hay = [p.name, p.degree, p.degree_abbrev]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return /\b(master|doctor|ph\.?d|graduate|m\.?sc|m\.?eng|m\.?a\.?sc|m\.?ed|m\.?h\.?sc|mba|mits|mfda|mbaa|mspi)\b/i.test(
+    hay,
+  );
+}
+
+function normalizeBannerProgramTokens(raw: string): string {
+  return raw
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/[-–&]/g, " ")
+    .toLowerCase()
+    .replace(/\bco\s*op\b/g, " ")
+    .replace(/\bhons\b|\bhonours\b/g, " ")
+    .replace(/\bmgt\b|\bmgmt\b/g, "management")
+    .replace(/\bcomputing\s+science\b/g, "computer science")
+    .replace(/\binteg\.?\b/g, "integrated")
+    .replace(/\bcommun\.?\b/g, "communication")
+    .replace(/\bstdies\b/g, "studies")
+    .replace(/\bpsyc\b/g, "psychology")
+    .replace(/\belec\b|\belect\b/g, "electrical")
+    .replace(/\bmech\b/g, "mechanical")
+    .replace(/\bauto\b/g, "automotive")
+    .replace(/\bmanuf\b/g, "manufacturing")
+    .replace(/\bindust\b/g, "industrial")
+    .replace(/\bmechatron\b/g, "mechatronics")
+    .replace(/\binfo\s+tech\b/g, "information technology")
+    .replace(/\beduc\.?\b/g, "educational")
+    .replace(/\bmath\b/g, "mathematics")
+    .replace(/\bsci\.?\b/g, "science")
+    .replace(/\beng\.?\b/g, "engineering")
+    .replace(/\bopt\.?\b|\badv\.?\b|\bstanding\b|\bbridge\b|\bprogram\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function matchesBannerProgramLabel(
+  bannerLabel: string,
+  program: ProgramIdentity,
+): boolean {
+  const normBanner = normalizeBannerProgramTokens(bannerLabel);
+  const normProg = normalizeBannerProgramTokens(
+    [program.name, program.degree].filter(Boolean).join(" "),
+  );
+  if (!normBanner || !normProg) return false;
+  if (normProg.includes(normBanner) || normBanner.includes(normProg)) return true;
+
+  const stop = new Set(["and", "of", "the", "in", "for", "with", "to", "ba", "bsc", "bcom", "beng", "bit", "bhsc", "bed"]);
+  const bTokens = normBanner.split(" ").filter((t) => t.length > 2 && !stop.has(t));
+  const pTokens = new Set(normProg.split(" ").filter((t) => t.length > 2 && !stop.has(t)));
+  if (!bTokens.length) return false;
+  const matched = bTokens.filter((t) => pTokens.has(t));
+  return matched.length >= Math.min(2, bTokens.length);
+}
+
+function matchesBannerDegree(rawDegree: string, program: ProgramIdentity): boolean {
+  const codeMatch = rawDegree.match(/\(([A-Z0-9]+)\)\s*$/);
+  const bCode = (codeMatch?.[1] ?? "").toUpperCase();
+  const pHay = [program.degree_abbrev, program.degree, program.name]
+    .filter(Boolean)
+    .join(" ")
+    .toUpperCase();
+
+  if (bCode === "BCOMM" || bCode === "BCOM") return /\bBCOM\b|\bCOMMERCE\b/.test(pHay);
+  if (bCode === "BSC" || bCode === "BSCM") return /\bBSC\b|\bBACHELOR OF SCIENCE\b/.test(pHay);
+  if (bCode === "BIT") return /\bBIT\b|\bINFORMATION TECHNOLOGY\b/.test(pHay);
+  if (bCode === "BENG" || bCode === "BENGM") return /\bBENG\b|\bENGINEERING\b/.test(pHay);
+  if (bCode === "BHSC") return /\bBHSC\b|\bHEALTH SCIENCE\b/.test(pHay);
+  if (bCode === "BED") return /\bBED\b|\bEDUCATION\b/.test(pHay);
+  if (bCode === "BA") return /\bBA\b|\bBACHELOR OF ARTS\b/.test(pHay);
+  return matchesBannerProgramLabel(rawDegree, program);
+}
+
+export type BannerRestrictionEval = {
+  status: "ok" | "blocked" | "approval";
+  reason?: string;
+};
+
+export function evalBannerRestrictions(
+  restrictions: BannerRestrictions | null | undefined,
+  ctx?: PrereqEvalContext,
+): BannerRestrictionEval {
+  if (!restrictions) return { status: "ok" };
+
+  const must = restrictions.must;
+  const cannot = restrictions.cannot;
+  const programs = [ctx?.program, ctx?.minorProgram].filter(
+    (p): p is ProgramIdentity => Boolean(p && (p.name || p.faculty || p.degree_abbrev)),
+  );
+
+  // 1. Level check (Undergraduate vs Graduate)
+  if (must?.levels?.length && ctx?.program) {
+    const isGrad = isGradProgramIdentity(ctx.program);
+    const allowsGrad = must.levels.some((l) => /graduate|\(gr\)/i.test(l) && !/undergraduate/i.test(l));
+    const allowsUndergrad = must.levels.some((l) => /undergraduate|\(ug\)/i.test(l));
+    if (!isGrad && !allowsUndergrad && allowsGrad) {
+      return {
+        status: "blocked",
+        reason: `Restricted to ${must.levels.join(" / ")}`,
+      };
+    }
+    if (isGrad && !allowsGrad && allowsUndergrad) {
+      return {
+        status: "blocked",
+        reason: `Restricted to ${must.levels.join(" / ")}`,
+      };
+    }
+  }
+
+  // 2. Class / year standing check
+  const creditYear =
+    ctx?.priorCredits !== undefined
+      ? ctx.priorCredits >= 114
+        ? 5
+        : ctx.priorCredits >= 84
+          ? 4
+          : ctx.priorCredits >= 54
+            ? 3
+            : ctx.priorCredits >= 24
+              ? 2
+              : 1
+      : 0;
+  const standingYear = Math.max(ctx?.termYear ?? 0, creditYear);
+
+  if (must?.classes?.length && standingYear > 0) {
+    const allowedYears = must.classes
+      .map(extractBannerClassYear)
+      .filter((y): y is number => y !== null);
+    if (allowedYears.length > 0 && !allowedYears.includes(standingYear)) {
+      return {
+        status: "blocked",
+        reason: `Requires ${must.classes.join(" or ")}`,
+      };
+    }
+  }
+
+  if (cannot?.classes?.length && standingYear > 0) {
+    const excludedYears = cannot.classes
+      .map(extractBannerClassYear)
+      .filter((y): y is number => y !== null);
+    if (excludedYears.length > 0 && excludedYears.includes(standingYear)) {
+      return {
+        status: "blocked",
+        reason: `Not open to ${cannot.classes.join(" or ")}`,
+      };
+    }
+  }
+
+  // 3. College (Faculty) check
+  if (must?.colleges?.length && programs.some((p) => Boolean(p.faculty))) {
+    const allowedFaculties = must.colleges
+      .map(resolveBannerCollegeFaculty)
+      .filter((f): f is string => Boolean(f));
+    if (allowedFaculties.length > 0) {
+      const ok = programs.some(
+        (p) => p.faculty && allowedFaculties.includes(p.faculty),
+      );
+      if (!ok) {
+        return {
+          status: "blocked",
+          reason: `Restricted to ${must.colleges.join(" / ")}`,
+        };
+      }
+    }
+  }
+
+  if (cannot?.colleges?.length && ctx?.program?.faculty) {
+    const excludedFaculties = cannot.colleges
+      .map(resolveBannerCollegeFaculty)
+      .filter((f): f is string => Boolean(f));
+    if (excludedFaculties.includes(ctx.program.faculty)) {
+      return {
+        status: "blocked",
+        reason: `Not open to ${ctx.program.faculty}`,
+      };
+    }
+  }
+
+  // 4. Degree check
+  if (must?.degrees?.length && programs.length > 0) {
+    const ok = programs.some((p) =>
+      must.degrees!.some((d) => matchesBannerDegree(d, p)),
+    );
+    if (!ok) {
+      return {
+        status: "blocked",
+        reason: `Restricted to ${must.degrees.join(" / ")}`,
+      };
+    }
+  }
+
+  if (cannot?.degrees?.length && ctx?.program) {
+    if (cannot.degrees.some((d) => matchesBannerDegree(d, ctx.program!))) {
+      return {
+        status: "blocked",
+        reason: `Not open to ${ctx.program.degree_abbrev || ctx.program.degree || "your degree"}`,
+      };
+    }
+  }
+
+  // 5. Majors / Fields of Study / Programs check
+  for (const list of [must?.majors, must?.fields_of_study, must?.programs]) {
+    if (list?.length && programs.length > 0) {
+      const ok = programs.some((p) =>
+        list.some((label) => matchesBannerProgramLabel(label, p)),
+      );
+      if (!ok) {
+        const preview = list.slice(0, 2).join(", ");
+        return {
+          status: "blocked",
+          reason: `Restricted to ${preview}${list.length > 2 ? ` (+${list.length - 2} more)` : ""}`,
+        };
+      }
+    }
+  }
+
+  for (const list of [cannot?.majors, cannot?.programs]) {
+    if (list?.length && ctx?.program) {
+      if (list.some((label) => matchesBannerProgramLabel(label, ctx.program!))) {
+        return {
+          status: "blocked",
+          reason: `Not open to ${ctx.program.name || "your major"}`,
+        };
+      }
+    }
+  }
+
+  // 6. Special approvals (e.g. Department Approval)
+  if (restrictions.special_approvals?.length) {
+    return {
+      status: "approval",
+      reason: `Requires ${restrictions.special_approvals.join(" / ")}`,
+    };
+  }
+
+  return { status: "ok" };
 }
 
 export function prereqFlag(
@@ -813,6 +1184,31 @@ export function prereqFlag(
   if (!course || "custom" in course) return null;
 
   const completed = completedBefore(terms, termIndex, options?.equivMap, customs);
+  const completedOrCurrent = completedBeforeOrDuring(
+    terms,
+    termIndex,
+    options?.equivMap,
+    customs,
+  );
+  const concurrentPrereqs = new Set<string>([
+    ...(course.prerequisite_concurrency_codes ?? []),
+    ...(course.corequisite_codes ?? []),
+  ]);
+  const effectivePrereqCompleted = new Set(completed);
+  for (const cc of concurrentPrereqs) {
+    const matched = findEquivalentInSet(
+      cc,
+      completedOrCurrent,
+      options?.equivMap,
+    );
+    if (matched) {
+      effectivePrereqCompleted.add(cc);
+      effectivePrereqCompleted.add(matched);
+      for (const peer of options?.equivMap?.get(cc) ?? []) {
+        effectivePrereqCompleted.add(peer);
+      }
+    }
+  }
   let priorCredits = 0;
   for (const c of customs.values()) {
     if (c.transfer) priorCredits += Number(c.credit_hours) || 0;
@@ -831,12 +1227,16 @@ export function prereqFlag(
 
   let hasUnknown = false;
 
-  // 1. Prerequisites (must be completed in an earlier term)
+  // 1. Prerequisites (must be completed in an earlier term, unless listed in concurrency/coreqs)
   if (course.prerequisite_ast) {
-    const prereqRes = evalPrereq(course.prerequisite_ast, completed, evalCtx);
+    const prereqRes = evalPrereq(
+      course.prerequisite_ast,
+      effectivePrereqCompleted,
+      evalCtx,
+    );
     if (prereqRes === false) {
       const missing = (course.prerequisite_codes ?? []).filter(
-        (dep) => !completed.has(dep),
+        (dep) => !effectivePrereqCompleted.has(dep),
       );
       const rawText = (course.prerequisite_text ?? "").trim();
       const shortText =
@@ -857,12 +1257,6 @@ export function prereqFlag(
 
   // 2. Corequisites (may be completed earlier OR taken in the same term)
   if (course.corequisite_ast) {
-    const completedOrCurrent = completedBeforeOrDuring(
-      terms,
-      termIndex,
-      options?.equivMap,
-      customs,
-    );
     const coreqRes = evalPrereq(
       course.corequisite_ast,
       completedOrCurrent,
@@ -884,28 +1278,71 @@ export function prereqFlag(
     if (coreqRes === null) hasUnknown = true;
   }
 
-  // 3. Credit restrictions (cannot earn credit for both courses)
-  if ((course.credit_restriction_codes ?? []).length > 0) {
+  // 3. Mutual exclusions & credit restrictions (cannot earn credit for both courses)
+  const restrictionConflicts = [
+    ...new Set([
+      ...(course.credit_restriction_codes ?? []),
+      ...(course.mutual_exclusion_codes ?? []),
+    ]),
+  ];
+  if (restrictionConflicts.length > 0) {
     const allEarned = earnedCodes(terms, customs);
-    const conflicts = (course.credit_restriction_codes ?? []).filter(
-      (rc) => rc !== code && Boolean(findEquivalentInSet(rc, allEarned, options?.equivMap)),
-    );
+    const conflicts = restrictionConflicts.filter((rc) => {
+      if (rc === code) return false;
+      const matched = findEquivalentInSet(rc, allEarned, options?.equivMap);
+      return Boolean(matched && matched !== code);
+    });
     if (conflicts.length > 0) {
       return {
         kind: "prereq",
         cls: "bad",
         icon: "⚠",
-        title: `Credit restriction with ${conflicts.join(" / ")}`,
+        title: `Mutual exclusion / credit restriction with ${conflicts.join(" / ")}`,
       };
     }
+  }
+
+  // 4. Banner enrollment restrictions (college, class/year, degree, major, approval)
+  let approvalReason: string | undefined;
+  const bannerEval = evalBannerRestrictions(course.banner_restrictions, evalCtx);
+  if (bannerEval.status === "blocked") {
+    return {
+      kind: "prereq",
+      cls: "bad",
+      icon: "⚠",
+      title: bannerEval.reason ?? "Restricted by MyCampus enrollment rules",
+    };
+  }
+  if (bannerEval.status === "approval") {
+    hasUnknown = true;
+    approvalReason = bannerEval.reason;
   }
 
   if (hasUnknown) {
     return {
       cls: "unknown",
       icon: "i",
-      title: "Has conditions a planner can't verify",
+      title: approvalReason ?? "Has conditions a planner can't verify",
     };
+  }
+
+  if (term) {
+    const calYear = termCalendarYear(startYear, term.year, term.season);
+    const futureNote = futureOfferingCaveat(
+      code,
+      term.season,
+      calYear,
+      offeringsMap,
+      customs,
+      options?.context,
+    );
+    if (futureNote) {
+      return {
+        cls: "unknown",
+        icon: "i",
+        title: futureNote,
+      };
+    }
   }
 
   return null;

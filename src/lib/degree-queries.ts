@@ -45,7 +45,9 @@ async function collectPagesByStringKey(
   }
 }
 import type {
+  BannerRestrictions,
   CatalogCourse,
+  CourseBannerRule,
   CourseOffering,
   DegreeBootstrapData,
   DegreeProgramDetail,
@@ -122,7 +124,7 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
     let query = supabase
       .from("catalog_courses")
       .select(
-        "code, catalog_year, subject, number, subject_course, level, faculty, subject_name, title, short_title, description, credit_hours, hours_lecture, hours_laboratory, hours_tutorial, terms_offered, sections_in_offerings, prerequisite_codes, prerequisite_text, prerequisite_ast, corequisites, credit_restrictions, formerly_codes, calendar_url",
+        "code, catalog_year, subject, number, subject_course, level, faculty, subject_name, title, short_title, description, credit_hours, hours_lecture, hours_laboratory, hours_tutorial, terms_offered, sections_in_offerings, prerequisite_codes, prerequisite_text, prerequisite_ast, prerequisite_concurrency, corequisites, credit_restrictions, formerly_codes, calendar_url",
       )
       .order("code", { ascending: true })
       .limit(limit);
@@ -144,6 +146,14 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
     const restrictObj =
       row.credit_restrictions && typeof row.credit_restrictions === "object"
         ? (row.credit_restrictions as {
+            codes?: unknown;
+            text?: unknown;
+          })
+        : null;
+    const concObj =
+      row.prerequisite_concurrency &&
+      typeof row.prerequisite_concurrency === "object"
+        ? (row.prerequisite_concurrency as {
             codes?: unknown;
             text?: unknown;
           })
@@ -174,6 +184,11 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
         : [],
       prerequisite_text: (row.prerequisite_text as string | null) ?? null,
       prerequisite_ast: (row.prerequisite_ast as PrereqAstNode | null) ?? null,
+      prerequisite_concurrency_codes: Array.isArray(concObj?.codes)
+        ? (concObj.codes as string[])
+        : [],
+      prerequisite_concurrency_text:
+        typeof concObj?.text === "string" ? concObj.text : null,
       corequisite_codes: Array.isArray(coreqObj?.codes)
         ? (coreqObj.codes as string[])
         : [],
@@ -260,6 +275,51 @@ export async function getCourseOfferings(): Promise<CourseOffering[]> {
   }));
 }
 
+export async function getCourseBannerRules(): Promise<CourseBannerRule[]> {
+  "use cache: remote";
+  cacheLife("days");
+  cacheTag("course-banner-rules");
+
+  const supabase = getPublicClient();
+  const rows = await collectPagesByStringKey(
+    "subject_course",
+    (lastKey, limit) => {
+      let query = supabase
+        .from("course_banner_rules")
+        .select(
+          "subject_course, code, source_term, prerequisite_ast, prerequisite_codes, prerequisite_text, corequisite_codes, corequisite_text, mutual_exclusion_codes, mutual_exclusion_text, restrictions, restrictions_text",
+        )
+        .order("subject_course", { ascending: true })
+        .limit(limit);
+      if (lastKey !== null) {
+        query = query.gt("subject_course", lastKey);
+      }
+      return query;
+    },
+  );
+
+  return rows.map((row) => ({
+    subject_course: String(row.subject_course),
+    code: String(row.code),
+    source_term: String(row.source_term ?? ""),
+    prerequisite_ast: (row.prerequisite_ast as PrereqAstNode | null) ?? null,
+    prerequisite_codes: Array.isArray(row.prerequisite_codes)
+      ? (row.prerequisite_codes as string[])
+      : [],
+    prerequisite_text: (row.prerequisite_text as string | null) ?? null,
+    corequisite_codes: Array.isArray(row.corequisite_codes)
+      ? (row.corequisite_codes as string[])
+      : [],
+    corequisite_text: (row.corequisite_text as string | null) ?? null,
+    mutual_exclusion_codes: Array.isArray(row.mutual_exclusion_codes)
+      ? (row.mutual_exclusion_codes as string[])
+      : [],
+    mutual_exclusion_text: (row.mutual_exclusion_text as string | null) ?? null,
+    restrictions: (row.restrictions as BannerRestrictions | null) ?? null,
+    restrictions_text: (row.restrictions_text as string | null) ?? null,
+  }));
+}
+
 export async function getDegreeBootstrap(): Promise<DegreeBootstrapData> {
   "use cache: remote";
   cacheLife("days");
@@ -280,6 +340,19 @@ export async function getDegreeBootstrap(): Promise<DegreeBootstrapData> {
       error,
     );
   }
+
+  let bannerRules: CourseBannerRule[] = [];
+  try {
+    bannerRules = await getCourseBannerRules();
+  } catch (error) {
+    console.warn(
+      "getCourseBannerRules failed; continuing without Banner rules:",
+      error,
+    );
+  }
+  const bannerRulesMap = new Map(
+    bannerRules.map((r) => [r.subject_course.toUpperCase(), r]),
+  );
 
   const subjectMap = new Map(subjects.map((s) => [s.code, s]));
   const existingKeys = new Set(
@@ -316,11 +389,78 @@ export async function getDegreeBootstrap(): Promise<DegreeBootstrapData> {
     });
   }
 
+  const mergedCourses: CatalogCourse[] = courses.map((course) => {
+    const rule = bannerRulesMap.get(course.subject_course.toUpperCase());
+    if (!rule) return course;
+
+    const mergedPrereqAst = rule.prerequisite_ast ?? course.prerequisite_ast;
+    const mergedPrereqCodes = rule.prerequisite_ast
+      ? rule.prerequisite_codes
+      : course.prerequisite_codes;
+    const mergedPrereqText =
+      course.prerequisite_text || rule.prerequisite_text || null;
+
+    const mergedCoreqCodes = [
+      ...new Set([
+        ...(course.corequisite_codes ?? []),
+        ...rule.corequisite_codes,
+      ]),
+    ];
+    let mergedCoreqAst = course.corequisite_ast ?? null;
+    if (!mergedCoreqAst && mergedCoreqCodes.length > 0) {
+      mergedCoreqAst =
+        mergedCoreqCodes.length === 1
+          ? { type: "course", code: mergedCoreqCodes[0] }
+          : {
+              type: "and",
+              items: mergedCoreqCodes.map((code) => ({
+                type: "course" as const,
+                code,
+              })),
+            };
+    }
+    const mergedCoreqText =
+      course.corequisite_text || rule.corequisite_text || null;
+
+    const mergedCreditRestrictions = [
+      ...new Set([
+        ...(course.credit_restriction_codes ?? []),
+        ...rule.mutual_exclusion_codes,
+      ]),
+    ];
+
+    return {
+      ...course,
+      prerequisite_ast: mergedPrereqAst,
+      prerequisite_codes: mergedPrereqCodes,
+      prerequisite_text: mergedPrereqText,
+      corequisite_codes: mergedCoreqCodes,
+      corequisite_ast: mergedCoreqAst,
+      corequisite_text: mergedCoreqText,
+      credit_restriction_codes: mergedCreditRestrictions,
+      banner_prerequisite_ast: rule.prerequisite_ast,
+      banner_prerequisite_codes: rule.prerequisite_codes,
+      banner_prerequisite_text: rule.prerequisite_text,
+      banner_corequisite_codes: rule.corequisite_codes,
+      banner_corequisite_text: rule.corequisite_text,
+      mutual_exclusion_codes: rule.mutual_exclusion_codes,
+      mutual_exclusion_text: rule.mutual_exclusion_text,
+      banner_restrictions: rule.restrictions,
+      banner_restrictions_text: rule.restrictions_text,
+    };
+  });
+
   const catalogYears = [...new Set(programs.map((p) => p.catalog_year))].sort(
     (a, b) => b.localeCompare(a),
   );
 
-  return { subjects, programs, catalogYears, courses, offerings };
+  return {
+    subjects,
+    programs,
+    catalogYears,
+    courses: mergedCourses,
+    offerings,
+  };
 }
 
 type RawSectionRow = {
