@@ -375,11 +375,7 @@ export function FeedbackForm() {
           <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
             Thank you for helping improve Better OTU. Your feedback
             {submittedState.attachmentCount > 0
-              ? ` and ${submittedState.attachmentCount} ${
-                  submittedState.attachmentCount === 1
-                    ? "screenshot were"
-                    : "screenshots were"
-                }`
+              ? " and screenshot were"
               : " was"}{" "}
             saved{" "}
             {submittedState.anonymous
