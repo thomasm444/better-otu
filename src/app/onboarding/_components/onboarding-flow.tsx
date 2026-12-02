@@ -17,6 +17,12 @@ import {
 } from "@/lib/degree-planner";
 import type { ProgramSummary } from "@/lib/degree-types";
 import {
+  filterBaseDegreePrograms,
+  getSpecializationsForBaseProgram,
+  getSpecializationShortName,
+  normalizeDegreeAndSpecialization,
+} from "@/lib/program-specializations";
+import {
   hasResolvedOnboarding,
   YEAR_OF_STUDY_OPTIONS,
   yearOfStudyToStartYear,
@@ -26,6 +32,7 @@ import type { StudentProfile } from "@/lib/student-courses";
 
 interface SavedPlanSummary {
   program_id: string;
+  specialization_program_id: string | null;
   minor_program_id: string | null;
   hasTerms: boolean;
 }
@@ -39,7 +46,7 @@ interface OnboardingFlowProps {
   currentAcademicStartYear: number;
 }
 
-const QUESTION_STEPS = [0, 1, 2] as const;
+type OnboardingStep = "year" | "degree" | "specialization" | "minor";
 
 export function OnboardingFlow({
   programs,
@@ -61,13 +68,28 @@ export function OnboardingFlow({
     [savedPlans],
   );
 
-  const [step, setStep] = useState<0 | 1 | 2>(0);
+  const initialSelection = useMemo(() => {
+    const rawDegreeId =
+      initialProfile?.degree_program_id ?? primarySavedPlan?.program_id ?? null;
+    const rawSpecId =
+      initialProfile?.has_specialization === false
+        ? null
+        : (initialProfile?.specialization_program_id ??
+          primarySavedPlan?.specialization_program_id ??
+          null);
+    return normalizeDegreeAndSpecialization(rawDegreeId, rawSpecId, programs);
+  }, [initialProfile, primarySavedPlan, programs]);
+
+  const [stepIndex, setStepIndex] = useState<number>(0);
   const [yearOfStudy, setYearOfStudy] = useState<YearOfStudy | null>(
     initialProfile?.year_of_study ?? null,
   );
   const [degreeProgramId, setDegreeProgramId] = useState<string | null>(
-    initialProfile?.degree_program_id ?? primarySavedPlan?.program_id ?? null,
+    () => initialSelection.degreeProgramId,
   );
+  const [specializationProgramId, setSpecializationProgramId] = useState<
+    string | null
+  >(() => initialSelection.specializationProgramId);
   const [minorProgramId, setMinorProgramId] = useState<string | null>(() =>
     initialProfile?.has_minor === false
       ? null
@@ -89,8 +111,13 @@ export function OnboardingFlow({
   }, [programs]);
 
   const allDegreePrograms = useMemo(
-    () => programs.filter((p) => p.credential !== "Minor"),
+    () => filterBaseDegreePrograms(programs),
     [programs],
+  );
+
+  const allDegreeProgramIds = useMemo(
+    () => new Set(allDegreePrograms.map((p) => p.program_id)),
+    [allDegreePrograms],
   );
 
   const allMinorPrograms = useMemo(
@@ -118,10 +145,39 @@ export function OnboardingFlow({
     [degreeProgramId, programsById],
   );
 
+  const selectedSpecialization = useMemo(
+    () =>
+      specializationProgramId
+        ? (programsById.get(specializationProgramId) ?? null)
+        : null,
+    [specializationProgramId, programsById],
+  );
+
   const selectedMinor = useMemo(
     () => (minorProgramId ? (programsById.get(minorProgramId) ?? null) : null),
     [minorProgramId, programsById],
   );
+
+  const specializationOptions = useMemo(
+    () =>
+      getSpecializationsForBaseProgram(
+        selectedDegree,
+        programs,
+        selectedDegree?.catalog_year ?? targetCatalogYear,
+      ),
+    [selectedDegree, programs, targetCatalogYear],
+  );
+
+  const steps = useMemo<OnboardingStep[]>(
+    () =>
+      specializationOptions.length > 0
+        ? ["year", "degree", "specialization", "minor"]
+        : ["year", "degree", "minor"],
+    [specializationOptions.length],
+  );
+
+  const safeStepIndex = Math.min(stepIndex, steps.length - 1);
+  const currentStep = steps[safeStepIndex];
 
   const degreeOptions = useMemo(() => {
     const merged = mergeProgramsPreferringCatalogYear(
@@ -142,7 +198,7 @@ export function OnboardingFlow({
       const preservedIdentities = new Set<string>();
       for (const saved of orderedSaved) {
         const savedProg = programsById.get(saved.program_id);
-        if (!savedProg || savedProg.credential === "Minor") continue;
+        if (!savedProg || !allDegreeProgramIds.has(savedProg.program_id)) continue;
         const identity = programIdentityKey(savedProg);
         if (preservedIdentities.has(identity)) continue;
         preservedIdentities.add(identity);
@@ -151,7 +207,13 @@ export function OnboardingFlow({
       return sortDegreePrograms([...byIdentity.values()], "");
     }
     return sortDegreePrograms(merged, "");
-  }, [allDegreePrograms, targetCatalogYear, savedPlans, programsById]);
+  }, [
+    allDegreePrograms,
+    allDegreeProgramIds,
+    targetCatalogYear,
+    savedPlans,
+    programsById,
+  ]);
 
   const minorOptions = useMemo(() => {
     const merged = mergeProgramsPreferringCatalogYear(
@@ -185,6 +247,7 @@ export function OnboardingFlow({
         ? resolveCatalogYearForStartYear(nextStartYear, availableCatalogYears)
         : startYearToCatalogYear(nextStartYear);
 
+    let effectiveDegree = selectedDegree;
     if (
       selectedDegree &&
       selectedDegree.catalog_year !== nextCatalogYear &&
@@ -197,7 +260,22 @@ export function OnboardingFlow({
       );
       if (remappedDegree) {
         setDegreeProgramId(remappedDegree.program_id);
+        effectiveDegree = remappedDegree;
       }
+    }
+
+    if (selectedSpecialization && effectiveDegree) {
+      const candidateSpecs = getSpecializationsForBaseProgram(
+        effectiveDegree,
+        programs,
+        effectiveDegree.catalog_year,
+      );
+      const remappedSpec = findProgramInCatalogYear(
+        candidateSpecs,
+        selectedSpecialization,
+        effectiveDegree.catalog_year,
+      );
+      setSpecializationProgramId(remappedSpec ? remappedSpec.program_id : null);
     }
 
     if (selectedMinor && selectedMinor.catalog_year !== nextCatalogYear) {
@@ -209,6 +287,26 @@ export function OnboardingFlow({
       if (remappedMinor) {
         setMinorProgramId(remappedMinor.program_id);
       }
+    }
+  }
+
+  function handleSelectDegree(nextDegreeId: string | null) {
+    setDegreeProgramId(nextDegreeId);
+    const nextDegree = nextDegreeId ? (programsById.get(nextDegreeId) ?? null) : null;
+    if (!nextDegree) {
+      setSpecializationProgramId(null);
+      return;
+    }
+    const nextSpecs = getSpecializationsForBaseProgram(
+      nextDegree,
+      programs,
+      nextDegree.catalog_year || targetCatalogYear,
+    );
+    if (
+      specializationProgramId &&
+      !nextSpecs.some((s) => s.program_id === specializationProgramId)
+    ) {
+      setSpecializationProgramId(null);
     }
   }
 
@@ -253,6 +351,8 @@ export function OnboardingFlow({
           action: "complete",
           yearOfStudy,
           degreeProgramId,
+          hasSpecialization: Boolean(specializationProgramId),
+          specializationProgramId,
           hasMinor: Boolean(minorProgramId),
           minorProgramId,
         }),
@@ -274,17 +374,17 @@ export function OnboardingFlow({
   function handleNext() {
     if (submitting || completed) return;
     setErrorMessage(null);
-    if (step < 2) {
-      setStep((step + 1) as 0 | 1 | 2);
+    if (safeStepIndex < steps.length - 1) {
+      setStepIndex(safeStepIndex + 1);
       return;
     }
     void handleSave();
   }
 
   function handleBack() {
-    if (submitting || completed || step === 0) return;
+    if (submitting || completed || safeStepIndex === 0) return;
     setErrorMessage(null);
-    setStep((step - 1) as 0 | 1 | 2);
+    setStepIndex(safeStepIndex - 1);
   }
 
   return (
@@ -365,18 +465,18 @@ export function OnboardingFlow({
                 role="tablist"
                 aria-label="Survey progress"
               >
-                {QUESTION_STEPS.map((idx) => {
-                  const isActive = step === idx;
+                {steps.map((stepKey, idx) => {
+                  const isActive = safeStepIndex === idx;
                   return (
                     <button
-                      key={idx}
+                      key={stepKey}
                       type="button"
                       role="tab"
                       aria-selected={isActive}
-                      aria-label={`Question ${idx + 1} of 3`}
+                      aria-label={`Question ${idx + 1} of ${steps.length}`}
                       onClick={() => {
                         setErrorMessage(null);
-                        setStep(idx);
+                        setStepIndex(idx);
                       }}
                       className={`h-1.5 rounded-full transition-all focus-visible:ring-2 focus-visible:ring-[#003C71]/40 focus-visible:outline-none ${
                         isActive
@@ -407,7 +507,7 @@ export function OnboardingFlow({
                 </div>
               )}
 
-              {step === 0 && (
+              {currentStep === "year" && (
                 <div>
                   <h1 className="text-xl font-semibold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
                     What year are you in?
@@ -453,7 +553,7 @@ export function OnboardingFlow({
                 </div>
               )}
 
-              {step === 1 && (
+              {currentStep === "degree" && (
                 <div>
                   <h1 className="text-xl font-semibold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
                     What degree are you taking?
@@ -464,7 +564,7 @@ export function OnboardingFlow({
                       options={degreeOptions}
                       value={degreeProgramId}
                       selectedProgram={selectedDegree}
-                      onChange={setDegreeProgramId}
+                      onChange={handleSelectDegree}
                       placeholder="Select or type your degree..."
                       ariaLabel="Degree program"
                       emptyMessage="No matching degrees found."
@@ -476,7 +576,30 @@ export function OnboardingFlow({
                 </div>
               )}
 
-              {step === 2 && (
+              {currentStep === "specialization" && (
+                <div>
+                  <h1 className="text-xl font-semibold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
+                    What specialization are you taking?
+                  </h1>
+
+                  <div className="mt-6">
+                    <ProgramCombobox
+                      options={specializationOptions}
+                      value={specializationProgramId}
+                      selectedProgram={selectedSpecialization}
+                      onChange={setSpecializationProgramId}
+                      getOptionLabel={getSpecializationShortName}
+                      placeholder="Optional — select or type a specialization..."
+                      ariaLabel="Specialization program"
+                      emptyMessage="No matching specializations found."
+                      showCredential={false}
+                      disabled={submitting}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {currentStep === "minor" && (
                 <div>
                   <h1 className="text-xl font-semibold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
                     What minor are you taking?
@@ -504,7 +627,7 @@ export function OnboardingFlow({
               <button
                 type="button"
                 onClick={handleBack}
-                disabled={step === 0 || submitting}
+                disabled={safeStepIndex === 0 || submitting}
                 aria-label="Previous question"
                 className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-700 transition-colors hover:border-slate-300 hover:bg-slate-50 focus-visible:ring-2 focus-visible:ring-[#003C71]/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-30 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:border-slate-600 dark:hover:bg-slate-800"
               >
@@ -527,7 +650,11 @@ export function OnboardingFlow({
                 type="button"
                 onClick={handleNext}
                 disabled={submitting}
-                aria-label={step < 2 ? "Next question" : "Complete survey"}
+                aria-label={
+                  safeStepIndex < steps.length - 1
+                    ? "Next question"
+                    : "Complete survey"
+                }
                 className="flex h-10 w-10 items-center justify-center rounded-full bg-[#003C71] text-white shadow-xs transition-colors hover:bg-[#002D56] focus-visible:ring-2 focus-visible:ring-[#003C71]/50 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-55 dark:bg-sky-500 dark:text-slate-950 dark:hover:bg-sky-400"
               >
                 {submitting ? (

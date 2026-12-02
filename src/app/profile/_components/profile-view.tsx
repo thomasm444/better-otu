@@ -18,6 +18,12 @@ import {
 } from "@/lib/degree-planner";
 import type { ProgramSummary } from "@/lib/degree-types";
 import {
+  filterBaseDegreePrograms,
+  getSpecializationsForBaseProgram,
+  getSpecializationShortName,
+  normalizeDegreeAndSpecialization,
+} from "@/lib/program-specializations";
+import {
   YEAR_OF_STUDY_OPTIONS,
   yearOfStudyToStartYear,
   type YearOfStudy,
@@ -37,7 +43,7 @@ interface ProfileViewProps {
   embedded?: boolean;
 }
 
-type EditableField = "year" | "degree" | "minor";
+type EditableField = "year" | "degree" | "specialization" | "minor";
 
 export function ProfileView({
   programs,
@@ -54,6 +60,7 @@ export function ProfileView({
     forProfile: StudentProfile | null;
     year: YearOfStudy | null;
     degreeId: string | null;
+    specializationId: string | null;
     minorId: string | null;
   } | null>(null);
 
@@ -62,12 +69,24 @@ export function ProfileView({
       ? profileOverride
       : null;
 
+  const normalizedInitialPrograms = useMemo(() => {
+    const rawDegreeId = initialProfile?.degree_program_id ?? null;
+    const rawSpecId =
+      initialProfile?.has_specialization === false
+        ? null
+        : (initialProfile?.specialization_program_id ?? null);
+    return normalizeDegreeAndSpecialization(rawDegreeId, rawSpecId, programs);
+  }, [initialProfile, programs]);
+
   const yearOfStudy = activeOverride
     ? activeOverride.year
     : (initialProfile?.year_of_study ?? null);
   const degreeProgramId = activeOverride
     ? activeOverride.degreeId
-    : (initialProfile?.degree_program_id ?? null);
+    : normalizedInitialPrograms.degreeProgramId;
+  const specializationProgramId = activeOverride
+    ? activeOverride.specializationId
+    : normalizedInitialPrograms.specializationProgramId;
   const minorProgramId = activeOverride
     ? activeOverride.minorId
     : initialProfile?.has_minor === false
@@ -79,6 +98,9 @@ export function ProfileView({
   const [draftDegreeId, setDraftDegreeId] = useState<string | null>(
     degreeProgramId,
   );
+  const [draftSpecializationId, setDraftSpecializationId] = useState<
+    string | null
+  >(specializationProgramId);
   const [draftMinorId, setDraftMinorId] = useState<string | null>(
     minorProgramId,
   );
@@ -102,7 +124,7 @@ export function ProfileView({
   }, [programs]);
 
   const allDegreePrograms = useMemo(
-    () => programs.filter((p) => p.credential !== "Minor"),
+    () => filterBaseDegreePrograms(programs),
     [programs],
   );
 
@@ -131,6 +153,14 @@ export function ProfileView({
     [degreeProgramId, programsById],
   );
 
+  const selectedSpecialization = useMemo(
+    () =>
+      specializationProgramId
+        ? (programsById.get(specializationProgramId) ?? null)
+        : null,
+    [specializationProgramId, programsById],
+  );
+
   const selectedMinor = useMemo(
     () => (minorProgramId ? (programsById.get(minorProgramId) ?? null) : null),
     [minorProgramId, programsById],
@@ -139,6 +169,14 @@ export function ProfileView({
   const draftSelectedDegree = useMemo(
     () => (draftDegreeId ? (programsById.get(draftDegreeId) ?? null) : null),
     [draftDegreeId, programsById],
+  );
+
+  const draftSelectedSpecialization = useMemo(
+    () =>
+      draftSpecializationId
+        ? (programsById.get(draftSpecializationId) ?? null)
+        : null,
+    [draftSpecializationId, programsById],
   );
 
   const draftSelectedMinor = useMemo(
@@ -154,6 +192,16 @@ export function ProfileView({
     return sortDegreePrograms(merged, "");
   }, [allDegreePrograms, targetCatalogYear]);
 
+  const specializationOptions = useMemo(
+    () =>
+      getSpecializationsForBaseProgram(
+        selectedDegree,
+        programs,
+        selectedDegree?.catalog_year ?? targetCatalogYear,
+      ),
+    [selectedDegree, programs, targetCatalogYear],
+  );
+
   const minorOptions = useMemo(() => {
     const merged = mergeProgramsPreferringCatalogYear(
       allMinorPrograms,
@@ -168,6 +216,7 @@ export function ProfileView({
     setSavedField(null);
     setDraftYear(yearOfStudy);
     setDraftDegreeId(degreeProgramId);
+    setDraftSpecializationId(specializationProgramId);
     setDraftMinorId(minorProgramId);
     setEditingField(field);
   }
@@ -183,6 +232,7 @@ export function ProfileView({
     nextValues: {
       year: YearOfStudy | null;
       degreeId: string | null;
+      specializationId: string | null;
       minorId: string | null;
     },
   ) {
@@ -197,6 +247,8 @@ export function ProfileView({
           action: "complete",
           yearOfStudy: nextValues.year,
           degreeProgramId: nextValues.degreeId,
+          hasSpecialization: Boolean(nextValues.specializationId),
+          specializationProgramId: nextValues.specializationId,
           hasMinor: Boolean(nextValues.minorId),
           minorProgramId: nextValues.minorId,
         }),
@@ -210,6 +262,7 @@ export function ProfileView({
         forProfile: initialProfile,
         year: nextValues.year,
         degreeId: nextValues.degreeId,
+        specializationId: nextValues.specializationId,
         minorId: nextValues.minorId,
       });
       invalidateStudentProfileCache();
@@ -235,6 +288,7 @@ export function ProfileView({
         ? resolveCatalogYearForStartYear(nextStartYear, availableCatalogYears)
         : startYearToCatalogYear(nextStartYear);
 
+    let remappedDegree = selectedDegree;
     let remappedDegreeId = degreeProgramId;
     if (selectedDegree && selectedDegree.catalog_year !== nextCatalogYear) {
       const match = findProgramInCatalogYear(
@@ -242,7 +296,27 @@ export function ProfileView({
         selectedDegree,
         nextCatalogYear,
       );
-      if (match) remappedDegreeId = match.program_id;
+      if (match) {
+        remappedDegree = match;
+        remappedDegreeId = match.program_id;
+      }
+    }
+
+    let remappedSpecializationId = specializationProgramId;
+    if (selectedSpecialization && remappedDegree) {
+      const candidateSpecs = getSpecializationsForBaseProgram(
+        remappedDegree,
+        programs,
+        remappedDegree.catalog_year,
+      );
+      const match = findProgramInCatalogYear(
+        candidateSpecs,
+        selectedSpecialization,
+        remappedDegree.catalog_year,
+      );
+      remappedSpecializationId = match ? match.program_id : null;
+    } else if (!remappedDegree) {
+      remappedSpecializationId = null;
     }
 
     let remappedMinorId = minorProgramId;
@@ -258,14 +332,39 @@ export function ProfileView({
     void persistProfile("year", {
       year: draftYear,
       degreeId: remappedDegreeId,
+      specializationId: remappedSpecializationId,
       minorId: remappedMinorId,
     });
   }
 
   function handleSaveDegree() {
+    let nextSpecializationId = specializationProgramId;
+    if (nextSpecializationId) {
+      const nextDegree = draftDegreeId
+        ? (programsById.get(draftDegreeId) ?? null)
+        : null;
+      const validSpecs = getSpecializationsForBaseProgram(
+        nextDegree,
+        programs,
+        nextDegree?.catalog_year ?? targetCatalogYear,
+      );
+      if (!validSpecs.some((s) => s.program_id === nextSpecializationId)) {
+        nextSpecializationId = null;
+      }
+    }
     void persistProfile("degree", {
       year: yearOfStudy,
       degreeId: draftDegreeId,
+      specializationId: nextSpecializationId,
+      minorId: minorProgramId,
+    });
+  }
+
+  function handleSaveSpecialization() {
+    void persistProfile("specialization", {
+      year: yearOfStudy,
+      degreeId: degreeProgramId,
+      specializationId: draftSpecializationId,
       minorId: minorProgramId,
     });
   }
@@ -274,6 +373,7 @@ export function ProfileView({
     void persistProfile("minor", {
       year: yearOfStudy,
       degreeId: degreeProgramId,
+      specializationId: specializationProgramId,
       minorId: draftMinorId,
     });
   }
@@ -548,7 +648,97 @@ export function ProfileView({
           )}
         </div>
 
-        {/* Row 3: Minor */}
+        {/* Row 3: Specialization */}
+        {(specializationOptions.length > 0 || selectedSpecialization) && (
+          <div className="px-5 py-4">
+            <div className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <p className="text-xs text-ink-muted">
+                  Specialization
+                </p>
+                {editingField !== "specialization" && (
+                  <p
+                    className={`mt-0.5 text-sm font-medium ${
+                      selectedSpecialization ? "text-ink" : "text-ink-muted"
+                    }`}
+                  >
+                    {selectedSpecialization
+                      ? getSpecializationShortName(selectedSpecialization)
+                      : "None"}
+                  </p>
+                )}
+              </div>
+
+              {editingField !== "specialization" && (
+                <div className="flex shrink-0 items-center gap-2.5">
+                  {savedField === "specialization" && (
+                    <span className="inline-flex items-center gap-1 text-xs font-medium text-positive">
+                      <svg
+                        className="h-3.5 w-3.5"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M20 6 9 17l-5-5" />
+                      </svg>
+                      Saved
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => startEdit("specialization")}
+                    disabled={saving}
+                    className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-50"
+                  >
+                    Change
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {editingField === "specialization" && (
+              <div className="mt-3">
+                <ProgramCombobox
+                  options={specializationOptions}
+                  value={draftSpecializationId}
+                  selectedProgram={draftSelectedSpecialization}
+                  onChange={setDraftSpecializationId}
+                  getOptionLabel={getSpecializationShortName}
+                  placeholder="None (optional)"
+                  ariaLabel="Specialization program"
+                  emptyMessage="No matching specializations found"
+                  showCredential={false}
+                  disabled={saving}
+                />
+
+                <div className="mt-3 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={cancelEdit}
+                    disabled={saving}
+                    className="rounded-lg px-3 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSaveSpecialization}
+                    disabled={saving}
+                    className="rounded-lg bg-brand px-3.5 py-1.5 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover disabled:opacity-50"
+                  >
+                    {saving ? "Saving..." : "Save"}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Row 4: Minor */}
         <div className="px-5 py-4">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">

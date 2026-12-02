@@ -37,6 +37,7 @@ import {
   type DegreePlanRecord,
 } from "@/lib/degree-plan-storage";
 import { DEFAULT_START_YEAR } from "@/lib/degree-planner";
+import { getSpecializationShortName } from "@/lib/program-specializations";
 import {
   formatYearOfStudy,
   getCurrentAcademicStartYear,
@@ -654,10 +655,17 @@ export function PortalDashboard({
   const degreeProgress = computeDegreeProgress(latestPlan, nonStandardCredits);
   const yearLabel = formatYearOfStudy(profile?.year_of_study);
   const profileDegreeName = profile?.degree_program?.name ?? null;
+  const profileSpecializationName =
+    profile?.has_specialization !== false && profile?.specialization_program
+      ? getSpecializationShortName(profile.specialization_program)
+      : null;
   const profileMinorName =
     profile?.has_minor !== false ? (profile?.minor_program?.name ?? null) : null;
   const hasAcademicSummary = Boolean(
-    yearLabel || profileDegreeName || profileMinorName,
+    yearLabel ||
+      profileDegreeName ||
+      profileSpecializationName ||
+      profileMinorName,
   );
   const derivedProfileStartYear = yearOfStudyToStartYear(
     profile?.year_of_study,
@@ -668,6 +676,7 @@ export function PortalDashboard({
     termLabel,
     profile,
     profileDegreeName,
+    profileSpecializationName,
     profileMinorName,
     derivedProfileStartYear,
     degreeProgress,
@@ -723,6 +732,9 @@ export function PortalDashboard({
                       {[
                         yearLabel,
                         profileDegreeName,
+                        profileSpecializationName
+                          ? `Spec: ${profileSpecializationName}`
+                          : null,
                         profileMinorName ? `Minor: ${profileMinorName}` : null,
                       ]
                         .filter(Boolean)

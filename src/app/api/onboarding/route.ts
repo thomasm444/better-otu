@@ -24,6 +24,8 @@ interface OnboardingPayload {
   action?: unknown;
   yearOfStudy?: unknown;
   degreeProgramId?: unknown;
+  hasSpecialization?: unknown;
+  specializationProgramId?: unknown;
   hasMinor?: unknown;
   minorProgramId?: unknown;
 }
@@ -180,6 +182,27 @@ export async function POST(request: Request) {
     return jsonResponse({ error: "Invalid degreeProgramId." }, 400);
   }
 
+  let hasSpecialization: boolean | null = null;
+  if (
+    body.hasSpecialization !== null &&
+    body.hasSpecialization !== undefined
+  ) {
+    if (typeof body.hasSpecialization !== "boolean") {
+      return jsonResponse(
+        { error: "hasSpecialization must be a boolean or null." },
+        400,
+      );
+    }
+    hasSpecialization = body.hasSpecialization;
+  }
+
+  const parsedSpecialization = parseOptionalStringId(
+    body.specializationProgramId,
+  );
+  if (!parsedSpecialization.valid) {
+    return jsonResponse({ error: "Invalid specializationProgramId." }, 400);
+  }
+
   let hasMinor: boolean | null = null;
   if (body.hasMinor !== null && body.hasMinor !== undefined) {
     if (typeof body.hasMinor !== "boolean") {
@@ -197,11 +220,19 @@ export async function POST(request: Request) {
   }
 
   const degreeProgramId = parsedDegree.value;
+  const specializationProgramId =
+    degreeProgramId &&
+    (hasSpecialization === true ||
+      (hasSpecialization === null && Boolean(parsedSpecialization.value)))
+      ? parsedSpecialization.value
+      : null;
   const minorProgramId = hasMinor === true ? parsedMinor.value : null;
 
-  const idsToVerify = [degreeProgramId, minorProgramId].filter(
-    (id): id is string => Boolean(id),
-  );
+  const idsToVerify = [
+    degreeProgramId,
+    specializationProgramId,
+    minorProgramId,
+  ].filter((id): id is string => Boolean(id));
 
   const programMap = new Map<string, ProgramLookupRow>();
   if (idsToVerify.length > 0) {
@@ -226,6 +257,20 @@ export async function POST(request: Request) {
   if (degreeProgramId && (!degreeProgram || degreeProgram.credential === "Minor")) {
     return jsonResponse(
       { error: "Selected degree program was not found." },
+      400,
+    );
+  }
+
+  const specializationProgram = specializationProgramId
+    ? (programMap.get(specializationProgramId) ?? null)
+    : null;
+  if (
+    specializationProgramId &&
+    (!specializationProgram ||
+      specializationProgram.credential !== "Specialization")
+  ) {
+    return jsonResponse(
+      { error: "Selected specialization program was not found." },
       400,
     );
   }
@@ -311,6 +356,13 @@ export async function POST(request: Request) {
   const profileFields = {
     year_of_study: yearOfStudy,
     degree_program_id: effectiveDegreeProgramId,
+    has_specialization: degreeProgram
+      ? (hasSpecialization ?? Boolean(specializationProgram))
+      : false,
+    specialization_program_id:
+      degreeProgram && specializationProgram
+        ? specializationProgram.program_id
+        : null,
     has_minor: hasMinor,
     minor_program_id: minorProgram?.program_id ?? null,
     onboarding_completed_at:
@@ -355,6 +407,7 @@ export async function POST(request: Request) {
           start_year: derivedStartYear,
           catalog_year: degreeProgram.catalog_year,
           program_id: degreeProgram.program_id,
+          specialization_program_id: specializationProgram?.program_id ?? null,
           minor_program_id: minorProgram?.program_id ?? null,
           terms: [],
           customs: [],
@@ -370,6 +423,12 @@ export async function POST(request: Request) {
       const planPatch: Record<string, unknown> = {
         updated_at: nowIso,
       };
+
+      if (hasSpecialization !== null) {
+        planPatch.specialization_program_id = hasSpecialization
+          ? (specializationProgram?.program_id ?? null)
+          : null;
+      }
 
       if (hasMinor !== null) {
         planPatch.minor_program_id = hasMinor

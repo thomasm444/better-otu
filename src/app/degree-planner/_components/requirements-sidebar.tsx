@@ -37,8 +37,13 @@ import type {
   RequirementModel,
   UnscheduledItem,
 } from "@/lib/degree-types";
+import {
+  getSpecializationShortName,
+  type SpecializationDelta,
+} from "@/lib/program-specializations";
 
 type RequirementsSidebarProps = {
+  baseProgram: DegreeProgramDetail;
   program: DegreeProgramDetail;
   model: RequirementModel;
   terms: PlannerTerm[];
@@ -56,8 +61,14 @@ type RequirementsSidebarProps = {
   onPickBucket: (bucketKey: string) => void;
   onOpenTransferPicker: () => void;
   onRemoveTransfer: (code: string) => void;
-  activeTab: "major" | "minor";
-  onTabChange: (tab: "major" | "minor") => void;
+  activeTab: "major" | "spec" | "minor";
+  onTabChange: (tab: "major" | "spec" | "minor") => void;
+  specializationProgram: DegreeProgramDetail | null;
+  specDelta: SpecializationDelta | null;
+  specializationOptions: ProgramSummary[];
+  loadingSpecialization?: boolean;
+  onSelectSpecialization: (summary: ProgramSummary) => void;
+  onRemoveSpecialization: () => void;
   minorProgram: DegreeProgramDetail | null;
   minorModel: RequirementModel | null;
   minorOptions: ProgramSummary[];
@@ -90,6 +101,7 @@ function parseSectionNotes(raw: string | null): string[] {
 }
 
 export function RequirementsSidebar({
+  baseProgram,
   program,
   model,
   terms,
@@ -109,6 +121,12 @@ export function RequirementsSidebar({
   onRemoveTransfer,
   activeTab,
   onTabChange,
+  specializationProgram,
+  specDelta,
+  specializationOptions,
+  loadingSpecialization = false,
+  onSelectSpecialization,
+  onRemoveSpecialization,
   minorProgram,
   minorModel,
   minorOptions,
@@ -122,6 +140,7 @@ export function RequirementsSidebar({
 }: RequirementsSidebarProps) {
   const [minorQuery, setMinorQuery] = useState("");
   const [changingMinor, setChangingMinor] = useState(false);
+  const [changingSpec, setChangingSpec] = useState(false);
   const [pendingAddKey, setPendingAddKey] = useState<string | null>(null);
   const [selectedTermIndex, setSelectedTermIndex] = useState<number>(0);
   const [breadthOverrides, setBreadthOverrides] = useState<
@@ -222,7 +241,7 @@ export function RequirementsSidebar({
   const renderInlineTermChooser = (
     rowKey: string,
     code: string,
-    accent: "major" | "minor" = "minor",
+    accent: "major" | "spec" | "minor" = "minor",
   ) => {
     if (pendingAddKey !== rowKey) return null;
     const course = courseOf(code, catalogMap, customs);
@@ -241,14 +260,17 @@ export function RequirementsSidebar({
       context: offeringContext,
     });
     const isMajor = accent === "major";
-    const recYear = isMajor ? programCourseYear.get(code) : undefined;
+    const isSpec = accent === "spec";
+    const recYear = isMajor || isSpec ? programCourseYear.get(code) : undefined;
 
     return (
       <div
         className={`mt-1.5 rounded-xl border p-2.5 ${
           isMajor
             ? "border-sky-200/90 bg-sky-50/75 shadow-[0_1px_4px_rgba(14,165,233,0.06)] dark:border-sky-800/70 dark:bg-sky-950/35"
-            : "border-violet-200/90 bg-violet-50/75 shadow-[0_1px_4px_rgba(124,58,237,0.06)] dark:border-violet-800/70 dark:bg-violet-950/35"
+            : isSpec
+              ? "border-teal-200/90 bg-teal-50/75 shadow-[0_1px_4px_rgba(20,184,166,0.06)] dark:border-teal-800/70 dark:bg-teal-950/35"
+              : "border-violet-200/90 bg-violet-50/75 shadow-[0_1px_4px_rgba(124,58,237,0.06)] dark:border-violet-800/70 dark:bg-violet-950/35"
         }`}
       >
         <div className="text-[11px] font-medium text-slate-800 dark:text-slate-200">
@@ -257,7 +279,9 @@ export function RequirementsSidebar({
             className={`font-mono font-semibold ${
               isMajor
                 ? "text-sky-700 dark:text-sky-300"
-                : "text-violet-700 dark:text-violet-300"
+                : isSpec
+                  ? "text-teal-700 dark:text-teal-300"
+                  : "text-violet-700 dark:text-violet-300"
             }`}
           >
             {code}
@@ -286,7 +310,9 @@ export function RequirementsSidebar({
                 className={`mt-1 w-full rounded-lg border bg-white px-2 py-1 text-xs font-medium text-slate-900 focus:ring-2 focus:outline-none dark:bg-slate-900 dark:text-slate-100 ${
                   isMajor
                     ? "border-sky-200/90 focus:border-sky-400 focus:ring-sky-400/20 dark:border-sky-800/80"
-                    : "border-violet-200/90 focus:border-violet-400 focus:ring-violet-400/20 dark:border-violet-800/80"
+                    : isSpec
+                      ? "border-teal-200/90 focus:border-teal-400 focus:ring-teal-400/20 dark:border-teal-800/80"
+                      : "border-violet-200/90 focus:border-violet-400 focus:ring-violet-400/20 dark:border-violet-800/80"
                 }`}
               >
                 {terms.map((t, idx) => {
@@ -327,7 +353,9 @@ export function RequirementsSidebar({
                 className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                   isMajor
                     ? "bg-sky-600 hover:bg-sky-700"
-                    : "bg-violet-600 hover:bg-violet-700"
+                    : isSpec
+                      ? "bg-teal-600 hover:bg-teal-700"
+                      : "bg-violet-600 hover:bg-violet-700"
                 }`}
               >
                 Add to plan
@@ -339,6 +367,11 @@ export function RequirementsSidebar({
     );
   };
 
+  const specCourseSet = useMemo(
+    () => specDelta?.specCourseSet ?? new Set<string>(),
+    [specDelta],
+  );
+
   const renderCourseOptionRow = ({
     rowKey,
     code,
@@ -349,7 +382,7 @@ export function RequirementsSidebar({
     rowKey: string;
     code: string;
     placedSet: Set<string>;
-    accent: "major" | "minor";
+    accent: "major" | "spec" | "minor";
     compact?: boolean;
   }) => {
     const matchedCode = findEquivalentInSet(code, placedSet, equivMap);
@@ -359,6 +392,8 @@ export function RequirementsSidebar({
     const course = courseOf(code, catalogMap, customs);
     const isAdding = pendingAddKey === rowKey;
     const isMajor = accent === "major";
+    const isSpec = accent === "spec";
+    const isSpecInMajor = isMajor && specCourseSet.has(code);
 
     return (
       <li
@@ -379,9 +414,11 @@ export function RequirementsSidebar({
             className={`shrink-0 font-mono font-medium ${
               compact ? "text-[10.5px]" : "text-[11px]"
             } ${
-              isMajor
-                ? "text-sky-700 dark:text-sky-300"
-                : "text-violet-700 dark:text-violet-300"
+              isSpec || isSpecInMajor
+                ? "text-teal-700 dark:text-teal-300"
+                : isMajor
+                  ? "text-sky-700 dark:text-sky-300"
+                  : "text-violet-700 dark:text-violet-300"
             }`}
           >
             {code}
@@ -404,6 +441,11 @@ export function RequirementsSidebar({
           >
             {course?.title ?? "Course title unavailable"}
           </span>
+          {isSpecInMajor && (
+            <span className="shrink-0 rounded-full bg-teal-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
+              Spec
+            </span>
+          )}
           {picked && placedTerm ? (
             <>
               <span className="shrink-0 rounded-full bg-emerald-50 px-1.5 py-0.5 text-[9.5px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
@@ -434,10 +476,14 @@ export function RequirementsSidebar({
                 isAdding
                   ? isMajor
                     ? "border-sky-500 bg-sky-600 text-white"
-                    : "border-violet-500 bg-violet-600 text-white"
+                    : isSpec
+                      ? "border-teal-500 bg-teal-600 text-white"
+                      : "border-violet-500 bg-violet-600 text-white"
                   : isMajor
                     ? "border-slate-200 bg-white text-slate-600 hover:border-sky-400 hover:bg-sky-50/70 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-sky-500"
-                    : "border-slate-200 bg-white text-slate-700 hover:border-violet-400 hover:bg-violet-50/70 hover:text-violet-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-violet-500"
+                    : isSpec
+                      ? "border-slate-200 bg-white text-slate-700 hover:border-teal-400 hover:bg-teal-50/70 hover:text-teal-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-teal-500"
+                      : "border-slate-200 bg-white text-slate-700 hover:border-violet-400 hover:bg-violet-50/70 hover:text-violet-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-violet-500"
               }`}
             >
               {isAdding ? "Close" : "+ Add"}
@@ -626,7 +672,60 @@ export function RequirementsSidebar({
     },
   );
 
-  const subheader = [program.name, program.credential, program.degree_abbrev]
+  const specStats = useMemo(() => {
+    if (!specializationProgram || !specDelta) return null;
+    const doneAddedReq = specDelta.addedRequired.filter((r) =>
+      Boolean(findEquivalentInSet(r.code, placed, equivMap)),
+    );
+    let completedSteps = doneAddedReq.length;
+    let totalSteps = specDelta.addedRequired.length;
+
+    for (const g of specDelta.addedChooseGroups) {
+      const hits = g.options.filter((c) =>
+        Boolean(findEquivalentInSet(c, placed, equivMap)),
+      );
+      completedSteps += Math.min(hits.length, g.required);
+      totalSteps += g.required;
+    }
+
+    const baseNoteText = new Set(
+      baseProgram.sections
+        .filter((s) => s.role === "info")
+        .flatMap((s) => parseSectionNotes(s.description)),
+    );
+    const notes = specializationProgram.sections
+      .filter((s) => s.role === "info")
+      .map((s) => ({
+        id: s.section_id,
+        title: s.title_clean || s.title || "",
+        lines: parseSectionNotes(s.description).filter(
+          (line) => !baseNoteText.has(line),
+        ),
+      }))
+      .filter(
+        (entry) =>
+          entry.lines.length > 0 &&
+          !/general information|admission|program details|learning outcomes|employability competencies/i.test(
+            entry.title,
+          ),
+      );
+
+    return {
+      doneAddedReq,
+      completedSteps,
+      totalSteps,
+      notes,
+    };
+  }, [specializationProgram, specDelta, placed, equivMap, baseProgram.sections]);
+
+  const subheader = [
+    baseProgram.name,
+    specializationProgram
+      ? getSpecializationShortName(specializationProgram)
+      : null,
+    program.credential && !specializationProgram ? program.credential : null,
+    program.degree_abbrev,
+  ]
     .filter(Boolean)
     .join(" · ");
 
@@ -759,6 +858,9 @@ export function RequirementsSidebar({
     );
   };
 
+  const hasSpecializations =
+    specializationOptions.length > 0 || Boolean(specializationProgram);
+
   return (
     <aside
       className={
@@ -775,7 +877,11 @@ export function RequirementsSidebar({
           <p className="mt-0.5 truncate text-xs text-ink-muted">
             {activeTab === "major"
               ? subheader || "—"
-              : minorProgram?.name || "No minor selected"}
+              : activeTab === "spec"
+                ? specializationProgram
+                  ? getSpecializationShortName(specializationProgram)
+                  : "No specialization selected"
+                : minorProgram?.name || "No minor selected"}
           </p>
         </div>
 
@@ -798,12 +904,16 @@ export function RequirementsSidebar({
           </div>
         )}
 
-        {/* Major | Minor Switcher Tabs */}
-        <div className="mt-2.5 grid grid-cols-2 gap-1 rounded-lg border border-line bg-surface-subtle p-0.5">
+        {/* Major | Spec | Minor Switcher Tabs */}
+        <div
+          className={`mt-2.5 grid gap-1 rounded-lg border border-line bg-surface-subtle p-0.5 ${
+            hasSpecializations ? "grid-cols-3" : "grid-cols-2"
+          }`}
+        >
           <button
             type="button"
             onClick={() => onTabChange("major")}
-            className={`flex items-center justify-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
               activeTab === "major"
                 ? "bg-surface text-ink shadow-[var(--shadow-sm)]"
                 : "text-ink-muted hover:text-ink"
@@ -821,10 +931,33 @@ export function RequirementsSidebar({
             </span>
           </button>
 
+          {hasSpecializations && (
+            <button
+              type="button"
+              onClick={() => onTabChange("spec")}
+              className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-all ${
+                activeTab === "spec"
+                  ? "bg-white text-teal-900 shadow-xs ring-1 ring-teal-200/75 dark:bg-slate-900 dark:text-teal-200 dark:ring-teal-800/60"
+                  : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+              }`}
+            >
+              <span>Spec</span>
+              {specializationProgram && specStats ? (
+                <span className="rounded-full bg-teal-100/90 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-teal-700 dark:bg-teal-950/75 dark:text-teal-300">
+                  {specStats.completedSteps}/{specStats.totalSteps}
+                </span>
+              ) : (
+                <span className="rounded-full bg-teal-100/70 px-1.5 py-0.5 text-[10px] font-medium text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
+                  + Add
+                </span>
+              )}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => onTabChange("minor")}
-            className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition-all ${
+            className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-all ${
               activeTab === "minor"
                 ? "bg-white text-violet-900 shadow-xs ring-1 ring-violet-200/75 dark:bg-slate-900 dark:text-violet-200 dark:ring-violet-800/60"
                 : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
@@ -1408,6 +1541,261 @@ export function RequirementsSidebar({
                 <li key={w.id}>{w.text}</li>
               ))}
             </ul>
+          </div>
+        )}
+      </div>
+      ) : activeTab === "spec" ? (
+      <div className="space-y-3 p-3 pb-4">
+        {loadingSpecialization ? (
+          <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            Loading specialization requirements…
+          </div>
+        ) : !specializationProgram || !specDelta || !specStats || changingSpec ? (
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  {specializationProgram
+                    ? "Switch specialization"
+                    : "Add a specialization"}
+                </div>
+                <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">
+                  Specialization requirements merge into your {baseProgram.name} plan.
+                </p>
+              </div>
+              {specializationProgram && (
+                <button
+                  type="button"
+                  onClick={() => setChangingSpec(false)}
+                  className="shrink-0 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+
+            <div className="max-h-72 divide-y divide-slate-100 overflow-auto rounded-xl border border-slate-200/80 bg-slate-50/40 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/40">
+              {specializationOptions.length === 0 ? (
+                <div className="p-4 text-center text-xs text-slate-500">
+                  No specializations available for {baseProgram.name} ({baseProgram.catalog_year}).
+                </div>
+              ) : (
+                specializationOptions.map((spec) => {
+                  const isSelected =
+                    specializationProgram?.program_id === spec.program_id;
+                  return (
+                    <button
+                      key={spec.program_id}
+                      type="button"
+                      onClick={() => {
+                        setChangingSpec(false);
+                        onSelectSpecialization(spec);
+                      }}
+                      className={`block w-full px-3 py-2 text-left transition-colors ${
+                        isSelected
+                          ? "bg-teal-50/90 dark:bg-teal-950/45"
+                          : "hover:bg-white dark:hover:bg-slate-800/60"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-slate-900 dark:text-slate-100">
+                          {getSpecializationShortName(spec)}
+                        </span>
+                        {spec.total_credit_hours && (
+                          <span className="shrink-0 text-[10.5px] text-slate-500 tabular-nums dark:text-slate-400">
+                            {spec.total_credit_hours} cr
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            {/* Active Specialization Banner */}
+            <div className="rounded-xl border border-teal-200/85 bg-gradient-to-r from-teal-50/90 via-emerald-50/65 to-cyan-50/45 px-3 py-2.5 dark:border-teal-800/60 dark:from-teal-950/45 dark:via-emerald-950/30 dark:to-slate-900/40">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    {getSpecializationShortName(specializationProgram)}
+                  </div>
+                  <div className="mt-0.5 text-[11px] font-medium text-teal-700 tabular-nums dark:text-teal-300">
+                    {specStats.completedSteps}/{specStats.totalSteps} specialization courses checked
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setChangingSpec(true)}
+                    className="rounded-lg border border-teal-200/90 bg-white/90 px-2 py-0.5 text-[11px] font-medium text-teal-700 transition-colors hover:bg-teal-100 dark:border-teal-800 dark:bg-slate-900 dark:text-teal-300 dark:hover:bg-teal-950/60"
+                  >
+                    Change
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onRemoveSpecialization}
+                    title="Remove specialization"
+                    aria-label="Remove specialization"
+                    className="rounded-lg border border-slate-200/90 bg-white/90 px-1.5 py-0.5 text-[11px] text-slate-500 transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Specialization Required Courses */}
+            {specDelta.addedRequired.length > 0 && (
+              <details className="group" open>
+                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
+                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                    ▸
+                  </span>
+                  <span>Required specialization courses</span>
+                  <span
+                    className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
+                      specStats.doneAddedReq.length === specDelta.addedRequired.length
+                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                        : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
+                    }`}
+                  >
+                    {specStats.doneAddedReq.length}/{specDelta.addedRequired.length}
+                  </span>
+                </summary>
+                <ul className="mb-1.5 space-y-1 pl-4 pr-1">
+                  {specDelta.addedRequired.map((r) =>
+                    renderCourseOptionRow({
+                      rowKey: `spec-req:${r.code}`,
+                      code: r.code,
+                      placedSet: placed,
+                      accent: "spec",
+                    }),
+                  )}
+                </ul>
+              </details>
+            )}
+
+            {/* Specialization Choice Groups */}
+            {specDelta.addedChooseGroups.length > 0 && (
+              <details className="group" open>
+                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
+                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                    ▸
+                  </span>
+                  <span>Specialization choices</span>
+                  {(() => {
+                    const doneGroups = specDelta.addedChooseGroups.filter(
+                      (g) =>
+                        g.options.filter((c) =>
+                          Boolean(findEquivalentInSet(c, placed, equivMap)),
+                        ).length >= g.required,
+                    ).length;
+                    return (
+                      <span
+                        className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
+                          doneGroups === specDelta.addedChooseGroups.length
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                            : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
+                        }`}
+                      >
+                        {doneGroups}/{specDelta.addedChooseGroups.length}
+                      </span>
+                    );
+                  })()}
+                </summary>
+                <div className="space-y-2.5 pl-3 pr-1 pb-1">
+                  {specDelta.addedChooseGroups.map((group) => {
+                    const hits = group.options.filter((c) =>
+                      Boolean(findEquivalentInSet(c, placed, equivMap)),
+                    );
+                    const ok = hits.length >= group.required;
+                    const available = group.options.filter((c) =>
+                      isOffered(c, offeringsMap, customs),
+                    );
+                    const listCodes =
+                      available.length > 0 ? available : group.options;
+                    return (
+                      <div
+                        key={group.id}
+                        className="rounded-xl border border-slate-200/75 bg-slate-50/65 p-2.5 dark:border-slate-800 dark:bg-slate-950/45"
+                      >
+                        <div className="mb-1.5 flex items-baseline justify-between gap-2 text-[12px]">
+                          <span className="font-medium text-slate-800 dark:text-slate-200">
+                            {group.label || `Choose ${group.required}`}
+                          </span>
+                          <span
+                            className={`tabular-nums text-[11px] ${
+                              ok
+                                ? "font-semibold text-emerald-700 dark:text-emerald-400"
+                                : "text-slate-500 dark:text-slate-400"
+                            }`}
+                          >
+                            {Math.min(hits.length, group.required)}/{group.required}
+                          </span>
+                        </div>
+                        <ul className="space-y-1">
+                          {listCodes.map((code) =>
+                            renderCourseOptionRow({
+                              rowKey: `spec-choose:${group.id}:${code}`,
+                              code,
+                              placedSet: placed,
+                              accent: "spec",
+                            }),
+                          )}
+                        </ul>
+                      </div>
+                    );
+                  })}
+                </div>
+              </details>
+            )}
+
+            {/* Replaced Base Courses */}
+            {specDelta.removedRequired.length > 0 && (
+              <div className="mx-1 rounded-xl border border-teal-200/70 bg-teal-50/50 px-3 py-2 text-[11.5px] text-teal-900 dark:border-teal-800/60 dark:bg-teal-950/30 dark:text-teal-200">
+                Replaces from {baseProgram.name}:{" "}
+                <span className="font-mono font-medium">
+                  {specDelta.removedRequired.map((r) => r.code).join(", ")}
+                </span>
+              </div>
+            )}
+
+            {/* Specialization Notes */}
+            {specStats.notes.length > 0 && (
+              <details
+                className="group"
+                open={
+                  specDelta.addedRequired.length === 0 &&
+                  specDelta.addedChooseGroups.length === 0
+                }
+              >
+                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
+                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                    ▸
+                  </span>
+                  <span>Specialization notes</span>
+                </summary>
+                <div className="space-y-2 px-3 pb-2 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400">
+                  {specStats.notes.map((n) => (
+                    <div key={n.id}>
+                      {n.title && (
+                        <div className="font-semibold text-slate-800 dark:text-slate-200">
+                          {n.title}
+                        </div>
+                      )}
+                      {n.lines.map((line, i) => (
+                        <p key={i} className="mt-0.5">
+                          {line}
+                        </p>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              </details>
+            )}
           </div>
         )}
       </div>

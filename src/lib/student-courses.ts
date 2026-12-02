@@ -14,6 +14,8 @@ export interface StudentProfile {
   avatar_url: string | null;
   year_of_study: 1 | 2 | 3 | 4 | null;
   degree_program_id: string | null;
+  has_specialization: boolean | null;
+  specialization_program_id: string | null;
   has_minor: boolean | null;
   minor_program_id: string | null;
   onboarding_completed_at: string | null;
@@ -34,6 +36,7 @@ export interface ProfileProgramSummary {
 
 export interface StudentProfileWithPrograms extends StudentProfile {
   degree_program: ProfileProgramSummary | null;
+  specialization_program: ProfileProgramSummary | null;
   minor_program: ProfileProgramSummary | null;
 }
 
@@ -178,6 +181,15 @@ export async function fetchStudentProfileWithPrograms(
           degree_abbrev,
           faculty
         ),
+        specialization_program:degree_programs!profiles_specialization_program_id_fkey (
+          program_id,
+          name,
+          catalog_year,
+          credential,
+          degree,
+          degree_abbrev,
+          faculty
+        ),
         minor_program:degree_programs!profiles_minor_program_id_fkey (
           program_id,
           name,
@@ -198,11 +210,13 @@ export async function fetchStudentProfileWithPrograms(
     if (data) {
       const row = data as StudentProfile & {
         degree_program?: ProfileProgramSummary | ProfileProgramSummary[] | null;
+        specialization_program?: ProfileProgramSummary | ProfileProgramSummary[] | null;
         minor_program?: ProfileProgramSummary | ProfileProgramSummary[] | null;
       };
       value = {
         ...row,
         degree_program: normalizeJoinedProgram(row.degree_program),
+        specialization_program: normalizeJoinedProgram(row.specialization_program),
         minor_program: normalizeJoinedProgram(row.minor_program),
       };
     }

@@ -31,6 +31,12 @@ import {
 } from "@/lib/student-courses";
 import { useAuth } from "@/components/auth-provider";
 import { createClient } from "@/lib/supabase/client";
+import {
+  computeSpecializationDelta,
+  filterBaseDegreePrograms,
+  getSpecializationsForBaseProgram,
+  getSpecializationShortName,
+} from "@/lib/program-specializations";
 
 import {
   allocateBuckets,
@@ -102,6 +108,7 @@ type SavedPlan = {
   startYear?: number;
   gapYears?: number[];
   planName?: string;
+  specializationProgramId?: string | null;
   minorProgramId?: string | null;
 };
 
@@ -125,6 +132,7 @@ function persistPlan(
   gapYears: number[] = [],
   planName?: string,
   minorProgramId?: string | null,
+  specializationProgramId?: string | null,
 ) {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(
@@ -136,6 +144,7 @@ function persistPlan(
       gapYears,
       ...(planName ? { planName } : {}),
       ...(minorProgramId ? { minorProgramId } : {}),
+      ...(specializationProgramId ? { specializationProgramId } : {}),
     }),
   );
 }
@@ -165,11 +174,11 @@ function filterAndSortPrograms(
   preferredCatalogYear: string,
   query: string,
 ): ProgramSummary[] {
-  const eligible = programs.filter(
+  const baseOnly = filterBaseDegreePrograms(programs);
+  const eligible = baseOnly.filter(
     (p) =>
-      p.credential !== "Minor" &&
-      (p.catalog_year >= MIN_PLAN_CATALOG_YEAR ||
-        p.catalog_year === preferredCatalogYear),
+      p.catalog_year >= MIN_PLAN_CATALOG_YEAR ||
+      p.catalog_year === preferredCatalogYear,
   );
   const merged = mergeProgramsPreferringCatalogYear(
     eligible,
@@ -299,6 +308,7 @@ export function DegreePlannerClient({
     null,
   );
   const [newPlanName, setNewPlanName] = useState("");
+  const [newPlanSpecializationId, setNewPlanSpecializationId] = useState("");
   const [newPlanMinorId, setNewPlanMinorId] = useState("");
   const [newPlanStartYear, setNewPlanStartYear] = useState<number>(
     DEFAULT_START_YEAR,
@@ -365,8 +375,13 @@ export function DegreePlannerClient({
     return () => window.removeEventListener("keydown", onKey);
   }, [pendingRemoveCourse]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarTab, setSidebarTab] = useState<"major" | "minor">("major");
+  const [sidebarTab, setSidebarTab] = useState<"major" | "spec" | "minor">(
+    "major",
+  );
   const [mobileTab, setMobileTab] = useState<"plan" | "requirements">("plan");
+  const [specializationProgram, setSpecializationProgram] =
+    useState<DegreeProgramDetail | null>(null);
+  const [loadingSpecialization, setLoadingSpecialization] = useState(false);
   const [minorProgram, setMinorProgram] =
     useState<DegreeProgramDetail | null>(null);
   const [loadingMinor, setLoadingMinor] = useState(false);
@@ -426,6 +441,7 @@ export function DegreePlannerClient({
 
   const userRef = useRef<User | null>(null);
   const programRef = useRef<DegreeProgramDetail | null>(initialProgram);
+  const specializationRef = useRef<DegreeProgramDetail | null>(null);
   const minorRef = useRef<DegreeProgramDetail | null>(null);
   const savedPlansRef = useRef<DegreePlanRecord[]>([]);
   const lastSavedProgramIdRef = useRef<string | null>(null);
@@ -500,6 +516,10 @@ export function DegreePlannerClient({
   }, [program]);
 
   useEffect(() => {
+    specializationRef.current = specializationProgram;
+  }, [specializationProgram]);
+
+  useEffect(() => {
     minorRef.current = minorProgram;
   }, [minorProgram]);
 
@@ -507,9 +527,11 @@ export function DegreePlannerClient({
     savedPlansRef.current = savedPlans;
   }, [savedPlans]);
 
+  const effectiveProgram = specializationProgram ?? program;
+
   const activeCreditCap = useMemo(
-    () => creditCapForProgram(program),
-    [program],
+    () => creditCapForProgram(effectiveProgram),
+    [effectiveProgram],
   );
 
   const isCurrentProgramSaved = useMemo(
@@ -657,6 +679,30 @@ export function DegreePlannerClient({
     [loadProgramDetail],
   );
 
+  const loadSpecializationDetail = useCallback(
+    async (specId: string | null | undefined) => {
+      if (!specId) {
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+        return null;
+      }
+      setLoadingSpecialization(true);
+      try {
+        const detail = await loadProgramDetail(specId);
+        specializationRef.current = detail;
+        setSpecializationProgram(detail);
+        return detail;
+      } catch {
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+        return null;
+      } finally {
+        setLoadingSpecialization(false);
+      }
+    },
+    [loadProgramDetail],
+  );
+
   const activateProgram = useCallback(
     async (
       prog: DegreeProgramDetail,
@@ -668,6 +714,12 @@ export function DegreePlannerClient({
       );
       const localSaved = knownSaved ? loadSavedPlan(prog.program_id) : {};
       applyProgramWithSaved(prog, localSaved, startYearOverride);
+      if (knownSaved && localSaved.specializationProgramId) {
+        void loadSpecializationDetail(localSaved.specializationProgramId);
+      } else {
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+      }
       if (knownSaved && localSaved.minorProgramId) {
         void loadMinorDetail(localSaved.minorProgramId);
       } else {
@@ -689,7 +741,8 @@ export function DegreePlannerClient({
           (remote.terms.length > 0 ||
             remote.customs.length > 0 ||
             remote.start_year != null ||
-            remote.minor_program_id != null)
+            remote.minor_program_id != null ||
+            remote.specialization_program_id != null)
         ) {
           const nextCustoms = new Map(
             remote.customs.map((c) => [c.code, c]),
@@ -698,14 +751,46 @@ export function DegreePlannerClient({
             startYearOverride ?? remote.start_year ?? undefined;
           const nextPlanName = remote.degree_name?.trim() || prog.name;
           const inferredGapYears = inferGapYearsFromTerms(remote.terms);
-          applyProgramWithSaved(prog, {
-            terms: remote.terms,
-            customs: remote.customs,
-            startYear: nextStartYear,
-            gapYears: inferredGapYears,
-            planName: nextPlanName,
-            minorProgramId: remote.minor_program_id,
-          });
+          const loadedSpec = remote.specialization_program_id
+            ? await loadSpecializationDetail(remote.specialization_program_id)
+            : null;
+          if (!remote.specialization_program_id) {
+            specializationRef.current = null;
+            setSpecializationProgram(null);
+          }
+          if (remote.terms.length === 0 && loadedSpec) {
+            const built = buildDefaultPlan(
+              loadedSpec,
+              catalogMap,
+              offeringsMap,
+              nextCustoms,
+              {
+                startYear: nextStartYear ?? startYear,
+                gapYears: inferredGapYears,
+                context: offeringContext,
+              },
+            );
+            applyProgramWithSaved(prog, {
+              terms: built.terms,
+              customs: remote.customs,
+              startYear: nextStartYear,
+              gapYears: inferredGapYears,
+              planName: nextPlanName,
+              specializationProgramId: remote.specialization_program_id,
+              minorProgramId: remote.minor_program_id,
+            });
+            setUnscheduled(built.unscheduled);
+          } else {
+            applyProgramWithSaved(prog, {
+              terms: remote.terms,
+              customs: remote.customs,
+              startYear: nextStartYear,
+              gapYears: inferredGapYears,
+              planName: nextPlanName,
+              specializationProgramId: remote.specialization_program_id,
+              minorProgramId: remote.minor_program_id,
+            });
+          }
           persistPlan(
             prog.program_id,
             remote.terms,
@@ -714,18 +799,30 @@ export function DegreePlannerClient({
             inferredGapYears,
             nextPlanName,
             remote.minor_program_id,
+            remote.specialization_program_id,
           );
           void loadMinorDetail(remote.minor_program_id);
         } else if (knownSaved) {
           // Ensure preview stays clean if remote record was removed elsewhere.
           applyProgramWithSaved(prog, {}, startYearOverride);
+          specializationRef.current = null;
+          setSpecializationProgram(null);
           setMinorProgram(null);
         }
       } catch {
         // Keep local state if remote fetch fails.
       }
     },
-    [applyProgramWithSaved, loadMinorDetail, supabase],
+    [
+      applyProgramWithSaved,
+      catalogMap,
+      loadMinorDetail,
+      loadSpecializationDetail,
+      offeringContext,
+      offeringsMap,
+      startYear,
+      supabase,
+    ],
   );
 
   // Cache SSR-preloaded program on mount (saved state is hydrated from Supabase below)
@@ -778,17 +875,26 @@ export function DegreePlannerClient({
             (remote.terms.length > 0 ||
               remote.customs.length > 0 ||
               remote.start_year != null ||
-              remote.minor_program_id != null)
+              remote.minor_program_id != null ||
+              remote.specialization_program_id != null)
           ) {
             const nextCustoms = new Map(
               remote.customs.map((c) => [c.code, c]),
             );
             const effectiveStartYear = remote.start_year ?? derivedStartYear;
             const nextPlanName = remote.degree_name?.trim() || currentProg.name;
+            const specDetail = remote.specialization_program_id
+              ? await loadSpecializationDetail(remote.specialization_program_id)
+              : null;
+            if (!active) return;
+            if (!remote.specialization_program_id) {
+              specializationRef.current = null;
+              setSpecializationProgram(null);
+            }
 
             if (remote.terms.length === 0) {
               const built = buildDefaultPlan(
-                currentProg,
+                specDetail ?? currentProg,
                 catalogMap,
                 offeringsMap,
                 nextCustoms,
@@ -804,6 +910,7 @@ export function DegreePlannerClient({
                 startYear: effectiveStartYear,
                 gapYears: [],
                 planName: nextPlanName,
+                specializationProgramId: remote.specialization_program_id,
                 minorProgramId: remote.minor_program_id,
               });
               setUnscheduled(built.unscheduled);
@@ -815,6 +922,7 @@ export function DegreePlannerClient({
                 [],
                 nextPlanName,
                 remote.minor_program_id,
+                remote.specialization_program_id,
               );
               void loadMinorDetail(remote.minor_program_id);
               void upsertDegreePlan(supabase, {
@@ -824,6 +932,7 @@ export function DegreePlannerClient({
                 startYear: effectiveStartYear,
                 catalogYear: currentProg.catalog_year,
                 programId: currentProg.program_id,
+                specializationProgramId: remote.specialization_program_id,
                 minorProgramId: remote.minor_program_id,
                 terms: built.terms,
                 customs: remote.customs,
@@ -852,6 +961,7 @@ export function DegreePlannerClient({
                 startYear: effectiveStartYear,
                 gapYears: inferredGapYears,
                 planName: nextPlanName,
+                specializationProgramId: remote.specialization_program_id,
                 minorProgramId: remote.minor_program_id,
               });
               persistPlan(
@@ -862,6 +972,7 @@ export function DegreePlannerClient({
                 inferredGapYears,
                 nextPlanName,
                 remote.minor_program_id,
+                remote.specialization_program_id,
               );
               void loadMinorDetail(remote.minor_program_id);
             }
@@ -888,6 +999,19 @@ export function DegreePlannerClient({
           const detail = await loadProgramDetail(profile.degree_program_id);
           if (!active) return;
 
+          const specId =
+            profile.has_specialization !== false
+              ? (profile.specialization_program_id ?? null)
+              : null;
+          const specDetail = specId
+            ? await loadSpecializationDetail(specId)
+            : null;
+          if (!active) return;
+          if (!specId) {
+            specializationRef.current = null;
+            setSpecializationProgram(null);
+          }
+
           if (typeof window !== "undefined") {
             const url = new URL(window.location.href);
             url.searchParams.set("program", detail.program_id);
@@ -896,7 +1020,7 @@ export function DegreePlannerClient({
 
           const emptyCustoms = new Map<string, CustomCourse>();
           const built = buildDefaultPlan(
-            detail,
+            specDetail ?? detail,
             catalogMap,
             offeringsMap,
             emptyCustoms,
@@ -917,6 +1041,7 @@ export function DegreePlannerClient({
             startYear: derivedStartYear,
             gapYears: [],
             planName: detail.name,
+            specializationProgramId: specId,
             minorProgramId: minorId,
           });
           setUnscheduled(built.unscheduled);
@@ -928,6 +1053,7 @@ export function DegreePlannerClient({
             [],
             detail.name,
             minorId,
+            specId,
           );
           void loadMinorDetail(minorId);
 
@@ -939,6 +1065,7 @@ export function DegreePlannerClient({
               startYear: derivedStartYear,
               catalogYear: detail.catalog_year,
               programId: detail.program_id,
+              specializationProgramId: specId,
               minorProgramId: minorId,
               terms: built.terms,
               customs: [],
@@ -957,6 +1084,16 @@ export function DegreePlannerClient({
         const detail = await loadProgramDetail(latest.program_id);
         if (!active) return;
 
+        const latestSpecId = latest.specialization_program_id ?? null;
+        const specDetail = latestSpecId
+          ? await loadSpecializationDetail(latestSpecId)
+          : null;
+        if (!active) return;
+        if (!latestSpecId) {
+          specializationRef.current = null;
+          setSpecializationProgram(null);
+        }
+
         if (typeof window !== "undefined") {
           const url = new URL(window.location.href);
           url.searchParams.set("program", detail.program_id);
@@ -969,7 +1106,7 @@ export function DegreePlannerClient({
 
         if (latest.terms.length === 0) {
           const built = buildDefaultPlan(
-            detail,
+            specDetail ?? detail,
             catalogMap,
             offeringsMap,
             nextCustoms,
@@ -985,6 +1122,7 @@ export function DegreePlannerClient({
             startYear: effectiveStartYear,
             gapYears: [],
             planName: nextPlanName,
+            specializationProgramId: latestSpecId,
             minorProgramId: latest.minor_program_id,
           });
           setUnscheduled(built.unscheduled);
@@ -996,6 +1134,7 @@ export function DegreePlannerClient({
             [],
             nextPlanName,
             latest.minor_program_id,
+            latestSpecId,
           );
           void loadMinorDetail(latest.minor_program_id);
           void upsertDegreePlan(supabase, {
@@ -1005,6 +1144,7 @@ export function DegreePlannerClient({
             startYear: effectiveStartYear,
             catalogYear: detail.catalog_year,
             programId: detail.program_id,
+            specializationProgramId: latestSpecId,
             minorProgramId: latest.minor_program_id,
             terms: built.terms,
             customs: latest.customs,
@@ -1033,6 +1173,7 @@ export function DegreePlannerClient({
             startYear: effectiveStartYear,
             gapYears: latestGapYears,
             planName: nextPlanName,
+            specializationProgramId: latestSpecId,
             minorProgramId: latest.minor_program_id,
           });
           persistPlan(
@@ -1043,6 +1184,7 @@ export function DegreePlannerClient({
             latestGapYears,
             nextPlanName,
             latest.minor_program_id,
+            latestSpecId,
           );
           void loadMinorDetail(latest.minor_program_id);
         }
@@ -1071,6 +1213,7 @@ export function DegreePlannerClient({
     catalogMap,
     loadMinorDetail,
     loadProgramDetail,
+    loadSpecializationDetail,
     offeringContext,
     offeringsMap,
     showToast,
@@ -1238,6 +1381,7 @@ export function DegreePlannerClient({
           startYear: nextStartYear,
           gapYears: inferredGapYears,
           planName: nextPlanName,
+          specializationProgramId: plan.specialization_program_id,
           minorProgramId: plan.minor_program_id,
         });
         persistPlan(
@@ -1248,7 +1392,9 @@ export function DegreePlannerClient({
           inferredGapYears,
           nextPlanName,
           plan.minor_program_id,
+          plan.specialization_program_id,
         );
+        void loadSpecializationDetail(plan.specialization_program_id);
         void loadMinorDetail(plan.minor_program_id);
       } catch {
         showToast("Could not load saved plan");
@@ -1261,6 +1407,7 @@ export function DegreePlannerClient({
       flushPendingSave,
       loadMinorDetail,
       loadProgramDetail,
+      loadSpecializationDetail,
       showToast,
     ],
   );
@@ -1301,6 +1448,8 @@ export function DegreePlannerClient({
 
       if (programRef.current?.program_id === planToDelete.program_id) {
         setProgram(null);
+        specializationRef.current = null;
+        setSpecializationProgram(null);
         setMinorProgram(null);
         setSidebarTab("major");
         setProgramQuery("");
@@ -1336,10 +1485,37 @@ export function DegreePlannerClient({
     showToast,
   ]);
 
-  const model = useMemo(
+  const baseModel = useMemo(
     () => (program ? buildModel(program) : null),
     [program],
   );
+
+  const model = useMemo(
+    () => (effectiveProgram ? buildModel(effectiveProgram) : null),
+    [effectiveProgram],
+  );
+
+  const specDelta = useMemo(
+    () =>
+      baseModel && specializationProgram && model
+        ? computeSpecializationDelta(baseModel, model, equivMap)
+        : null,
+    [baseModel, specializationProgram, model, equivMap],
+  );
+
+  const specCourseSet = useMemo(
+    () => specDelta?.specCourseSet ?? new Set<string>(),
+    [specDelta],
+  );
+
+  const specializationOptions = useMemo(() => {
+    const activeCatYear = program?.catalog_year ?? catalogYear;
+    return getSpecializationsForBaseProgram(
+      program,
+      bootstrap.programs,
+      activeCatYear,
+    );
+  }, [program, bootstrap.programs, catalogYear]);
 
   const minorModel = useMemo(
     () => (minorProgram ? buildModel(minorProgram) : null),
@@ -1365,15 +1541,15 @@ export function DegreePlannerClient({
   }, [minorModel, equivMap]);
 
   const totalTarget = useMemo(() => {
-    if (!program || !model) return 0;
+    if (!effectiveProgram || !model) return 0;
     return (
-      program.total_credit_hours ||
+      effectiveProgram.total_credit_hours ||
       model.required.reduce(
         (sum, r) => sum + creditsOf(r.code, catalogMap, customs),
         0,
       ) + model.buckets.reduce((sum, b) => sum + b.credits, 0)
     );
-  }, [program, model, catalogMap, customs]);
+  }, [effectiveProgram, model, catalogMap, customs]);
 
   const creditBreakdown = useMemo(() => {
     const earned = earnedCodes(terms, customs);
@@ -1403,6 +1579,8 @@ export function DegreePlannerClient({
       nextPlanName = planName,
       nextMinorProgramId: string | null | undefined = minorRef.current
         ?.program_id ?? null,
+      nextSpecializationProgramId: string | null | undefined = specializationRef
+        .current?.program_id ?? null,
     ) => {
       const normalizedTerms = nextTerms.map((t) => ({
         ...t,
@@ -1429,6 +1607,7 @@ export function DegreePlannerClient({
         nextGapYears,
         effectiveName,
         nextMinorProgramId,
+        nextSpecializationProgramId,
       );
 
       if (user?.email) {
@@ -1439,6 +1618,7 @@ export function DegreePlannerClient({
           startYear: nextStartYear,
           catalogYear: program.catalog_year,
           programId: program.program_id,
+          specializationProgramId: nextSpecializationProgramId,
           minorProgramId: nextMinorProgramId,
           terms: normalizedTerms,
           customs: [...nextCustoms.values()],
@@ -1453,6 +1633,59 @@ export function DegreePlannerClient({
     },
     [program, flushPendingSave, user, startYear, gapYears, planName],
   );
+
+  const handleSelectSpecialization = useCallback(
+    async (summary: ProgramSummary) => {
+      setLoadingSpecialization(true);
+      try {
+        const detail = await loadProgramDetail(summary.program_id);
+        specializationRef.current = detail;
+        setSpecializationProgram(detail);
+        setSidebarTab("spec");
+        commitPlan(
+          terms,
+          customs,
+          startYear,
+          gapYears,
+          planName,
+          minorRef.current?.program_id ?? null,
+          detail.program_id,
+        );
+        showToast(
+          `Attached specialization: ${getSpecializationShortName(detail)}`,
+        );
+      } catch {
+        showToast("Could not load specialization requirements");
+      } finally {
+        setLoadingSpecialization(false);
+      }
+    },
+    [
+      loadProgramDetail,
+      commitPlan,
+      terms,
+      customs,
+      startYear,
+      gapYears,
+      planName,
+      showToast,
+    ],
+  );
+
+  const handleRemoveSpecialization = useCallback(() => {
+    specializationRef.current = null;
+    setSpecializationProgram(null);
+    commitPlan(
+      terms,
+      customs,
+      startYear,
+      gapYears,
+      planName,
+      minorRef.current?.program_id ?? null,
+      null,
+    );
+    showToast("Removed specialization from plan");
+  }, [commitPlan, terms, customs, startYear, gapYears, planName, showToast]);
 
   const handleSelectMinor = useCallback(
     async (summary: ProgramSummary) => {
@@ -1546,7 +1779,7 @@ export function DegreePlannerClient({
         const carriedCustoms = new Map(customs);
         const carriedGapYears = [...gapYears];
 
-        const prevModel = buildModel(currentProg);
+        const prevModel = buildModel(specializationRef.current ?? currentProg);
         const nextModel = buildModel(detail);
         const prevFixed = new Set(prevModel.required.map((r) => r.code));
         for (const g of prevModel.chooseGroups) {
@@ -1588,6 +1821,7 @@ export function DegreePlannerClient({
           carriedGapYears,
           nextPlanName,
           activeMinorId,
+          null,
         );
 
         if (user?.email) {
@@ -1599,6 +1833,7 @@ export function DegreePlannerClient({
             degreeName: nextPlanName,
             startYear,
             catalogYear: detail.catalog_year,
+            specializationProgramId: null,
             minorProgramId: activeMinorId,
             terms: carriedTerms,
             customs: [...carriedCustoms.values()],
@@ -1620,6 +1855,9 @@ export function DegreePlannerClient({
         setPreviousPlan(null);
         setResetConfirmOpen(false);
         setProgram(detail);
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+        setSidebarTab((prev) => (prev === "spec" ? "major" : prev));
         setCatalogYear(detail.catalog_year);
         setPlanName(nextPlanName);
         setPlanMismatches(nextMismatches);
@@ -1669,6 +1907,7 @@ export function DegreePlannerClient({
     setNewPlanQuery("");
     setNewPlanProgram(null);
     setNewPlanName("");
+    setNewPlanSpecializationId("");
     setNewPlanMinorId("");
     setNewPlanStartYear(defaultStart);
     setNewPlanCatalogYear(defaultCatalog);
@@ -1701,6 +1940,7 @@ export function DegreePlannerClient({
     setNewPlanQuery(program.name);
     setNewPlanProgram(matchingSummary);
     setNewPlanName(program.name);
+    setNewPlanSpecializationId(specializationProgram?.program_id ?? "");
     setNewPlanMinorId(minorProgram?.program_id ?? "");
     setNewPlanStartYear(startYear);
     setNewPlanCatalogYear(nextCatalog);
@@ -1708,6 +1948,7 @@ export function DegreePlannerClient({
     setAddPlanModalOpen(true);
   }, [
     program,
+    specializationProgram,
     minorProgram,
     bootstrap.programs,
     startYear,
@@ -1751,6 +1992,16 @@ export function DegreePlannerClient({
       )
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [bootstrap.programs, newPlanCatalogYear]);
+
+  const modalSpecializationOptions = useMemo(
+    () =>
+      getSpecializationsForBaseProgram(
+        newPlanProgram,
+        bootstrap.programs,
+        newPlanCatalogYear,
+      ),
+    [newPlanProgram, bootstrap.programs, newPlanCatalogYear],
+  );
 
   const filteredNewPlanPrograms = useMemo(
     () =>
@@ -1798,9 +2049,20 @@ export function DegreePlannerClient({
           ? new Map(customs)
           : new Map<string, CustomCourse>();
       const nextGapYears = shouldUsePreview ? [...gapYears] : [];
+      const nextSpecializationId = existingSaved
+        ? existingSaved.specialization_program_id
+        : newPlanSpecializationId || null;
       const nextMinorId = existingSaved
         ? existingSaved.minor_program_id
         : newPlanMinorId || null;
+
+      let loadedSpecForPlan: DegreeProgramDetail | null = null;
+      if (nextSpecializationId) {
+        loadedSpecForPlan = await loadSpecializationDetail(nextSpecializationId);
+      } else {
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+      }
 
       let nextTerms: PlannerTerm[];
       if (existingSaved && existingSaved.terms.length > 0) {
@@ -1815,7 +2077,7 @@ export function DegreePlannerClient({
         }));
       } else {
         const built = buildDefaultPlan(
-          detail,
+          loadedSpecForPlan ?? detail,
           catalogMap,
           offeringsMap,
           nextCustoms,
@@ -1858,6 +2120,7 @@ export function DegreePlannerClient({
         nextGapYears,
         effectiveName,
         nextMinorId,
+        nextSpecializationId,
       );
 
       if (user?.email) {
@@ -1869,6 +2132,7 @@ export function DegreePlannerClient({
             startYear: newPlanStartYear,
             catalogYear: detail.catalog_year,
             programId: detail.program_id,
+            specializationProgramId: nextSpecializationId,
             minorProgramId: nextMinorId,
             terms: nextTerms,
             customs: [...nextCustoms.values()],
@@ -1903,7 +2167,9 @@ export function DegreePlannerClient({
     creatingPlan,
     loadProgramDetail,
     loadMinorDetail,
+    loadSpecializationDetail,
     newPlanName,
+    newPlanSpecializationId,
     newPlanMinorId,
     savedPlans,
     carryPreviewOnAdd,
@@ -2024,15 +2290,32 @@ export function DegreePlannerClient({
       });
 
       const requiredFor: string[] = [];
+      const specReqSet = new Set(
+        specDelta?.addedRequired.map((r) => r.code) ?? [],
+      );
       if (
         model?.required.some(
           (r) =>
+            !specReqSet.has(r.code) &&
             Boolean(findEquivalentInSet(r.code, beforeSet, equivMap)) &&
             !findEquivalentInSet(r.code, afterSet, equivMap),
         )
       ) {
         requiredFor.push(
           program?.name ? `${program.name} (major)` : "your major",
+        );
+      }
+      if (
+        specDelta?.addedRequired.some(
+          (r) =>
+            Boolean(findEquivalentInSet(r.code, beforeSet, equivMap)) &&
+            !findEquivalentInSet(r.code, afterSet, equivMap),
+        )
+      ) {
+        requiredFor.push(
+          specializationProgram
+            ? `${getSpecializationShortName(specializationProgram)} (specialization)`
+            : "your specialization",
         );
       }
       if (
@@ -2066,7 +2349,9 @@ export function DegreePlannerClient({
       customs,
       model,
       minorModel,
+      specDelta,
       program,
+      specializationProgram,
       minorProgram,
       equivMap,
       clearSlot,
@@ -2137,7 +2422,7 @@ export function DegreePlannerClient({
     }
     const emptyCustoms = new Map<string, CustomCourse>();
     const built = buildDefaultPlan(
-      program,
+      effectiveProgram ?? program,
       catalogMap,
       offeringsMap,
       emptyCustoms,
@@ -2149,6 +2434,7 @@ export function DegreePlannerClient({
     setPlanMismatches(new Map());
     showToast(`Plan reset for ${startYear}–${startYear + 1}+`);
   }, [
+    effectiveProgram,
     program,
     terms,
     customs,
@@ -2248,7 +2534,7 @@ export function DegreePlannerClient({
         // Flag courses carried over that were required in the previous year's
         // program (or already mismatched) and are not part of the new plan's
         // required/choose courses.
-        const prevModel = buildModel(currentProg);
+        const prevModel = buildModel(specializationRef.current ?? currentProg);
         const nextModel = buildModel(detail);
         const prevFixed = new Set(prevModel.required.map((r) => r.code));
         for (const g of prevModel.chooseGroups) {
@@ -2289,6 +2575,27 @@ export function DegreePlannerClient({
           }
         }
 
+        const currentSpec = specializationRef.current;
+        if (currentSpec) {
+          const candidateSpecs = getSpecializationsForBaseProgram(
+            detail,
+            bootstrap.programs,
+            detail.catalog_year,
+          );
+          const matchedSpec = findProgramInCatalogYear(
+            candidateSpecs,
+            currentSpec,
+            detail.catalog_year,
+          );
+          if (matchedSpec) {
+            void loadSpecializationDetail(matchedSpec.program_id);
+          } else {
+            specializationRef.current = null;
+            setSpecializationProgram(null);
+            setSidebarTab((prev) => (prev === "spec" ? "major" : prev));
+          }
+        }
+
         setStartYear(effectiveStartYear);
         setCatalogYear(detail.catalog_year);
         setGapYears(carriedGapYears);
@@ -2325,6 +2632,7 @@ export function DegreePlannerClient({
       gapYears,
       loadMinorDetail,
       loadProgramDetail,
+      loadSpecializationDetail,
       planMismatches,
       planName,
       showToast,
@@ -2656,7 +2964,8 @@ export function DegreePlannerClient({
 
     return (
       <RequirementsSidebar
-        program={program}
+        baseProgram={program}
+        program={effectiveProgram ?? program}
         model={model}
         terms={terms}
         catalogMap={catalogMap}
@@ -2695,6 +3004,14 @@ export function DegreePlannerClient({
         onRemoveTransfer={handleRemoveTransfer}
         activeTab={sidebarTab}
         onTabChange={setSidebarTab}
+        specializationProgram={specializationProgram}
+        specDelta={specDelta}
+        specializationOptions={specializationOptions}
+        loadingSpecialization={loadingSpecialization}
+        onSelectSpecialization={(summary) =>
+          void handleSelectSpecialization(summary)
+        }
+        onRemoveSpecialization={handleRemoveSpecialization}
         minorProgram={minorProgram}
         minorModel={minorModel}
         minorOptions={minorOptions}
@@ -3551,8 +3868,22 @@ export function DegreePlannerClient({
                             onClick={() => {
                               setNewPlanProgram(p);
                               setNewPlanQuery(p.name);
-                              if (p.catalog_year !== newPlanCatalogYear) {
-                                setNewPlanCatalogYear(p.catalog_year);
+                              const nextCatYear = p.catalog_year;
+                              if (nextCatYear !== newPlanCatalogYear) {
+                                setNewPlanCatalogYear(nextCatYear);
+                              }
+                              const validSpecs = getSpecializationsForBaseProgram(
+                                p,
+                                bootstrap.programs,
+                                nextCatYear,
+                              );
+                              if (
+                                newPlanSpecializationId &&
+                                !validSpecs.some(
+                                  (s) => s.program_id === newPlanSpecializationId,
+                                )
+                              ) {
+                                setNewPlanSpecializationId("");
                               }
                               setNewPlanName((prev) =>
                                 !prev.trim() ||
@@ -3612,9 +3943,33 @@ export function DegreePlannerClient({
                 />
               </div>
 
+              {modalSpecializationOptions.length > 0 && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    {carryPreviewOnAdd
+                      ? "Specialization (optional)"
+                      : "3. Specialization (optional)"}
+                  </label>
+                  <select
+                    value={newPlanSpecializationId}
+                    onChange={(e) => setNewPlanSpecializationId(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    <option value="">No specialization</option>
+                    {modalSpecializationOptions.map((s) => (
+                      <option key={s.program_id} value={s.program_id}>
+                        {getSpecializationShortName(s)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                  {carryPreviewOnAdd ? "Minor (optional)" : "3. Minor (optional)"}
+                  {carryPreviewOnAdd
+                    ? "Minor (optional)"
+                    : `${modalSpecializationOptions.length > 0 ? 4 : 3}. Minor (optional)`}
                 </label>
                 <select
                   value={newPlanMinorId}
@@ -3633,7 +3988,9 @@ export function DegreePlannerClient({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                    {carryPreviewOnAdd ? "Start year" : "4. Start year"}
+                    {carryPreviewOnAdd
+                      ? "Start year"
+                      : `${modalSpecializationOptions.length > 0 ? 5 : 4}. Start year`}
                   </label>
                   <select
                     value={newPlanStartYear}
@@ -3646,6 +4003,7 @@ export function DegreePlannerClient({
                           availableCatalogYears,
                         );
                         setNewPlanCatalogYear(nextMapYear);
+                        let resolvedDeg = newPlanProgram;
                         if (
                           newPlanProgram &&
                           newPlanProgram.catalog_year !== nextMapYear
@@ -3655,7 +4013,30 @@ export function DegreePlannerClient({
                             newPlanProgram,
                             nextMapYear,
                           );
-                          if (matched) setNewPlanProgram(matched);
+                          if (matched) {
+                            setNewPlanProgram(matched);
+                            resolvedDeg = matched;
+                          }
+                        }
+                        if (newPlanSpecializationId && resolvedDeg) {
+                          const prevSpec = bootstrap.programs.find(
+                            (p) => p.program_id === newPlanSpecializationId,
+                          );
+                          const candidateSpecs = getSpecializationsForBaseProgram(
+                            resolvedDeg,
+                            bootstrap.programs,
+                            nextMapYear,
+                          );
+                          const matchedSpec = prevSpec
+                            ? findProgramInCatalogYear(
+                                candidateSpecs,
+                                prevSpec,
+                                nextMapYear,
+                              )
+                            : null;
+                          setNewPlanSpecializationId(
+                            matchedSpec ? matchedSpec.program_id : "",
+                          );
                         }
                       }
                     }}
@@ -3674,7 +4055,7 @@ export function DegreePlannerClient({
                     <span>
                       {carryPreviewOnAdd
                         ? "Course map year"
-                        : "5. Course map year"}
+                        : `${modalSpecializationOptions.length > 0 ? 6 : 5}. Course map year`}
                     </span>
                     <span
                       className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
@@ -3692,6 +4073,7 @@ export function DegreePlannerClient({
                       const nextMapYear = e.target.value;
                       setNewPlanCatalogYear(nextMapYear);
                       setNewPlanCatalogManuallySet(true);
+                      let resolvedDeg = newPlanProgram;
                       if (
                         newPlanProgram &&
                         newPlanProgram.catalog_year !== nextMapYear
@@ -3701,7 +4083,30 @@ export function DegreePlannerClient({
                           newPlanProgram,
                           nextMapYear,
                         );
-                        if (matched) setNewPlanProgram(matched);
+                        if (matched) {
+                          setNewPlanProgram(matched);
+                          resolvedDeg = matched;
+                        }
+                      }
+                      if (newPlanSpecializationId && resolvedDeg) {
+                        const prevSpec = bootstrap.programs.find(
+                          (p) => p.program_id === newPlanSpecializationId,
+                        );
+                        const candidateSpecs = getSpecializationsForBaseProgram(
+                          resolvedDeg,
+                          bootstrap.programs,
+                          nextMapYear,
+                        );
+                        const matchedSpec = prevSpec
+                          ? findProgramInCatalogYear(
+                              candidateSpecs,
+                              prevSpec,
+                              nextMapYear,
+                            )
+                          : null;
+                        setNewPlanSpecializationId(
+                          matchedSpec ? matchedSpec.program_id : "",
+                        );
                       }
                     }}
                     className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -3742,6 +4147,7 @@ export function DegreePlannerClient({
                         );
                         setNewPlanCatalogManuallySet(false);
                         setNewPlanCatalogYear(matchedMapYear);
+                        let resolvedDeg = newPlanProgram;
                         if (
                           newPlanProgram &&
                           newPlanProgram.catalog_year !== matchedMapYear
@@ -3751,7 +4157,30 @@ export function DegreePlannerClient({
                             newPlanProgram,
                             matchedMapYear,
                           );
-                          if (matched) setNewPlanProgram(matched);
+                          if (matched) {
+                            setNewPlanProgram(matched);
+                            resolvedDeg = matched;
+                          }
+                        }
+                        if (newPlanSpecializationId && resolvedDeg) {
+                          const prevSpec = bootstrap.programs.find(
+                            (p) => p.program_id === newPlanSpecializationId,
+                          );
+                          const candidateSpecs = getSpecializationsForBaseProgram(
+                            resolvedDeg,
+                            bootstrap.programs,
+                            matchedMapYear,
+                          );
+                          const matchedSpec = prevSpec
+                            ? findProgramInCatalogYear(
+                                candidateSpecs,
+                                prevSpec,
+                                matchedMapYear,
+                              )
+                            : null;
+                          setNewPlanSpecializationId(
+                            matchedSpec ? matchedSpec.program_id : "",
+                          );
                         }
                       }}
                       className="font-medium text-sky-600 hover:underline dark:text-sky-400"
@@ -4303,6 +4732,7 @@ export function DegreePlannerClient({
                                   const isTransfer = Boolean(
                                     isCustom && customs.get(code)?.transfer,
                                   );
+                                  const isSpecCourse = specCourseSet.has(code);
                                   const isMinorCourse = minorCourseSet.has(code);
                                   const isMajorCore = majorFixedSet.has(code);
                                   const baseFlag = prereqFlag(
@@ -4316,7 +4746,7 @@ export function DegreePlannerClient({
                                       startYear,
                                       context: offeringContext,
                                       equivMap,
-                                      program,
+                                      program: effectiveProgram,
                                       minorProgram,
                                     },
                                   );
@@ -4344,9 +4774,11 @@ export function DegreePlannerClient({
                                           ? "border-dashed border-indigo-300/90 border-l-indigo-400 bg-indigo-50/45 hover:border-indigo-400 dark:border-indigo-800/80 dark:border-l-indigo-400 dark:bg-indigo-950/25"
                                           : isMinorCourse
                                             ? "border-violet-200/85 border-l-violet-400 bg-violet-50/45 hover:border-violet-300 hover:bg-violet-50/80 dark:border-violet-900/55 dark:border-l-violet-400 dark:bg-violet-950/20 dark:hover:bg-violet-950/35"
-                                            : isMajorCore
-                                              ? "border-slate-200/85 border-l-sky-400 bg-white hover:border-sky-300/90 hover:bg-sky-50/30 dark:border-slate-800 dark:border-l-sky-400 dark:bg-slate-900/85 dark:hover:border-sky-700/75"
-                                              : "border-emerald-200/75 border-l-emerald-400 bg-emerald-50/35 hover:border-emerald-300 hover:bg-emerald-50/65 dark:border-emerald-900/50 dark:border-l-emerald-400 dark:bg-emerald-950/15 dark:hover:border-emerald-800/80";
+                                            : isSpecCourse
+                                              ? "border-teal-200/85 border-l-teal-400 bg-teal-50/45 hover:border-teal-300 hover:bg-teal-50/80 dark:border-teal-900/55 dark:border-l-teal-400 dark:bg-teal-950/20 dark:hover:bg-teal-950/35"
+                                              : isMajorCore
+                                                ? "border-slate-200/85 border-l-sky-400 bg-white hover:border-sky-300/90 hover:bg-sky-50/30 dark:border-slate-800 dark:border-l-sky-400 dark:bg-slate-900/85 dark:hover:border-sky-700/75"
+                                                : "border-emerald-200/75 border-l-emerald-400 bg-emerald-50/35 hover:border-emerald-300 hover:bg-emerald-50/65 dark:border-emerald-900/50 dark:border-l-emerald-400 dark:bg-emerald-950/15 dark:hover:border-emerald-800/80";
 
                                   const codeTextClass = mismatchReason
                                     ? "text-rose-700 dark:text-rose-300"
@@ -4354,9 +4786,11 @@ export function DegreePlannerClient({
                                       ? "text-indigo-700 dark:text-indigo-300"
                                       : isMinorCourse
                                         ? "text-violet-700 dark:text-violet-300"
-                                        : isMajorCore
-                                          ? "text-sky-800 dark:text-sky-300"
-                                          : "text-emerald-800 dark:text-emerald-300";
+                                        : isSpecCourse
+                                          ? "text-teal-700 dark:text-teal-300"
+                                          : isMajorCore
+                                            ? "text-sky-800 dark:text-sky-300"
+                                            : "text-emerald-800 dark:text-emerald-300";
 
                                   return (
                                     <div
@@ -4440,6 +4874,14 @@ export function DegreePlannerClient({
                                       <span className="min-w-0 flex-1 truncate text-slate-600 dark:text-slate-300">
                                         {title}
                                       </span>
+                                      {isSpecCourse && (
+                                        <span
+                                          className="shrink-0 rounded-full bg-teal-100/90 px-1.5 py-0.5 text-[9.5px] font-semibold text-teal-700 dark:bg-teal-950/70 dark:text-teal-300"
+                                          title={`Required for ${specializationProgram ? getSpecializationShortName(specializationProgram) : "specialization"}`}
+                                        >
+                                          Spec
+                                        </span>
+                                      )}
                                       {isMinorCourse && (
                                         <span
                                           className="shrink-0 rounded-full bg-violet-100/90 px-1.5 py-0.5 text-[9.5px] font-semibold text-violet-700 dark:bg-violet-950/70 dark:text-violet-300"
@@ -4642,7 +5084,9 @@ export function DegreePlannerClient({
           key={`${picker.termIndex}:${picker.slotIndex}:${picker.bucketKey ?? ""}:${picker.modelSource ?? "major"}:${picker.initialQuery ?? ""}:${pickerTransferMode}:${pickerOpenSeq}`}
           picker={picker}
           initialTransferMode={pickerTransferMode}
-          program={picker.modelSource === "minor" ? minorProgram : program}
+          program={
+            picker.modelSource === "minor" ? minorProgram : effectiveProgram
+          }
           minorProgram={minorProgram}
           terms={terms}
           model={picker.modelSource === "minor" ? minorModel : model}
@@ -4690,7 +5134,9 @@ export function DegreePlannerClient({
           equivMap={equivMap}
           customs={customs}
           model={model}
-          program={program}
+          program={effectiveProgram}
+          specializationProgram={specializationProgram}
+          specDelta={specDelta}
           minorProgram={minorProgram}
           minorModel={minorModel}
           onClose={() => setSelectedCourse(null)}
@@ -4817,6 +5263,7 @@ function displayCourseTitle(
 
 type CountsTowardTier =
   | "major-core"
+  | "spec-core"
   | "minor-core"
   | "major-elective"
   | "breadth"
@@ -4844,6 +5291,8 @@ function computeCountsTowardEntries({
   code,
   course,
   model,
+  specializationProgram,
+  specDelta,
   minorModel,
   minorProgram,
   equivMap,
@@ -4854,6 +5303,8 @@ function computeCountsTowardEntries({
   code: string;
   course: CatalogCourse | CustomCourse;
   model: RequirementModel | null;
+  specializationProgram: DegreeProgramDetail | null;
+  specDelta: ReturnType<typeof computeSpecializationDelta> | null;
   minorModel: RequirementModel | null;
   minorProgram: DegreeProgramDetail | null;
   equivMap: Map<string, Set<string>>;
@@ -4909,20 +5360,35 @@ function computeCountsTowardEntries({
         )
       : null;
 
-  // 1. Major Required / Core
+  // 1. Major & Specialization Required / Core
+  const specReqSet = new Set(specDelta?.addedRequired.map((r) => r.code) ?? []);
   const matchedReq = model?.required.find((r) => codeWithEquivs.has(r.code));
   if (matchedReq) {
-    push({
-      label:
-        matchedReq.code === code
-          ? "Major required"
-          : `Major required (satisfies ${matchedReq.code})`,
-      tier: "major-core",
-      active: isConsumedByMajorCore,
-    });
+    const isSpecAdded = specReqSet.has(matchedReq.code) && specializationProgram;
+    if (isSpecAdded) {
+      const specName = getSpecializationShortName(specializationProgram);
+      push({
+        label:
+          matchedReq.code === code
+            ? `Specialization required (${specName})`
+            : `Specialization required (${specName}: satisfies ${matchedReq.code})`,
+        tier: "spec-core",
+        active: isConsumedByMajorCore,
+      });
+    } else {
+      push({
+        label:
+          matchedReq.code === code
+            ? "Major required"
+            : `Major required (satisfies ${matchedReq.code})`,
+        tier: "major-core",
+        active: isConsumedByMajorCore,
+      });
+    }
   }
 
-  // 2. Major Choice Groups (explicit core options)
+  // 2. Major & Specialization Choice Groups (explicit core options)
+  const specGroupIds = new Set(specDelta?.addedChooseGroups.map((g) => g.id) ?? []);
   for (const group of model?.chooseGroups ?? []) {
     if (!group.options.some((opt) => codeWithEquivs.has(opt))) continue;
     const optionSummary =
@@ -4930,9 +5396,12 @@ function computeCountsTowardEntries({
         ? group.options.join(" / ")
         : `${group.label.replace(/:$/, "").toLowerCase()} ${group.options.length} options`;
     const suffix = group.elective ? ` or ${group.elective.label}` : "";
+    const isSpecGroup = specGroupIds.has(group.id) && specializationProgram;
     push({
-      label: `Major choice (${optionSummary}${suffix})`,
-      tier: "major-core",
+      label: isSpecGroup
+        ? `Specialization choice (${getSpecializationShortName(specializationProgram)}: ${optionSummary}${suffix})`
+        : `Major choice (${optionSummary}${suffix})`,
+      tier: isSpecGroup ? "spec-core" : "major-core",
       active: isConsumedByMajorCore && !matchedReq,
     });
   }
@@ -5074,6 +5543,8 @@ function CourseDetailsModal({
   customs,
   model,
   program,
+  specializationProgram,
+  specDelta,
   minorProgram,
   minorModel,
   onClose,
@@ -5089,6 +5560,8 @@ function CourseDetailsModal({
   customs: Map<string, CustomCourse>;
   model: RequirementModel | null;
   program: DegreeProgramDetail | null;
+  specializationProgram: DegreeProgramDetail | null;
+  specDelta: ReturnType<typeof computeSpecializationDelta> | null;
   minorProgram: DegreeProgramDetail | null;
   minorModel: RequirementModel | null;
   onClose: () => void;
@@ -5133,6 +5606,8 @@ function CourseDetailsModal({
         code: selectedCourse.code,
         course,
         model,
+        specializationProgram,
+        specDelta,
         minorModel,
         minorProgram,
         equivMap,
@@ -5316,13 +5791,15 @@ function CourseDetailsModal({
                   const badgeClass =
                     entry.tier === "major-core"
                       ? "border-accent-line bg-accent-soft font-medium text-accent-ink"
-                      : entry.tier === "minor-core"
-                        ? "border-line-strong bg-secondary-soft font-medium text-ink"
-                        : entry.tier === "major-elective"
-                          ? "border-positive-line bg-positive-soft font-medium text-positive"
-                          : entry.tier === "minor-elective"
-                            ? "border-line bg-secondary-soft text-ink-secondary"
-                            : "border-line bg-surface-subtle text-ink-secondary";
+                      : entry.tier === "spec-core"
+                        ? "border-teal-300/90 bg-teal-50/80 font-medium text-teal-800 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-300"
+                        : entry.tier === "minor-core"
+                          ? "border-line-strong bg-secondary-soft font-medium text-ink"
+                          : entry.tier === "major-elective"
+                            ? "border-positive-line bg-positive-soft font-medium text-positive"
+                            : entry.tier === "minor-elective"
+                              ? "border-line bg-secondary-soft text-ink-secondary"
+                              : "border-line bg-surface-subtle text-ink-secondary";
 
                   return (
                     <span
