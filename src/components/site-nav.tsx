@@ -123,6 +123,8 @@ export function SiteNav() {
   const [isSignedIn, setIsSignedIn] = useState(false);
   const profileActive =
     pathname === "/profile" || pathname.startsWith("/profile/");
+  const feedbackActive =
+    pathname === "/feedback" || pathname.startsWith("/feedback/");
 
   return (
     <NavChrome
@@ -132,6 +134,7 @@ export function SiteNav() {
         <AuthButton
           compact
           isProfileActive={profileActive}
+          isFeedbackActive={feedbackActive}
           onAuthChange={setIsSignedIn}
         />
       }

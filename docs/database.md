@@ -24,6 +24,9 @@ seventeen committed, idempotent migrations. Apply them oldest first:
 | `20261120160000_profiles_onboarding.sql` | adds student onboarding columns (`year_of_study`, `degree_program_id`, `has_minor`, `minor_program_id`, `onboarding_completed_at`, `onboarding_skipped_at`) to `profiles` with FKs to `degree_programs`, backfills missing profiles, and adds student `INSERT` RLS |
 | `20261121180000_backend_security_and_perf.sql` | adds payload `CHECK` constraints on user-writable tables, tightens `profiles` email RLS, adds `search_vocab(p_term)` & `get_program_detail_json(p_program_id)` RPCs, drops redundant indexes, and adds composite indexes on `exam_schedules` and `degree_plans` |
 | `20261123000000_professor_salaries.sql` | creates `professor_salaries` linked to `rmp_professors` for annual Ontario Public Sector Salary Disclosure records |
+| `20261201000000_feedback_tables.sql` | creates `bug_reports` and `feature_suggestions` for authenticated user feedback (optional email / anonymous support; writes via `service_role`) |
+| `20261202000000_feedback_attachments.sql` | creates private `feedback-attachments` Storage bucket (max 5 MB, image MIME types) and adds `attachments` jsonb column (max 1) to `bug_reports` and `feature_suggestions` |
+| `20261202120000_feedback_submission_limit.sql` | adds `submitter_hash` and `BEFORE INSERT` triggers enforcing a combined max of 5 open rows per user across `bug_reports` and `feature_suggestions` |
 
 ```bash
 # With the Supabase CLI
