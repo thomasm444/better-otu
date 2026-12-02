@@ -4,6 +4,9 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   completedBefore,
+  type CourseRecommendation,
+  type CourseRecommendationKind,
+  createCourseRecommender,
   earnedCodes,
   evalPrereq,
   findBucket,
@@ -82,6 +85,19 @@ function coopVariantKey(course: Pick<CatalogCourse, "code" | "title">): string |
   if (!titleKey || titleKey === course.code.trim().toLowerCase()) return null;
   return `${m[1].toUpperCase()}:${m[2]}:${titleKey}`;
 }
+
+const RECOMMENDATION_BADGE_STYLES: Record<CourseRecommendationKind, string> = {
+  required:
+    "border-sky-200/90 bg-sky-50 text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/50 dark:text-sky-300",
+  choose:
+    "border-indigo-200/90 bg-indigo-50 text-indigo-700 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-300",
+  pool:
+    "border-emerald-200/90 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300",
+  bucket:
+    "border-amber-200/90 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300",
+  easy:
+    "border-teal-200/90 bg-teal-50 text-teal-700 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-300",
+};
 
 function matchesCourseQuery(course: CatalogCourse, rawQuery: string): boolean {
   const q = rawQuery.trim().toLowerCase();
@@ -606,14 +622,64 @@ export function CoursePickerModal({
       });
   }, [baseRows, subjects, subjectFilter, subjectNameMap]);
 
-  const { filteredRows, totalMatchingCount } = useMemo(() => {
-    if (!term) return { filteredRows: [] as CatalogCourse[], totalMatchingCount: 0 };
+  const programDetail = useMemo<DegreeProgramDetail | null>(
+    () => (program && "sections" in program ? program : null),
+    [program],
+  );
+
+  const recommender = useMemo(
+    () =>
+      createCourseRecommender({
+        program: programDetail,
+        model,
+        terms,
+        selectedTermIndex,
+        catalogMap,
+        customs,
+        equivMap,
+        activeBucket: filterBucket ? bucket : null,
+      }),
+    [
+      programDetail,
+      model,
+      terms,
+      selectedTermIndex,
+      catalogMap,
+      customs,
+      equivMap,
+      filterBucket,
+      bucket,
+    ],
+  );
+
+  const {
+    recommendedRows,
+    otherRows,
+    filteredRows,
+    recommendationMap,
+    totalMatchingCount,
+  } = useMemo(() => {
+    if (!term) {
+      return {
+        recommendedRows: [] as CatalogCourse[],
+        otherRows: [] as CatalogCourse[],
+        filteredRows: [] as CatalogCourse[],
+        recommendationMap: new Map<string, CourseRecommendation>(),
+        totalMatchingCount: 0,
+      };
+    }
 
     const matching = subjectFilter
       ? baseRows.filter((c) => c.subject === subjectFilter)
       : baseRows;
 
-    const targetLevel = term.year * 1000;
+    const recMap = new Map<string, CourseRecommendation>();
+    for (const c of matching) {
+      const rec = recommender.recommend(c);
+      if (rec) recMap.set(c.code, rec);
+    }
+
+    const targetLevel = recommender.targetLevel;
     const sorted = matching.slice().sort((a, b) => {
       const usedA = placed.has(a.code) ? 1 : 0;
       const usedB = placed.has(b.code) ? 1 : 0;
@@ -631,17 +697,85 @@ export function CoursePickerModal({
         ? 0
         : 1;
       if (seasonA !== seasonB) return seasonA - seasonB;
+
+      const recA = recMap.get(a.code);
+      const recB = recMap.get(b.code);
+      const tierA = recA ? recA.tier : 999;
+      const tierB = recB ? recB.tier : 999;
+      if (tierA !== tierB) return tierA - tierB;
+      if (recA && recB && recA.subRank !== recB.subRank) {
+        return recA.subRank - recB.subRank;
+      }
+
+      if (tierA >= 40 && tierA < 999) {
+        const secA =
+          offeringOf(a.code, offeringsMap)?.sections ??
+          a.sections_in_offerings ??
+          0;
+        const secB =
+          offeringOf(b.code, offeringsMap)?.sections ??
+          b.sections_in_offerings ??
+          0;
+        if (secA !== secB) return secB - secA;
+      }
+
       const gapA = Math.abs((a.level || 0) - targetLevel);
       const gapB = Math.abs((b.level || 0) - targetLevel);
       if (gapA !== gapB) return gapA - gapB;
       return a.code.localeCompare(b.code);
     });
 
-    const visible =
-      subjectFilter || query.trim() ? sorted : sorted.slice(0, 80);
+    const isBrowsing = !subjectFilter && !query.trim();
+    if (!isBrowsing) {
+      return {
+        recommendedRows: [] as CatalogCourse[],
+        otherRows: sorted,
+        filteredRows: sorted,
+        recommendationMap: recMap,
+        totalMatchingCount: matching.length,
+      };
+    }
+
+    const recommended: CatalogCourse[] = [];
+    const rest: CatalogCourse[] = [];
+    const groupCounts = new Map<string, number>();
+    const MAX_PER_BROAD_GROUP = 6;
+    const MAX_BROAD_RECOMMENDED = 12;
+    let broadCount = 0;
+
+    for (const c of sorted) {
+      const rec = recMap.get(c.code);
+      if (!rec || !rec.featured || placed.has(c.code)) {
+        rest.push(c);
+        continue;
+      }
+      // Always include core plan courses (required, choose-group, pool electives, year-specific electives)
+      if (rec.tier <= 38) {
+        recommended.push(c);
+        continue;
+      }
+      const gKey = rec.groupKey ?? `tier:${rec.tier}`;
+      const usedInGroup = groupCounts.get(gKey) ?? 0;
+      if (
+        usedInGroup < MAX_PER_BROAD_GROUP &&
+        broadCount < MAX_BROAD_RECOMMENDED
+      ) {
+        groupCounts.set(gKey, usedInGroup + 1);
+        broadCount += 1;
+        recommended.push(c);
+      } else {
+        rest.push(c);
+      }
+    }
+
+    const maxRest = Math.max(0, 80 - recommended.length);
+    const visibleRest = rest.slice(0, maxRest);
 
     return {
-      filteredRows: visible,
+      recommendedRows: recommended,
+      otherRows: visibleRest,
+      filteredRows: [...recommended, ...visibleRest],
+      recommendationMap: recMap,
       totalMatchingCount: matching.length,
     };
   }, [
@@ -649,6 +783,7 @@ export function CoursePickerModal({
     baseRows,
     subjectFilter,
     query,
+    recommender,
     offeringsMap,
     offeringContext,
     calYear,
@@ -705,6 +840,94 @@ export function CoursePickerModal({
       return;
     }
     onSaveCustom(transferDraft, null);
+  };
+
+  const renderCourseRow = (course: CatalogCourse) => {
+    const check = evalPrereq(course.prerequisite_ast, completed, {
+      termYear: term.year,
+    });
+    const used = placed.has(course.code);
+    const rec = !used ? recommendationMap.get(course.code) : undefined;
+    const isOfferedThisTerm = offeredIn(
+      course.code,
+      term.season,
+      offeringsMap,
+      customs,
+      { calendarYear: calYear, context: offeringContext },
+    );
+    const yearTerms = isOfferedThisTerm
+      ? []
+      : seasonsOf(course.code, offeringsMap, customs, {
+          academicBaseYear,
+          context: offeringContext,
+        });
+    const offered = isOfferedThisTerm
+      ? `Offered in ${term.season} ${calYear}`
+      : yearTerms.length > 0
+        ? `Offered in ${yearTerms.join(" · ")}`
+        : `Not offered in ${academicBaseYear}–${academicBaseYear + 1}`;
+
+    let missingText = "";
+    if (check === false) {
+      const missing = course.prerequisite_codes.filter(
+        (c) => !completed.has(c),
+      );
+      missingText = `needs ${missing.join(" / ") || "a prerequisite"}`;
+    }
+
+    const { title: displayTitle, isFallback: isTitleFallback } =
+      getCourseDisplayTitle(course);
+
+    return (
+      <div
+        key={course.code}
+        className={`flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-zinc-50 sm:gap-2.5 sm:px-2.5 sm:py-2 dark:hover:bg-zinc-800/60 ${
+          used ? "opacity-55" : ""
+        }`}
+      >
+        <span className="w-20 shrink-0 font-mono text-xs text-blue-800 sm:w-24 dark:text-blue-300">
+          {course.code}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`min-w-0 truncate text-[13px] ${
+                isTitleFallback
+                  ? "italic text-zinc-500 dark:text-zinc-400"
+                  : "text-zinc-900 dark:text-zinc-100"
+              }`}
+            >
+              {displayTitle}
+            </span>
+            {rec && (
+              <span
+                className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] leading-none font-medium ${RECOMMENDATION_BADGE_STYLES[rec.kind]}`}
+              >
+                {rec.label}
+              </span>
+            )}
+          </div>
+          <div className="text-[11px] text-zinc-500 sm:text-[11.5px] dark:text-zinc-400">
+            {course.credit_hours} cr · {offered}{" "}
+            {check === false && (
+              <span className="text-amber-700 dark:text-amber-400">
+                · {missingText}
+              </span>
+            )}
+            {check === null && (
+              <span className="text-zinc-400">· conditions</span>
+            )}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => handleAddCourse(course.code)}
+          className="shrink-0 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-700 hover:border-blue-500 hover:text-blue-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+        >
+          {used ? "move here" : "add"}
+        </button>
+      </div>
+    );
   };
 
   const titleText = initialTransferMode
@@ -1398,85 +1621,33 @@ export function CoursePickerModal({
                       </button>
                     </div>
                   </div>
-                ) : (
-                  filteredRows.map((course) => {
-                    const check = evalPrereq(course.prerequisite_ast, completed, {
-                      termYear: term.year,
-                    });
-                    const used = placed.has(course.code);
-                    const academicBaseYear = startYear + (term.year - 1);
-                    const isOfferedThisTerm = offeredIn(
-                      course.code,
-                      term.season,
-                      offeringsMap,
-                      customs,
-                      { calendarYear: calYear, context: offeringContext },
-                    );
-                    const yearTerms = isOfferedThisTerm
-                      ? []
-                      : seasonsOf(course.code, offeringsMap, customs, {
-                          academicBaseYear,
-                          context: offeringContext,
-                        });
-                    const offered = isOfferedThisTerm
-                      ? `Offered in ${term.season} ${calYear}`
-                      : yearTerms.length > 0
-                        ? `Offered in ${yearTerms.join(" · ")}`
-                        : `Not offered in ${academicBaseYear}–${academicBaseYear + 1}`;
-
-                    let missingText = "";
-                    if (check === false) {
-                      const missing = course.prerequisite_codes.filter(
-                        (c) => !completed.has(c),
-                      );
-                      missingText = `needs ${missing.join(" / ") || "a prerequisite"}`;
-                    }
-
-                    const { title: displayTitle, isFallback: isTitleFallback } =
-                      getCourseDisplayTitle(course);
-
-                    return (
-                      <div
-                        key={course.code}
-                        className={`flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-zinc-50 sm:gap-2.5 sm:px-2.5 sm:py-2 dark:hover:bg-zinc-800/60 ${
-                          used ? "opacity-55" : ""
-                        }`}
-                      >
-                        <span className="w-20 shrink-0 font-mono text-xs text-blue-800 sm:w-24 dark:text-blue-300">
-                          {course.code}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div
-                            className={`truncate text-[13px] ${
-                              isTitleFallback
-                                ? "italic text-zinc-500 dark:text-zinc-400"
-                                : "text-zinc-900 dark:text-zinc-100"
-                            }`}
-                          >
-                            {displayTitle}
-                          </div>
-                          <div className="text-[11px] text-zinc-500 sm:text-[11.5px] dark:text-zinc-400">
-                            {course.credit_hours} cr · {offered}{" "}
-                            {check === false && (
-                              <span className="text-amber-700 dark:text-amber-400">
-                                · {missingText}
-                              </span>
-                            )}
-                            {check === null && (
-                              <span className="text-zinc-400">· conditions</span>
-                            )}
-                          </div>
+                ) : recommendedRows.length > 0 ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2 px-2 pt-1.5 pb-1 sm:px-2.5">
+                      <span className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                        {filterBucket && bucket
+                          ? `Recommended for ${bucket.label}`
+                          : `Recommended for Year ${term.year} ${term.season}`}
+                      </span>
+                      <span className="text-[10.5px] text-ink-muted tabular-nums">
+                        {recommendedRows.length}{" "}
+                        {recommendedRows.length === 1 ? "course" : "courses"}
+                      </span>
+                    </div>
+                    {recommendedRows.map(renderCourseRow)}
+                    {otherRows.length > 0 && (
+                      <>
+                        <div className="mt-2 flex items-center justify-between gap-2 border-t border-line-subtle px-2 pt-2.5 pb-1 sm:px-2.5">
+                          <span className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                            All matching courses
+                          </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleAddCourse(course.code)}
-                          className="shrink-0 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-700 hover:border-blue-500 hover:text-blue-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-                        >
-                          {used ? "move here" : "add"}
-                        </button>
-                      </div>
-                    );
-                  })
+                        {otherRows.map(renderCourseRow)}
+                      </>
+                    )}
+                  </>
+                ) : (
+                  filteredRows.map(renderCourseRow)
                 )}
 
                 <div className="mt-1 flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-zinc-50 sm:gap-2.5 sm:px-2.5 sm:py-2 dark:hover:bg-zinc-800/60">

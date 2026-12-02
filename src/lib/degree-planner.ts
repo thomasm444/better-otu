@@ -1797,3 +1797,622 @@ export function collectWarnings(
 
   return out;
 }
+
+/**
+ * Curated list of popular, accessible electives at Ontario Tech (no heavy
+ * prerequisite chains, widely used for breadth and general electives).
+ */
+export const RECOMMENDED_EASY_ELECTIVE_CODES: ReadonlySet<string> = new Set([
+  "PSYC 1000U",
+  "SOCI 1000U",
+  "COMM 1050U",
+  "COMM 1100U",
+  "COMM 1320U",
+  "BUSI 1600U",
+  "BUSI 1700U",
+  "BUSI 2000U",
+  "BUSI 2311U",
+  "CRMN 1000U",
+  "ENVS 1000U",
+  "SSCI 1910U",
+  "POSC 1000U",
+  "LGLS 1000U",
+  "INDG 1000U",
+  "ALSU 1101U",
+  "ECON 2010U",
+  "ECON 2020U",
+]);
+
+export type CourseRecommendationKind =
+  | "required"
+  | "choose"
+  | "pool"
+  | "bucket"
+  | "easy";
+
+export type CourseRecommendation = {
+  /** Lower tier = higher priority in the picker list. */
+  tier: number;
+  /** Secondary tie-breaker within the same tier (lower = higher priority). */
+  subRank: number;
+  /** Short pill label explaining why the course is recommended. */
+  label: string;
+  /** Category for badge styling. */
+  kind: CourseRecommendationKind;
+  /** True when the course should be highlighted in the Recommended section. */
+  featured: boolean;
+  /** Optional grouping key used to keep featured recommendations balanced. */
+  groupKey?: string;
+};
+
+export type ProgramCourseHints = {
+  courseYear: Map<string, number>;
+  poolCourses: Map<string, { label: string }>;
+  yearElectiveMatches: Map<number, ElectiveMatch[]>;
+};
+
+function isGenericAnyMatch(match: ElectiveMatch | null | undefined): boolean {
+  if (!match) return true;
+  return (
+    !(match.subjects ?? []).length &&
+    !(match.exclude_subjects ?? []).length &&
+    !(match.faculties ?? []).length &&
+    !(match.exclude_faculties ?? []).length &&
+    !match.min_level &&
+    !match.max_level
+  );
+}
+
+function cleanPoolSectionLabel(rawTitle: string | null | undefined): string {
+  const cleaned = (rawTitle ?? "")
+    .replace(/^[\s+*•–—-]+/, "")
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/[:\s]+$/, "")
+    .trim();
+  if (!cleaned) return "Recommended elective";
+  if (/^electives?$/i.test(cleaned)) return "Recommended elective";
+  return cleaned.replace(/\belectives$/i, "elective");
+}
+
+function collectCodesFromNode(
+  node: ProgramItemNode,
+  out: string[] = [],
+): string[] {
+  if (node.type === "course" || node.type === "course_set") {
+    for (const c of node.courses ?? []) {
+      if (c.code) out.push(c.code);
+    }
+  } else if (node.type === "any_of") {
+    for (const opt of node.options ?? []) {
+      collectCodesFromNode(opt, out);
+    }
+  }
+  return out;
+}
+
+export function extractProgramCourseHints(
+  program: DegreeProgramDetail | null | undefined,
+  catalogMap: Map<string, CatalogCourse>,
+): ProgramCourseHints {
+  const courseYear = new Map<string, number>();
+  const poolCourses = new Map<string, { label: string }>();
+  const yearElectiveMatches = new Map<number, ElectiveMatch[]>();
+
+  if (!program) {
+    return { courseYear, poolCourses, yearElectiveMatches };
+  }
+
+  for (const section of program.sections) {
+    if (section.role === "info" || section.is_alternative_track) continue;
+    const titleText = section.title_clean || section.title || "";
+    const range = parseSectionYearRange(titleText);
+
+    for (const group of section.groups ?? []) {
+      const isPool =
+        section.role === "elective_pool" || group.kind === "pool";
+
+      if (isPool) {
+        const label = cleanPoolSectionLabel(titleText || group.label);
+        for (const item of group.items ?? []) {
+          if (item.type === "elective") continue;
+          for (const code of collectCodesFromNode(item)) {
+            if (!poolCourses.has(code)) {
+              poolCourses.set(code, { label });
+            }
+          }
+        }
+        continue;
+      }
+
+      if (!range) continue;
+
+      for (const item of group.items ?? []) {
+        if (item.type === "elective") {
+          const norm = normalizeElectiveMatch(item.match ?? {}, item.text);
+          if (norm && !isGenericAnyMatch(norm)) {
+            for (let y = range.startYear; y <= range.endYear; y++) {
+              const list = yearElectiveMatches.get(y) ?? [];
+              list.push(norm);
+              yearElectiveMatches.set(y, list);
+            }
+          }
+          continue;
+        }
+        for (const code of collectCodesFromNode(item)) {
+          if (!courseYear.has(code)) {
+            courseYear.set(
+              code,
+              resolveCourseYearForSection(code, range, catalogMap),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return { courseYear, poolCourses, yearElectiveMatches };
+}
+
+function inferCourseYear(
+  code: string,
+  courseYear: Map<string, number>,
+  catalogMap: Map<string, CatalogCourse>,
+): number {
+  const mapped = courseYear.get(code);
+  if (mapped !== undefined) return mapped;
+  const level = catalogMap.get(code)?.level;
+  if (typeof level === "number" && level >= 1000) {
+    return Math.max(1, Math.min(4, Math.trunc(level / 1000)));
+  }
+  const m = code.match(/\b[A-Z]{2,6}\s*([1-9])\d{3}/i);
+  if (m) return Math.max(1, Math.min(4, Number(m[1])));
+  return 1;
+}
+
+export function createCourseRecommender(params: {
+  program?: DegreeProgramDetail | null;
+  model: RequirementModel | null;
+  terms: PlannerTerm[];
+  selectedTermIndex: number;
+  catalogMap: Map<string, CatalogCourse>;
+  customs: Map<string, CustomCourse>;
+  equivMap?: Map<string, Set<string>>;
+  activeBucket?: { label: string; credits: number; match: ElectiveMatch } | null;
+}): {
+  studyYear: number;
+  targetLevel: number;
+  recommend: (course: CatalogCourse) => CourseRecommendation | null;
+} {
+  const {
+    program,
+    model,
+    terms,
+    selectedTermIndex,
+    catalogMap,
+    customs,
+    equivMap,
+    activeBucket,
+  } = params;
+
+  const term = terms[selectedTermIndex] ?? terms[0];
+  const distinctYears = [...new Set(terms.map((t) => t.year))].sort(
+    (a, b) => a - b,
+  );
+  const studyYearIdx = term ? distinctYears.indexOf(term.year) : -1;
+  const studyYear =
+    studyYearIdx >= 0
+      ? Math.min(4, studyYearIdx + 1)
+      : Math.max(1, Math.min(4, term?.year ?? 1));
+  const targetLevel = studyYear * 1000;
+
+  if (!model) {
+    return {
+      studyYear,
+      targetLevel,
+      recommend: () => null,
+    };
+  }
+
+  const placed = earnedCodes(terms, customs);
+  const hints = extractProgramCourseHints(program, catalogMap);
+
+  const planSubjects = new Set<string>();
+  for (const r of model.required) {
+    const subj = r.code.split(/\s+/)[0];
+    if (subj) planSubjects.add(subj);
+  }
+  for (const g of model.chooseGroups) {
+    for (const opt of g.options) {
+      const subj = opt.split(/\s+/)[0];
+      if (subj) planSubjects.add(subj);
+    }
+  }
+
+  const { freeCodes, chooseHits } = evaluatePlanRequirements(
+    placed,
+    model,
+    catalogMap,
+    customs,
+    equivMap,
+  );
+  const bucketAllocations = allocateBuckets(
+    model.buckets,
+    freeCodes,
+    catalogMap,
+    customs,
+  );
+  const { assignedByBucket } = assignBreadthBuckets(
+    freeCodes,
+    model.breadth,
+    catalogMap,
+    customs,
+  );
+
+  // 1. Unplaced required courses
+  const unplacedRequired = new Map<string, number>();
+  for (const req of model.required) {
+    if (findEquivalentInSet(req.code, placed, equivMap)) continue;
+    unplacedRequired.set(
+      req.code,
+      inferCourseYear(req.code, hints.courseYear, catalogMap),
+    );
+  }
+
+  // 2. Unsatisfied choose groups ("One of: 0/1", etc.)
+  const unsatisfiedChoose = new Map<
+    string,
+    { intendedYear: number; groupIndex: number }
+  >();
+  const unsatisfiedChooseElectives: Array<{
+    label: string;
+    match: ElectiveMatch;
+  }> = [];
+
+  model.chooseGroups.forEach((group, groupIndex) => {
+    const hits = chooseHits.get(group.id) ?? 0;
+    if (hits >= group.required) return;
+    for (const opt of group.options) {
+      if (findEquivalentInSet(opt, placed, equivMap)) continue;
+      if (!unsatisfiedChoose.has(opt)) {
+        unsatisfiedChoose.set(opt, {
+          intendedYear: inferCourseYear(opt, hints.courseYear, catalogMap),
+          groupIndex,
+        });
+      }
+    }
+    if (group.elective) {
+      unsatisfiedChooseElectives.push({
+        label: group.elective.label,
+        match: group.elective.match,
+      });
+    }
+  });
+
+  // 3. Unsatisfied sub-requirements & elective buckets
+  const unsatisfiedSubs: Array<{
+    key: string;
+    label: string;
+    match: ElectiveMatch;
+  }> = [];
+  const seenSubKeys = new Set<string>();
+
+  const unsatisfiedSpecificBuckets: Array<{
+    key: string;
+    label: string;
+    match: ElectiveMatch;
+    specificity: number;
+  }> = [];
+  const seenBucketKeys = new Set<string>();
+  let hasUnsatisfiedAnyElective = false;
+
+  const inspectBucket = (
+    bucket: ElectiveBucket,
+    assignedCodes: string[],
+    earnedCredits: number,
+  ) => {
+    for (const sub of bucket.subs) {
+      let subCredits = 0;
+      for (const code of assignedCodes) {
+        const c = courseOf(code, catalogMap, customs);
+        if (matchesBucket(c, sub.match)) {
+          subCredits += creditsOf(code, catalogMap, customs);
+        }
+      }
+      if (subCredits < sub.credits && !seenSubKeys.has(sub.key)) {
+        seenSubKeys.add(sub.key);
+        unsatisfiedSubs.push({
+          key: sub.key,
+          label: sub.label,
+          match: sub.match,
+        });
+      }
+    }
+    if (earnedCredits < bucket.credits) {
+      if (isGenericAnyMatch(bucket.match)) {
+        hasUnsatisfiedAnyElective = true;
+      } else if (!seenBucketKeys.has(bucket.key)) {
+        seenBucketKeys.add(bucket.key);
+        unsatisfiedSpecificBuckets.push({
+          key: bucket.key,
+          label: bucket.label,
+          match: bucket.match,
+          specificity: bucketSpecificityScore(bucket),
+        });
+      }
+    }
+  };
+
+  for (const bucket of model.buckets) {
+    const alloc = bucketAllocations.get(bucket.key);
+    inspectBucket(bucket, alloc?.assignedCodes ?? [], alloc?.credits ?? 0);
+  }
+  for (const bucket of model.breadth) {
+    const assigned = assignedByBucket.get(bucket.key) ?? [];
+    const earned = assigned.reduce(
+      (sum, code) => sum + creditsOf(code, catalogMap, customs),
+      0,
+    );
+    inspectBucket(bucket, assigned, earned);
+  }
+
+  unsatisfiedSpecificBuckets.sort((a, b) => b.specificity - a.specificity);
+
+  const yearSpecificMatches = (
+    hints.yearElectiveMatches.get(studyYear) ?? []
+  )
+    .filter((m) => {
+      const hasMatchingBucket = unsatisfiedSpecificBuckets.some(
+        (b) => JSON.stringify(b.match) === JSON.stringify(m),
+      );
+      const hasMatchingChoose = unsatisfiedChooseElectives.some(
+        (c) => JSON.stringify(c.match) === JSON.stringify(m),
+      );
+      return hasMatchingBucket || hasMatchingChoose;
+    })
+    .sort((a, b) => (b.min_level ?? 0) - (a.min_level ?? 0));
+
+  const needsAnyElective =
+    hasUnsatisfiedAnyElective ||
+    unsatisfiedSpecificBuckets.length > 0 ||
+    unsatisfiedSubs.length > 0 ||
+    unsatisfiedChooseElectives.length > 0;
+
+  const recommend = (course: CatalogCourse): CourseRecommendation | null => {
+    if (placed.has(course.code)) return null;
+
+    const courseLevel = course.level || 0;
+    const levelGap = Math.abs(courseLevel - targetLevel);
+    const isTargetLevel = courseLevel === targetLevel;
+    const isEasy = RECOMMENDED_EASY_ELECTIVE_CODES.has(course.code);
+    const poolInfo = hints.poolCourses.get(course.code);
+
+    // When filtering by a specific requirement bucket from the sidebar
+    if (activeBucket) {
+      if (poolInfo) {
+        return {
+          tier: isTargetLevel ? 10 : 20,
+          subRank: levelGap,
+          label: poolInfo.label,
+          kind: "pool",
+          featured: true,
+          groupKey: `pool:${poolInfo.label}`,
+        };
+      }
+      const matchedSub = unsatisfiedSubs.find((s) =>
+        matchesBucket(course, s.match),
+      );
+      if (matchedSub) {
+        return {
+          tier: isTargetLevel ? 25 : 35,
+          subRank: levelGap,
+          label: `${matchedSub.label} elective`,
+          kind: "bucket",
+          featured: isTargetLevel,
+          groupKey: `sub:${matchedSub.key}`,
+        };
+      }
+      if (isEasy) {
+        return {
+          tier: isTargetLevel ? 30 : 40,
+          subRank: levelGap,
+          label: "Easy elective",
+          kind: "easy",
+          featured: true,
+          groupKey: "easy",
+        };
+      }
+      return null;
+    }
+
+    // 1. Unplaced required course
+    const reqYear = unplacedRequired.get(course.code);
+    if (reqYear !== undefined) {
+      if (reqYear === studyYear) {
+        return {
+          tier: 10,
+          subRank: 0,
+          label: `Required · Year ${reqYear}`,
+          kind: "required",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      if (reqYear < studyYear) {
+        return {
+          tier: 25,
+          subRank: reqYear,
+          label: `Required · Year ${reqYear}`,
+          kind: "required",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      return {
+        tier: 65,
+        subRank: reqYear,
+        label: `Required · Year ${reqYear}`,
+        kind: "required",
+        featured: false,
+      };
+    }
+
+    // 2. Unsatisfied "One of / Choose" course
+    const chooseInfo = unsatisfiedChoose.get(course.code);
+    if (chooseInfo) {
+      if (chooseInfo.intendedYear === studyYear) {
+        return {
+          tier: 20,
+          subRank: chooseInfo.groupIndex,
+          label: `One of · Year ${chooseInfo.intendedYear}`,
+          kind: "choose",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      if (chooseInfo.intendedYear < studyYear) {
+        return {
+          tier: 28,
+          subRank: chooseInfo.intendedYear * 100 + chooseInfo.groupIndex,
+          label: `One of · Year ${chooseInfo.intendedYear}`,
+          kind: "choose",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      return {
+        tier: 68,
+        subRank: chooseInfo.intendedYear * 100 + chooseInfo.groupIndex,
+        label: `One of · Year ${chooseInfo.intendedYear}`,
+        kind: "choose",
+        featured: false,
+      };
+    }
+
+    // 3. Program-recommended pool course (e.g. ++Business electives, +++Communication electives)
+    const matchedSub = unsatisfiedSubs.find((s) =>
+      matchesBucket(course, s.match),
+    );
+    const matchedBucket = unsatisfiedSpecificBuckets.find((b) =>
+      matchesBucket(course, b.match),
+    );
+
+    if (poolInfo) {
+      if (matchedSub) {
+        if (isTargetLevel) {
+          return {
+            tier: 30,
+            subRank: 0,
+            label: poolInfo.label,
+            kind: "pool",
+            featured: true,
+            groupKey: `pool:${poolInfo.label}`,
+          };
+        }
+        if (levelGap <= 1000) {
+          return {
+            tier: 38,
+            subRank: levelGap,
+            label: poolInfo.label,
+            kind: "pool",
+            featured: true,
+            groupKey: `pool:${poolInfo.label}`,
+          };
+        }
+        return {
+          tier: 52,
+          subRank: levelGap,
+          label: poolInfo.label,
+          kind: "pool",
+          featured: false,
+        };
+      }
+      if (matchedBucket || hasUnsatisfiedAnyElective) {
+        if (isTargetLevel) {
+          return {
+            tier: 36,
+            subRank: 0,
+            label: poolInfo.label,
+            kind: "pool",
+            featured: true,
+            groupKey: `pool:${poolInfo.label}`,
+          };
+        }
+        if (levelGap <= 1000) {
+          return {
+            tier: 48,
+            subRank: levelGap,
+            label: poolInfo.label,
+            kind: "pool",
+            featured: false,
+          };
+        }
+      }
+    }
+
+    // 4. Year-specific elective match (e.g. Year 3 CSCI 3000+, Year 4 CSCI 4000+)
+    if (isTargetLevel && yearSpecificMatches.length > 0) {
+      const yearMatch = yearSpecificMatches.find((m) =>
+        matchesBucket(course, m),
+      );
+      if (yearMatch) {
+        return {
+          tier: 34,
+          subRank: 0,
+          label: yearMatch.label || "Program elective",
+          kind: "bucket",
+          featured: true,
+          groupKey: `year-elective:${yearMatch.label || "program"}`,
+        };
+      }
+    }
+
+    // 5. Unsatisfied sub-requirement match at target level (non-pool)
+    if (matchedSub && isTargetLevel) {
+      return {
+        tier: 40,
+        subRank: isEasy ? 0 : 1,
+        label: `${matchedSub.label} elective`,
+        kind: "bucket",
+        featured: true,
+        groupKey: `sub:${matchedSub.key}`,
+      };
+    }
+
+    // 6. Unsatisfied specific elective bucket (e.g. Non-CSCI Science, outside Science)
+    if (matchedBucket && isTargetLevel) {
+      const isPlanSubject = planSubjects.has(course.subject);
+      const specPenalty = (100 - Math.min(99, matchedBucket.specificity)) * 10;
+      const affinityBonus = isEasy ? 0 : isPlanSubject ? 2 : 5;
+      return {
+        tier: 45,
+        subRank: specPenalty + affinityBonus,
+        label: isEasy ? `${matchedBucket.label} · Easy` : matchedBucket.label,
+        kind: isEasy ? "easy" : "bucket",
+        featured: true,
+        groupKey: `bucket:${matchedBucket.key}`,
+      };
+    }
+
+    // 7. Curated easy elective when electives are still needed
+    if (isEasy && needsAnyElective) {
+      const eligibleForBucket =
+        hasUnsatisfiedAnyElective || Boolean(matchedBucket) || Boolean(matchedSub);
+      if (eligibleForBucket) {
+        return {
+          tier: courseLevel <= targetLevel ? 55 : 60,
+          subRank: levelGap,
+          label: matchedBucket
+            ? `${matchedBucket.label} · Easy`
+            : "Easy elective",
+          kind: "easy",
+          featured: courseLevel <= targetLevel,
+          groupKey: "easy",
+        };
+      }
+    }
+
+    return null;
+  };
+
+  return { studyYear, targetLevel, recommend };
+}
