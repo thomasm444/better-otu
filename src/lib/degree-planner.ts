@@ -20,8 +20,37 @@ import type {
 
 export const STORE_PREFIX = "otu-plan-v3:";
 export const SLOTS_PER_TERM = 5;
+export const ENGINEERING_SLOTS_PER_TERM = 6;
 export const MAX_SLOTS_PER_TERM = 8;
 export const CREDIT_CAP = 15;
+export const ENGINEERING_CREDIT_CAP = 18;
+
+export function isEngineeringProgram(
+  program?: ProgramIdentity | null,
+): boolean {
+  if (!program) return false;
+  const credentialHay = [program.faculty, program.degree, program.degree_abbrev]
+    .filter(Boolean)
+    .join(" ");
+  if (credentialHay) {
+    return /\b(engineering|b\.?eng|m\.?eng|m\.?a\.?sc)\b/i.test(credentialHay);
+  }
+  return /\bengineering\b/i.test(program.name ?? "");
+}
+
+export function creditCapForProgram(
+  program?: ProgramIdentity | null,
+): number {
+  return isEngineeringProgram(program) ? ENGINEERING_CREDIT_CAP : CREDIT_CAP;
+}
+
+export function slotsPerTermForProgram(
+  program?: ProgramIdentity | null,
+): number {
+  return isEngineeringProgram(program)
+    ? ENGINEERING_SLOTS_PER_TERM
+    : SLOTS_PER_TERM;
+}
 
 /**
  * Compacts all non-empty courses to the top of a term's slot list (no blank
@@ -1446,6 +1475,8 @@ function distributeYear(
   unscheduled: UnscheduledItem[],
   startYear: number,
   context?: OfferingContext,
+  maxSlotsPerTerm: number = SLOTS_PER_TERM,
+  creditCap: number = CREDIT_CAP,
 ): (string | null)[] {
   const present = new Set(codes.filter((c): c is string => Boolean(c)));
   const termOf = new Map<string, number>();
@@ -1472,11 +1503,16 @@ function distributeYear(
   for (let t = 0; t < ownTerms.length; t++) {
     const term = ownTerms[t];
     const calYear = termCalendarYear(startYear, term.year, term.season);
-    while (term.slots.length < SLOTS_PER_TERM && remaining.length) {
+    while (term.slots.length < maxSlotsPerTerm && remaining.length) {
+      const currentCredits = termCredits(term, catalogMap, customs);
       const eligible: { index: number; code: string | null }[] = [];
       remaining.forEach((code, index) => {
         if (!code) {
           eligible.push({ index, code });
+          return;
+        }
+        const cr = creditsOf(code, catalogMap, customs);
+        if (currentCredits > 0 && currentCredits + cr > creditCap) {
           return;
         }
         const isOfferedTerm =
@@ -1551,6 +1587,8 @@ export function buildDefaultPlan(
   const startYear = options?.startYear ?? DEFAULT_START_YEAR;
   const gapSet = new Set(options?.gapYears ?? []);
   const context = options?.context;
+  const defaultSlotsPerTerm = slotsPerTermForProgram(program);
+  const defaultCreditCap = creditCapForProgram(program);
 
   const unscheduled: UnscheduledItem[] = [];
   const terms: PlannerTerm[] = [];
@@ -1649,7 +1687,7 @@ export function buildDefaultPlan(
     // evenly across the spanned years without crowding required courses out of their level year.
     for (const chunk of multiYearNullChunks) {
       let left = chunk.count;
-      const targetPerYear = SLOTS_PER_TERM * 2;
+      const targetPerYear = defaultSlotsPerTerm * 2;
       for (let y = chunk.startYear; y <= chunk.endYear && left > 0; y++) {
         const existingCount = plan.get(y)?.length ?? 0;
         const needed = Math.max(0, targetPerYear - existingCount);
@@ -1712,6 +1750,8 @@ export function buildDefaultPlan(
       unscheduled,
       startYear,
       context,
+      defaultSlotsPerTerm,
+      defaultCreditCap,
     );
   }
 
@@ -1753,10 +1793,15 @@ export function buildDefaultPlan(
           continue;
         }
         const slot =
-          term.slots.length < SLOTS_PER_TERM
+          term.slots.length < defaultSlotsPerTerm
             ? term.slots.length
             : term.slots.indexOf(null);
         if (slot === -1) continue;
+        const currentCredits = termCredits(term, catalogMap, customs);
+        const courseCredits = creditsOf(code, catalogMap, customs);
+        if (currentCredits > 0 && currentCredits + courseCredits > defaultCreditCap) {
+          continue;
+        }
         const deps = catalogMap.get(code)?.prerequisite_codes ?? [];
         if (
           !deps.every(
@@ -1779,7 +1824,7 @@ export function buildDefaultPlan(
     if (!code) continue;
     unscheduled.push({
       code,
-      reason: "could not be fitted into a 4-year, 5-course-per-term grid",
+      reason: `could not be fitted into a 4-year, ${defaultSlotsPerTerm}-course-per-term grid`,
     });
   }
 
@@ -2388,14 +2433,15 @@ export function collectWarnings(
   const equivMap = options?.equivMap;
   const program = options?.program;
   const minorProgram = options?.minorProgram;
+  const creditCap = creditCapForProgram(program);
 
   terms.forEach((term, termIndex) => {
     const calYear = termCalendarYear(startYear, term.year, term.season);
     const credits = termCredits(term, catalogMap, customs);
-    if (credits > CREDIT_CAP) {
+    if (credits > creditCap) {
       out.push({
         id: `cap-${termIndex}`,
-        text: `${term.season} ${calYear} has ${credits} credits (over ${CREDIT_CAP}).`,
+        text: `${term.season} ${calYear} has ${credits} credits (over ${creditCap}).`,
       });
     }
 

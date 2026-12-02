@@ -44,8 +44,8 @@ import {
   buildOfferingsMap,
   catalogYearToStartYear,
   courseOf,
+  creditCapForProgram,
   creditsOf,
-  CREDIT_CAP,
   DEFAULT_START_YEAR,
   earnedCodes,
   evaluatePlanRequirements,
@@ -299,6 +299,7 @@ export function DegreePlannerClient({
     null,
   );
   const [newPlanName, setNewPlanName] = useState("");
+  const [newPlanMinorId, setNewPlanMinorId] = useState("");
   const [newPlanStartYear, setNewPlanStartYear] = useState<number>(
     DEFAULT_START_YEAR,
   );
@@ -421,11 +422,13 @@ export function DegreePlannerClient({
   const [deleteCountdown, setDeleteCountdown] = useState(0);
   const [deletingPlan, setDeletingPlan] = useState(false);
   const [carryPreviewOnAdd, setCarryPreviewOnAdd] = useState(false);
+  const [exitingPreview, setExitingPreview] = useState(false);
 
   const userRef = useRef<User | null>(null);
   const programRef = useRef<DegreeProgramDetail | null>(initialProgram);
   const minorRef = useRef<DegreeProgramDetail | null>(null);
   const savedPlansRef = useRef<DegreePlanRecord[]>([]);
+  const lastSavedProgramIdRef = useRef<string | null>(null);
 
   const menuContainerRef = useRef<HTMLDivElement>(null);
   const plansMenuContainerRef = useRef<HTMLDivElement>(null);
@@ -504,6 +507,11 @@ export function DegreePlannerClient({
     savedPlansRef.current = savedPlans;
   }, [savedPlans]);
 
+  const activeCreditCap = useMemo(
+    () => creditCapForProgram(program),
+    [program],
+  );
+
   const isCurrentProgramSaved = useMemo(
     () =>
       Boolean(
@@ -511,6 +519,12 @@ export function DegreePlannerClient({
       ),
     [program, savedPlans],
   );
+
+  useEffect(() => {
+    if (program && isCurrentProgramSaved) {
+      lastSavedProgramIdRef.current = program.program_id;
+    }
+  }, [program, isCurrentProgramSaved]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -1105,9 +1119,15 @@ export function DegreePlannerClient({
     return () => window.clearInterval(timer);
   }, [planToDelete, deleteCountdown]);
 
+  const latestCatalogYear =
+    availableCatalogYears[0] ?? startYearToCatalogYear(DEFAULT_START_YEAR);
+  const latestStartYear =
+    catalogYearToStartYear(latestCatalogYear) ?? DEFAULT_START_YEAR;
+
   const filteredPrograms = useMemo(
-    () => filterAndSortPrograms(bootstrap.programs, catalogYear, programQuery),
-    [bootstrap.programs, catalogYear, programQuery],
+    () =>
+      filterAndSortPrograms(bootstrap.programs, latestCatalogYear, programQuery),
+    [bootstrap.programs, latestCatalogYear, programQuery],
   );
 
   const filteredDegreeEditPrograms = useMemo(
@@ -1131,39 +1151,61 @@ export function DegreePlannerClient({
       setProgramQuery("");
       await flushPendingSave();
 
-      if (summary.program_id !== programRef.current?.program_id) {
+      const isSavedTarget = savedPlansRef.current.some(
+        (p) => p.program_id === summary.program_id,
+      );
+      const targetSummary = isSavedTarget
+        ? summary
+        : (findProgramInCatalogYear(
+            bootstrap.programs,
+            summary,
+            latestCatalogYear,
+          ) ?? summary);
+      const previewStartYear = isSavedTarget
+        ? undefined
+        : (catalogYearToStartYear(targetSummary.catalog_year) ??
+          latestStartYear);
+
+      if (targetSummary.program_id !== programRef.current?.program_id) {
         setPreviousPlan(null);
         setResetConfirmOpen(false);
       }
 
       if (typeof window !== "undefined") {
         const url = new URL(window.location.href);
-        url.searchParams.set("program", summary.program_id);
+        url.searchParams.set("program", targetSummary.program_id);
         window.history.replaceState(null, "", url.toString());
       }
 
-      const cached = programCacheRef.current.get(summary.program_id);
+      const cached = programCacheRef.current.get(targetSummary.program_id);
       if (cached) {
-        activateProgram(cached);
+        activateProgram(cached, undefined, previewStartYear);
         return;
       }
 
       setLoadingProgram(true);
       try {
         const res = await fetch(
-          `/api/degree-planner/programs/${encodeURIComponent(summary.program_id)}`,
+          `/api/degree-planner/programs/${encodeURIComponent(targetSummary.program_id)}`,
         );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const detail = (await res.json()) as DegreeProgramDetail;
         programCacheRef.current.set(detail.program_id, detail);
-        activateProgram(detail);
+        activateProgram(detail, undefined, previewStartYear);
       } catch {
         showToast("Could not load program requirements");
       } finally {
         setLoadingProgram(false);
       }
     },
-    [activateProgram, flushPendingSave, showToast],
+    [
+      activateProgram,
+      bootstrap.programs,
+      flushPendingSave,
+      latestCatalogYear,
+      latestStartYear,
+      showToast,
+    ],
   );
 
   const selectSavedPlan = useCallback(
@@ -1627,6 +1669,7 @@ export function DegreePlannerClient({
     setNewPlanQuery("");
     setNewPlanProgram(null);
     setNewPlanName("");
+    setNewPlanMinorId("");
     setNewPlanStartYear(defaultStart);
     setNewPlanCatalogYear(defaultCatalog);
     setNewPlanCatalogManuallySet(false);
@@ -1658,11 +1701,56 @@ export function DegreePlannerClient({
     setNewPlanQuery(program.name);
     setNewPlanProgram(matchingSummary);
     setNewPlanName(program.name);
+    setNewPlanMinorId(minorProgram?.program_id ?? "");
     setNewPlanStartYear(startYear);
     setNewPlanCatalogYear(nextCatalog);
     setNewPlanCatalogManuallySet(nextCatalog !== matchedDefault);
     setAddPlanModalOpen(true);
-  }, [program, bootstrap.programs, startYear, catalogYear, availableCatalogYears]);
+  }, [
+    program,
+    minorProgram,
+    bootstrap.programs,
+    startYear,
+    catalogYear,
+    availableCatalogYears,
+  ]);
+
+  const handleExitPreview = useCallback(async () => {
+    if (exitingPreview || savedPlans.length === 0) return;
+    const targetId =
+      lastSavedProgramIdRef.current &&
+      savedPlans.some((p) => p.program_id === lastSavedProgramIdRef.current)
+        ? lastSavedProgramIdRef.current
+        : savedPlans[0]?.program_id;
+    if (!targetId) return;
+
+    setExitingPreview(true);
+    try {
+      const detail = await loadProgramDetail(targetId);
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        url.searchParams.set("program", detail.program_id);
+        window.history.replaceState(null, "", url.toString());
+      }
+      await activateProgram(detail);
+      const savedRecord = savedPlans.find(
+        (p) => p.program_id === detail.program_id,
+      );
+      showToast(`Returned to "${savedRecord?.degree_name || detail.name}"`);
+    } catch {
+      showToast("Could not return to your saved plan");
+    } finally {
+      setExitingPreview(false);
+    }
+  }, [exitingPreview, savedPlans, loadProgramDetail, activateProgram, showToast]);
+
+  const modalMinorOptions = useMemo(() => {
+    return bootstrap.programs
+      .filter(
+        (p) => p.catalog_year === newPlanCatalogYear && p.credential === "Minor",
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [bootstrap.programs, newPlanCatalogYear]);
 
   const filteredNewPlanPrograms = useMemo(
     () =>
@@ -1712,9 +1800,7 @@ export function DegreePlannerClient({
       const nextGapYears = shouldUsePreview ? [...gapYears] : [];
       const nextMinorId = existingSaved
         ? existingSaved.minor_program_id
-        : shouldUsePreview
-          ? (minorRef.current?.program_id ?? null)
-          : null;
+        : newPlanMinorId || null;
 
       let nextTerms: PlannerTerm[];
       if (existingSaved && existingSaved.terms.length > 0) {
@@ -1759,7 +1845,7 @@ export function DegreePlannerClient({
       setCustoms(nextCustoms);
       setTerms(nextTerms);
       setCarryPreviewOnAdd(false);
-      if (!shouldUsePreview) {
+      if (nextMinorId !== (minorRef.current?.program_id ?? null)) {
         void loadMinorDetail(nextMinorId);
         if (!nextMinorId) setSidebarTab("major");
       }
@@ -1818,6 +1904,7 @@ export function DegreePlannerClient({
     loadProgramDetail,
     loadMinorDetail,
     newPlanName,
+    newPlanMinorId,
     savedPlans,
     carryPreviewOnAdd,
     terms,
@@ -2653,10 +2740,10 @@ export function DegreePlannerClient({
       {/* Sticky Top Header */}
       <header
         ref={headerRef}
-        className="relative z-40 bg-surface px-4 pt-2 pb-10 phone-landscape:relative! phone-landscape:top-auto! md:sticky md:top-[var(--site-nav-height,2.75rem)] md:bg-surface/95 md:backdrop-blur-sm"
+        className="relative z-40 border-b border-line-subtle bg-surface phone-landscape:relative! phone-landscape:top-auto! md:sticky md:top-[var(--site-nav-height,2.75rem)] md:bg-surface/95 md:backdrop-blur-sm"
       >
-        <div className="mx-auto flex max-w-[1440px] flex-col gap-4 md:flex-row md:flex-wrap md:items-center md:justify-between lg:flex-nowrap">
-          {/* Left Side: Compact Plan Settings Dropdown */}
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-2.5 px-4 py-2 md:flex-row md:flex-wrap md:items-center md:justify-between lg:flex-nowrap">
+          {/* Left Side: Quiet Plan Title & Popover */}
           <div ref={planSettingsRef} className="relative md:order-1">
             <button
               type="button"
@@ -2664,408 +2751,392 @@ export function DegreePlannerClient({
                 setMenuOpen(false);
                 setPlanSettingsOpen((open) => !open);
               }}
-              className="inline-flex min-h-8 max-w-[240px] items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink shadow-xs transition-colors hover:border-line-strong hover:bg-surface-subtle"
+              aria-expanded={planSettingsOpen}
+              title="Plan settings &amp; saved plans"
+              className={`inline-flex h-8 max-w-[260px] items-center gap-2 rounded-xl border px-2.5 text-xs font-medium text-ink transition-colors ${
+                planSettingsOpen
+                  ? "border-line-strong bg-surface-subtle"
+                  : "border-transparent hover:border-line hover:bg-surface-subtle"
+              }`}
             >
-              <div className="min-w-0 text-left leading-tight">
-                {program ? (
-                  program.name.includes(" – ") ? (
-                    <>
-                      <div className="truncate font-semibold">
-                        {program.name.split(" – ")[0]}
-                      </div>
-                      <div className="truncate text-[10px] font-normal text-ink-muted">
-                        {program.name.split(" – ").slice(1).join(" – ")}
-                      </div>
-                    </>
-                  ) : (
-                    <div className="truncate font-semibold">{program.name}</div>
-                  )
-                ) : (
-                  <div className="truncate font-semibold">Plan Settings</div>
-                )}
-              </div>
-              <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-accent-ink">
-                {savedPlans.length}
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  isCurrentProgramSaved ? "bg-accent" : "bg-warning"
+                }`}
+              />
+              <span className="truncate font-semibold">
+                {program
+                  ? isCurrentProgramSaved
+                    ? planName || program.name
+                    : program.name
+                  : "Select plan"}
               </span>
-              <span className="shrink-0 text-[11px] font-medium text-ink-muted">
-                Edit {planSettingsOpen ? "▲" : "▼"}
-              </span>
+              {catalogYear && (
+                <span className="shrink-0 text-[11px] font-normal text-ink-muted tabular-nums">
+                  {String(catalogYear).replace(/^20/, "")}
+                </span>
+              )}
+              <svg
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                aria-hidden="true"
+                className={`h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform ${
+                  planSettingsOpen ? "rotate-180" : ""
+                }`}
+              >
+                <path
+                  d="m6 8 4 4 4-4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
             </button>
 
             {planSettingsOpen && (
-              <div className="absolute top-full left-0 z-50 mt-2 flex w-[min(430px,calc(100vw-2rem))] flex-col items-start gap-2.5 rounded-2xl border border-line bg-surface p-3.5 shadow-xl">
-                {/* Saved Plans Dropdown + Add Plan (+) */}
-                <div
-                  ref={plansMenuContainerRef}
-                  className="relative flex items-center gap-1.5"
-                >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setPlansMenuOpen((open) => !open);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
-                >
-                  <span>Plans</span>
-                  <span className="rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-accent-ink">
-                    {savedPlans.length}
-                  </span>
-                </button>
+              <div className="absolute top-full left-0 z-50 mt-2 flex w-[min(360px,calc(100vw-2rem))] flex-col gap-3 rounded-2xl border border-line bg-surface p-3.5 shadow-xl">
+                {/* 1. Start Year & Course Map Year */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="flex flex-col gap-1 text-[11px] font-medium text-ink-muted">
+                    <span>Start</span>
+                    <select
+                      value={startYear}
+                      onChange={(e) =>
+                        void handleChangeStartYear(Number(e.target.value))
+                      }
+                      aria-label="Degree start year"
+                      className="rounded-lg border border-line bg-surface-subtle px-2 py-1.5 text-xs font-medium text-ink focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
+                    >
+                      {startYearOptions.map((y) => (
+                        <option key={y} value={y}>
+                          {y}–{String(y + 1).slice(-2)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-                <button
-                  type="button"
-                  onClick={openAddPlanModal}
-                  title="Add another degree plan"
-                  aria-label="Add another degree plan"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-accent-line bg-accent-soft text-sm font-medium text-accent-ink transition-colors hover:bg-accent hover:text-accent-fg"
-                >
-                  +
-                </button>
+                  <label className="flex flex-col gap-1 text-[11px] font-medium text-ink-muted">
+                    <span
+                      title="Which year's Ontario Tech course map is used to check your degree requirements."
+                      className="cursor-help underline decoration-dotted decoration-line-strong underline-offset-2"
+                    >
+                      Course map
+                    </span>
+                    <select
+                      value={catalogYear}
+                      onChange={(e) =>
+                        void handleChangeCatalogYear(e.target.value)
+                      }
+                      aria-label="University course map year"
+                      className="rounded-lg border border-line bg-surface-subtle px-2 py-1.5 text-xs font-medium text-ink focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
+                    >
+                      {availableCatalogYears.map((cy) => (
+                        <option key={cy} value={cy}>
+                          {cy}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
 
-                {plansMenuOpen && (
-                  <div className="absolute top-9 left-0 z-50 max-h-[60vh] w-[min(360px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)]">
-                    <div className="flex items-center justify-between border-b border-line-subtle px-3.5 py-2.5">
-                      <span className="text-xs font-medium text-ink-muted">
-                        Saved plans ({savedPlans.length}/{MAX_DEGREE_PLANS})
+                {/* 2. Plan Name / Degree Actions */}
+                {program &&
+                  (isCurrentProgramSaved ? (
+                    editingPlanName ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleRenamePlan(planNameDraft);
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={planNameDraft}
+                          onChange={(e) => setPlanNameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              setEditingPlanName(false);
+                            }
+                          }}
+                          placeholder={program.name}
+                          className="min-w-0 flex-1 rounded-lg border border-accent bg-surface px-2.5 py-1 text-xs font-medium text-ink focus:ring-2 focus:ring-focus focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="rounded-lg bg-brand px-2.5 py-1 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingPlanName(false)}
+                          className="rounded-lg border border-line px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    ) : editingPlanDegree ? (
+                      <div
+                        ref={degreeEditContainerRef}
+                        className="relative flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          disabled={changingPlanDegree}
+                          value={planDegreeQuery}
+                          onChange={(e) => setPlanDegreeQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              setEditingPlanDegree(false);
+                              setPlanDegreeQuery("");
+                            }
+                          }}
+                          placeholder={`Change degree (${program.name})…`}
+                          aria-label="Search new degree for this plan"
+                          autoComplete="off"
+                          className="min-w-0 flex-1 rounded-lg border border-accent bg-surface px-2.5 py-1 text-xs font-medium text-ink placeholder:text-ink-muted focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-60"
+                        />
+                        <button
+                          type="button"
+                          disabled={changingPlanDegree}
+                          onClick={() => {
+                            setEditingPlanDegree(false);
+                            setPlanDegreeQuery("");
+                          }}
+                          className="rounded-lg border border-line px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+
+                        <div className="absolute top-9 left-0 z-50 max-h-60 w-[min(340px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)]">
+                          {filteredDegreeEditPrograms.length === 0 ? (
+                            <div className="p-4 text-center text-xs text-ink-muted">
+                              No matching degrees found
+                            </div>
+                          ) : (
+                            filteredDegreeEditPrograms.map((p) => {
+                              const isCurrent = p.program_id === program.program_id;
+                              const usedByOtherPlan =
+                                !isCurrent &&
+                                savedPlans.some(
+                                  (s) => s.program_id === p.program_id,
+                                );
+                              return (
+                                <button
+                                  key={p.program_id}
+                                  type="button"
+                                  disabled={usedByOtherPlan || changingPlanDegree}
+                                  title={p.name}
+                                  onClick={() => void handleChangePlanDegree(p)}
+                                  className={`flex w-full items-center justify-between gap-2 border-b border-line-subtle px-3 py-2 text-left transition-colors last:border-b-0 ${
+                                    isCurrent
+                                      ? "bg-accent-soft text-accent-ink"
+                                      : usedByOtherPlan
+                                        ? "cursor-not-allowed opacity-50"
+                                        : "hover:bg-surface-subtle"
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <span className="block truncate text-xs font-medium text-ink">
+                                      {p.name}
+                                    </span>
+                                    <span className="text-[11px] text-ink-muted">
+                                      {[
+                                        p.credential,
+                                        p.degree_abbrev,
+                                        p.catalog_year !== catalogYear
+                                          ? p.catalog_year
+                                          : null,
+                                        p.total_credit_hours
+                                          ? `${p.total_credit_hours} cr`
+                                          : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" · ")}
+                                    </span>
+                                  </div>
+                                  {isCurrent ? (
+                                    <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
+                                      Current
+                                    </span>
+                                  ) : usedByOtherPlan ? (
+                                    <span className="shrink-0 rounded-md bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                                      In Plans
+                                    </span>
+                                  ) : null}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPlanDegree(false);
+                            setPlanNameDraft(planName || program.name);
+                            setEditingPlanName(true);
+                          }}
+                          className="rounded-lg border border-line bg-surface-subtle/70 px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
+                        >
+                          Rename
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPlanName(false);
+                            setPlanDegreeQuery("");
+                            setEditingPlanDegree(true);
+                          }}
+                          className="rounded-lg border border-line bg-surface-subtle/70 px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
+                        >
+                          Change degree
+                        </button>
+                      </div>
+                    )
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-warning-line/70 bg-warning-soft/50 px-2.5 py-1.5 text-xs">
+                      <span className="truncate font-medium text-warning">
+                        Previewing {program.name}
                       </span>
                       <button
                         type="button"
-                        disabled={savedPlans.length >= MAX_DEGREE_PLANS}
-                        title={
-                          savedPlans.length >= MAX_DEGREE_PLANS
-                            ? MAX_DEGREE_PLANS_MESSAGE
-                            : "Create a new degree plan"
-                        }
-                        onClick={openAddPlanModal}
-                        className="rounded-md bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent-ink transition-colors hover:bg-accent hover:text-accent-fg disabled:cursor-not-allowed disabled:opacity-50"
+                        onClick={openSavePreviewAsPlanModal}
+                        className="shrink-0 rounded-md bg-accent px-2 py-0.5 text-[11px] font-medium text-accent-fg hover:opacity-90"
                       >
-                        + New plan
+                        Save plan
                       </button>
                     </div>
+                  ))}
 
-                    {savedPlans.length === 0 ? (
-                      <div className="p-5 text-center text-xs text-ink-muted">
-                        No saved plans yet. Click + to add a degree plan.
-                      </div>
-                    ) : (
-                      savedPlans.map((saved) => {
-                        const isActive = saved.program_id === program?.program_id;
-                        const courseCount = saved.terms.reduce(
-                          (sum, t) => sum + t.slots.filter(Boolean).length,
-                          0,
-                        );
-                        return (
-                          <div
-                            key={saved.program_id}
-                            className={`flex items-center gap-2 border-b border-line-subtle px-3.5 py-2.5 transition-colors last:border-b-0 ${
-                              isActive
-                                ? "bg-accent-soft"
-                                : "hover:bg-surface-subtle"
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => void selectSavedPlan(saved)}
-                              className="min-w-0 flex-1 text-left"
-                            >
-                              <div className="flex items-center gap-1.5">
-                                <span className="truncate text-sm font-medium text-ink">
-                                  {saved.degree_name || saved.program_id}
-                                </span>
-                                {isActive && (
-                                  <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
-                                    Active
-                                  </span>
-                                )}
-                              </div>
-                              <span className="mt-0.5 block text-[11px] text-ink-muted">
-                                {saved.catalog_year
-                                  ? `${saved.catalog_year} plan · `
-                                  : ""}
-                                {saved.start_year
-                                  ? `Start ${saved.start_year}`
-                                  : "Default start"}{" "}
-                                · {courseCount} {courseCount === 1 ? "course" : "courses"}
-                              </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPlansMenuOpen(false);
-                                setPlanToDelete(saved);
-                                setDeleteCountdown(2);
-                              }}
-                              title="Delete saved plan"
-                              aria-label={`Delete ${saved.degree_name || saved.program_id}`}
-                              className="shrink-0 rounded-md px-1.5 py-1 text-sm leading-none text-ink-muted transition-colors hover:bg-danger-soft hover:text-danger"
-                            >
-                              ×
-                            </button>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                )}
-            </div>
-
-            {/* Active Plan Name (saved) or Preview Label (searched) */}
-            {program &&
-              (isCurrentProgramSaved ? (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs font-medium text-ink-muted">
-                    Plan:
-                  </span>
-                  {editingPlanName ? (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        handleRenamePlan(planNameDraft);
+                {/* 3. Quiet Saved Plans Footer + New Plan */}
+                <div
+                  ref={plansMenuContainerRef}
+                  className="relative border-t border-line-subtle pt-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setPlansMenuOpen((open) => !open);
                       }}
-                      className="flex items-center gap-1.5"
+                      className="inline-flex items-center gap-1 text-ink-muted transition-colors hover:text-ink"
                     >
-                      <input
-                        type="text"
-                        autoFocus
-                        value={planNameDraft}
-                        onChange={(e) => setPlanNameDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            setEditingPlanName(false);
-                          }
-                        }}
-                        placeholder={program.name}
-                        className="w-56 rounded-lg border border-accent bg-surface px-2.5 py-1 text-sm font-medium text-ink focus:ring-2 focus:ring-focus focus:outline-none sm:w-72"
-                      />
-                      <button
-                        type="submit"
-                        className="rounded-lg bg-brand px-2.5 py-1 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover"
+                      <span>
+                        {savedPlans.length}{" "}
+                        {savedPlans.length === 1 ? "saved plan" : "saved plans"}
+                      </span>
+                      <svg
+                        viewBox="0 0 20 20"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        aria-hidden="true"
+                        className={`h-3 w-3 transition-transform ${
+                          plansMenuOpen ? "rotate-180" : ""
+                        }`}
                       >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingPlanName(false)}
-                        className="rounded-lg border border-line px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
-                      >
-                        Cancel
-                      </button>
-                    </form>
-                  ) : editingPlanDegree ? (
-                    <div
-                      ref={degreeEditContainerRef}
-                      className="relative flex flex-wrap items-center gap-1.5"
-                    >
-                      <input
-                        type="text"
-                        autoFocus
-                        disabled={changingPlanDegree}
-                        value={planDegreeQuery}
-                        onChange={(e) => setPlanDegreeQuery(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            setEditingPlanDegree(false);
-                            setPlanDegreeQuery("");
-                          }
-                        }}
-                        placeholder={`Change degree (${program.name})…`}
-                        aria-label="Search new degree for this plan"
-                        autoComplete="off"
-                        className="w-60 rounded-lg border border-accent bg-surface px-2.5 py-1 text-sm font-medium text-ink placeholder:text-ink-muted focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-60 sm:w-80"
-                      />
-                      <button
-                        type="button"
-                        disabled={changingPlanDegree}
-                        onClick={() => {
-                          setEditingPlanDegree(false);
-                          setPlanDegreeQuery("");
-                        }}
-                        className="rounded-lg border border-line px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
-                      >
-                        Cancel
-                      </button>
+                        <path
+                          d="m6 8 4 4 4-4"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    </button>
 
-                      <div className="absolute top-9 left-0 z-50 max-h-64 w-[min(420px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)]">
-                        {filteredDegreeEditPrograms.length === 0 ? (
-                          <div className="p-4 text-center text-xs text-ink-muted">
-                            No matching degrees found
-                          </div>
-                        ) : (
-                          filteredDegreeEditPrograms.map((p) => {
-                            const isCurrent = p.program_id === program.program_id;
-                            const usedByOtherPlan =
-                              !isCurrent &&
-                              savedPlans.some(
-                                (s) => s.program_id === p.program_id,
-                              );
-                            return (
-                              <button
-                                key={p.program_id}
-                                type="button"
-                                disabled={usedByOtherPlan || changingPlanDegree}
-                                title={p.name}
-                                onClick={() => void handleChangePlanDegree(p)}
-                                className={`flex w-full items-center justify-between gap-2 border-b border-line-subtle px-3.5 py-2 text-left transition-colors last:border-b-0 ${
-                                  isCurrent
-                                    ? "bg-accent-soft text-accent-ink"
-                                    : usedByOtherPlan
-                                      ? "cursor-not-allowed opacity-50"
-                                      : "hover:bg-surface-subtle"
-                                }`}
-                              >
-                                <div className="min-w-0">
-                                  <span className="block truncate text-sm font-medium text-ink">
-                                    {p.name}
-                                  </span>
-                                  <span className="text-xs text-ink-muted">
-                                    {[
-                                      p.credential,
-                                      p.degree_abbrev,
-                                      p.catalog_year !== catalogYear
-                                        ? p.catalog_year
-                                        : null,
-                                      p.total_credit_hours
-                                        ? `${p.total_credit_hours} cr`
-                                        : null,
-                                    ]
-                                      .filter(Boolean)
-                                      .join(" · ")}
-                                  </span>
-                                </div>
-                                {isCurrent ? (
-                                  <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
-                                    Current
-                                  </span>
-                                ) : usedByOtherPlan ? (
-                                  <span className="shrink-0 rounded-md bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                                    In Plans
-                                  </span>
-                                ) : null}
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingPlanDegree(false);
-                          setPlanNameDraft(planName || program.name);
-                          setEditingPlanName(true);
-                        }}
-                        title="Click to rename plan"
-                        className="group inline-flex items-center gap-1.5 rounded-lg px-2 py-0.5 text-left transition-colors hover:bg-surface-subtle"
-                      >
-                        <span className="text-sm font-semibold text-ink">
-                          {planName || program.name}
-                        </span>
-                        <span className="text-xs text-ink-muted transition-colors group-hover:text-accent-ink">
-                          ✎
-                        </span>
-                      </button>
-                      {planName && planName !== program.name ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingPlanName(false);
-                            setPlanDegreeQuery("");
-                            setEditingPlanDegree(true);
-                          }}
-                          title="Click to change the degree for this plan"
-                          className="group inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-left text-xs text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink"
-                        >
-                          <span>({program.name})</span>
-                          <span className="text-xs text-ink-muted transition-colors group-hover:text-accent-ink">
-                            ✎
-                          </span>
-                        </button>
+                    <button
+                      type="button"
+                      disabled={savedPlans.length >= MAX_DEGREE_PLANS}
+                      title={
+                        savedPlans.length >= MAX_DEGREE_PLANS
+                          ? MAX_DEGREE_PLANS_MESSAGE
+                          : "Create a new degree plan"
+                      }
+                      onClick={openAddPlanModal}
+                      className="font-medium text-accent-ink transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      + New plan
+                    </button>
+                  </div>
+
+                  {plansMenuOpen && (
+                    <div className="mt-2 max-h-[45vh] overflow-auto rounded-xl border border-line bg-surface-subtle/50">
+                      {savedPlans.length === 0 ? (
+                        <div className="p-4 text-center text-xs text-ink-muted">
+                          No saved plans yet.
+                        </div>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingPlanName(false);
-                            setPlanDegreeQuery("");
-                            setEditingPlanDegree(true);
-                          }}
-                          title="Change the degree for this saved plan"
-                          className="group inline-flex items-center gap-1 rounded-lg border border-line bg-surface-subtle/70 px-2 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
-                        >
-                          <span>Change degree</span>
-                          <span className="text-[11px] text-ink-muted transition-colors group-hover:text-accent-ink">
-                            ✎
-                          </span>
-                        </button>
+                        savedPlans.map((saved) => {
+                          const isActive =
+                            saved.program_id === program?.program_id;
+                          const courseCount = saved.terms.reduce(
+                            (sum, t) => sum + t.slots.filter(Boolean).length,
+                            0,
+                          );
+                          return (
+                            <div
+                              key={saved.program_id}
+                              className={`flex items-center gap-2 border-b border-line-subtle px-3 py-2 transition-colors last:border-b-0 ${
+                                isActive
+                                  ? "bg-accent-soft"
+                                  : "hover:bg-surface-subtle"
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => void selectSavedPlan(saved)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-xs font-medium text-ink">
+                                    {saved.degree_name || saved.program_id}
+                                  </span>
+                                  {isActive && (
+                                    <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
+                                      Active
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="mt-0.5 block text-[11px] text-ink-muted">
+                                  {saved.catalog_year
+                                    ? `${saved.catalog_year} · `
+                                    : ""}
+                                  {saved.start_year
+                                    ? `Start ${saved.start_year}`
+                                    : "Default start"}{" "}
+                                  · {courseCount}{" "}
+                                  {courseCount === 1 ? "course" : "courses"}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPlansMenuOpen(false);
+                                  setPlanToDelete(saved);
+                                  setDeleteCountdown(2);
+                                }}
+                                title="Delete saved plan"
+                                aria-label={`Delete ${saved.degree_name || saved.program_id}`}
+                                className="shrink-0 rounded-md px-1.5 py-1 text-sm leading-none text-ink-muted transition-colors hover:bg-danger-soft hover:text-danger"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          );
+                        })
                       )}
                     </div>
                   )}
                 </div>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded-md border border-warning-line bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning">
-                    Preview
-                  </span>
-                  <span className="text-sm font-semibold text-ink">
-                    {program.name}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={openSavePreviewAsPlanModal}
-                    className="rounded-md border border-accent-line bg-accent-soft px-2.5 py-0.5 text-xs font-medium text-accent-ink transition-colors hover:bg-accent hover:text-accent-fg"
-                  >
-                    + Add to Plans
-                  </button>
-                </div>
-              ))}
-
-            {/* Start Year & Catalog Year directly below Plan name */}
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="flex items-center gap-1.5 text-xs text-ink-muted">
-                <span>Start:</span>
-                <select
-                  value={startYear}
-                  onChange={(e) =>
-                    void handleChangeStartYear(Number(e.target.value))
-                  }
-                  aria-label="Degree start year"
-                  className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none"
-                >
-                  {startYearOptions.map((y) => (
-                    <option key={y} value={y}>
-                      {y} ({y}–{String(y + 1).slice(-2)})
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex items-center gap-1.5 text-xs text-ink-muted">
-                <span
-                  title="Which year's Ontario Tech course map is used to check your degree requirements."
-                  className="cursor-help underline decoration-dotted decoration-line-strong underline-offset-2"
-                >
-                  Course map:
-                </span>
-                <select
-                  value={catalogYear}
-                  onChange={(e) =>
-                    void handleChangeCatalogYear(e.target.value)
-                  }
-                  aria-label="University course map year"
-                  className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none"
-                >
-                  {availableCatalogYears.map((cy) => (
-                    <option key={cy} value={cy}>
-                      {cy}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
               </div>
             )}
           </div>
@@ -3092,10 +3163,10 @@ export function DegreePlannerClient({
                   setProgramQuery(e.target.value);
                   setMenuOpen(true);
                 }}
-                placeholder="Search programs"
-                aria-label="Search programs"
+                placeholder="Preview programs…"
+                aria-label="Preview programs"
                 autoComplete="off"
-                className="h-8 w-full rounded-lg border border-line bg-surface-subtle pr-3 pl-8 text-xs text-ink transition-colors placeholder:text-ink-muted focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
+                className="h-8 w-full rounded-xl border border-line bg-surface-subtle pr-3 pl-8 text-xs text-ink transition-colors placeholder:text-ink-muted focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
               />
               {menuOpen && (
                 <div className="absolute top-10 left-0 z-50 max-h-[60vh] w-[min(430px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)] lg:left-1/2 lg:-translate-x-1/2">
@@ -3136,9 +3207,8 @@ export function DegreePlannerClient({
             </div>
           </div>
 
-          {/* Right Side: Credits on top; Reset controls directly below */}
-          <div className="flex flex-col items-start gap-1.5 md:order-2 md:items-end lg:order-3">
-            {/* Credit Progress Hero */}
+          {/* Right Side: Slim Credits Bar + Compact Reset Icon */}
+          <div className="flex items-center gap-2 md:order-2 lg:order-3">
             <div
               title={
                 program
@@ -3147,48 +3217,99 @@ export function DegreePlannerClient({
                     : `${creditBreakdown.planned} cr planned`
                   : undefined
               }
-              className="flex h-8 items-center justify-between rounded-lg border border-slate-200/80 bg-white/85 px-3 shadow-[0_1px_4px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-800/60"
+              className="flex h-8 items-center gap-2 rounded-xl border border-slate-200/80 bg-white/85 px-2.5 shadow-[0_1px_4px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-800/60"
             >
-              <div className="flex items-center gap-2.5">
-                <strong className="text-sm leading-none font-semibold tracking-tight tabular-nums text-emerald-600 dark:text-emerald-400">
+              <span className="text-xs leading-none tabular-nums">
+                <strong className="font-semibold text-emerald-600 dark:text-emerald-400">
                   {totalPlacedCredits}
                 </strong>
-                <span className="text-[11px] leading-none text-slate-500 tabular-nums dark:text-slate-400">
-                  / {totalTarget} cr
+                <span className="text-slate-500 dark:text-slate-400">
+                  /{totalTarget}
                 </span>
+              </span>
+              <div
+                className="h-1.5 w-14 overflow-hidden rounded-full bg-slate-200/85 ring-1 ring-inset ring-slate-300/40 sm:w-16 dark:bg-slate-900 dark:ring-slate-700/60"
+                title={`${totalPlacedCredits} completed · ${Math.max(0, totalTarget - totalPlacedCredits)} remaining`}
+              >
                 <div
-                  className="h-2 w-16 overflow-hidden rounded-full bg-slate-200/85 ring-1 ring-inset ring-slate-300/40 sm:w-20 dark:bg-slate-900 dark:ring-slate-700/60"
-                  title={`${totalPlacedCredits} completed · ${Math.max(0, totalTarget - totalPlacedCredits)} remaining`}
-                >
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-sky-400 via-teal-400 to-emerald-400 transition-[width] duration-300"
-                    style={{ width: `${heroPct}%` }}
-                  />
-                </div>
-                <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] leading-none font-semibold tabular-nums text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                  {Math.round(heroPct)}%
+                  className="h-full rounded-full bg-gradient-to-r from-sky-400 via-teal-400 to-emerald-400 transition-[width] duration-300"
+                  style={{ width: `${heroPct}%` }}
+                />
+              </div>
+              <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] leading-none font-semibold tabular-nums text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                {Math.round(heroPct)}%
+              </span>
+            </div>
+
+            {previousPlan && (
+              <button
+                type="button"
+                onClick={handleRestorePrevious}
+                className="h-8 rounded-xl border border-positive-line bg-positive-soft px-2.5 text-xs font-medium text-positive transition-colors hover:opacity-90"
+              >
+                Undo reset
+              </button>
+            )}
+
+            <button
+              type="button"
+              disabled={!program}
+              onClick={() => setResetConfirmOpen(true)}
+              title="Reset to defaults"
+              aria-label="Reset to defaults"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-line bg-surface text-ink-muted transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+            >
+              <svg
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                aria-hidden="true"
+                className="h-3.5 w-3.5"
+              >
+                <path
+                  d="M4 9a6 6 0 1 1 1.5 4M4 5v4h4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        {program && !isCurrentProgramSaved && (
+          <div className="border-t border-line-subtle bg-surface-subtle/60">
+            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-1.5">
+              <div className="flex min-w-0 items-center gap-2 text-xs">
+                <span className="shrink-0 rounded-md border border-warning-line bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium text-warning">
+                  Preview
                 </span>
-                {previousPlan && (
-                  <button
-                    type="button"
-                    onClick={handleRestorePrevious}
-                    className="rounded-md border border-positive-line bg-positive-soft px-2 py-0.5 text-[11px] font-medium text-positive transition-colors hover:opacity-90"
-                  >
-                    Undo reset
-                  </button>
-                )}
+                <span className="truncate font-medium text-ink">
+                  {program.name}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={!program}
-                  onClick={() => setResetConfirmOpen(true)}
-                  className="rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                  onClick={openSavePreviewAsPlanModal}
+                  className="rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg shadow-2xs transition-colors hover:opacity-90"
                 >
-                  Reset to defaults
+                  Save plan
                 </button>
+                {savedPlans.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={exitingPreview}
+                    onClick={() => void handleExitPreview()}
+                    className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                  >
+                    {exitingPreview ? "Exiting…" : "Exit"}
+                  </button>
+                )}
               </div>
             </div>
           </div>
-        </div>
+        )}
       </header>
 
       {/* Reset Confirmation Modal */}
@@ -3331,20 +3452,27 @@ export function DegreePlannerClient({
         </div>
       )}
 
-      {/* Add New Plan Modal */}
+      {/* Add New Plan / Set Up Preview Plan Modal */}
       {addPlanModalOpen && (
         <div
           className="fixed inset-0 z-[1300] flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-sm"
           onClick={() => !creatingPlan && setAddPlanModalOpen(false)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-200/90 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            className="w-full max-w-lg rounded-2xl border border-slate-200/90 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Add degree plan
-              </h2>
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  {carryPreviewOnAdd ? "Set up your plan" : "Add degree plan"}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {carryPreviewOnAdd
+                    ? "Save this previewed degree to your personal plans."
+                    : "Choose a program and configure your plan settings."}
+                </p>
+              </div>
               <button
                 type="button"
                 disabled={creatingPlan}
@@ -3356,91 +3484,125 @@ export function DegreePlannerClient({
             </div>
 
             <div className="space-y-4">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                  1. Choose program
-                </label>
-                <input
-                  type="text"
-                  autoFocus
-                  value={newPlanQuery}
-                  onChange={(e) => {
-                    setNewPlanQuery(e.target.value);
-                    if (newPlanProgram && e.target.value !== newPlanProgram.name) {
-                      setNewPlanProgram(null);
-                    }
-                  }}
-                  placeholder="Search programs (e.g. Computer Science)…"
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
-                <div className="mt-1.5 max-h-44 overflow-auto rounded-xl border border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/50">
-                  {filteredNewPlanPrograms.length === 0 ? (
-                    <div className="p-4 text-center text-xs text-slate-500">
-                      No programs match.
+              {carryPreviewOnAdd && newPlanProgram ? (
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-400">
+                    <span>Degree</span>
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                      Locked from preview
+                    </span>
+                  </div>
+                  <div className="rounded-xl border border-slate-200/90 bg-slate-50/80 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/70">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {newPlanProgram.name}
                     </div>
-                  ) : (
-                    filteredNewPlanPrograms.map((p) => {
-                      const isSelected = newPlanProgram?.program_id === p.program_id;
-                      const alreadySaved = savedPlans.some(
-                        (s) => s.program_id === p.program_id,
-                      );
-                      return (
-                        <button
-                          key={p.program_id}
-                          type="button"
-                          onClick={() => {
-                            setNewPlanProgram(p);
-                            setNewPlanQuery(p.name);
-                            if (p.catalog_year !== newPlanCatalogYear) {
-                              setNewPlanCatalogYear(p.catalog_year);
-                            }
-                            setNewPlanName((prev) =>
-                              !prev.trim() ||
-                              (newPlanProgram && prev === newPlanProgram.name)
-                                ? p.name
-                                : prev,
-                            );
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 text-left text-xs transition-colors last:border-b-0 dark:border-slate-800 ${
-                            isSelected
-                              ? "bg-sky-50 text-sky-900 dark:bg-sky-950/50 dark:text-sky-100"
-                              : "hover:bg-white dark:hover:bg-slate-800/60"
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <span className="block truncate font-medium">
-                              {p.name}
-                            </span>
-                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                              {[
-                                p.credential,
-                                p.degree_abbrev,
-                                p.catalog_year !== newPlanCatalogYear
-                                  ? p.catalog_year
-                                  : null,
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </span>
-                          </div>
-                          {alreadySaved && (
-                            <span className="shrink-0 rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-                              Saved
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })
-                  )}
+                    {(newPlanProgram.credential ||
+                      newPlanProgram.degree_abbrev ||
+                      newPlanProgram.faculty) && (
+                      <div className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">
+                        {[
+                          newPlanProgram.credential,
+                          newPlanProgram.degree_abbrev,
+                          newPlanProgram.faculty,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    1. Choose program
+                  </label>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newPlanQuery}
+                    onChange={(e) => {
+                      setNewPlanQuery(e.target.value);
+                      if (
+                        newPlanProgram &&
+                        e.target.value !== newPlanProgram.name
+                      ) {
+                        setNewPlanProgram(null);
+                      }
+                    }}
+                    placeholder="Search programs (e.g. Computer Science)…"
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <div className="mt-1.5 max-h-44 overflow-auto rounded-xl border border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/50">
+                    {filteredNewPlanPrograms.length === 0 ? (
+                      <div className="p-4 text-center text-xs text-slate-500">
+                        No programs match.
+                      </div>
+                    ) : (
+                      filteredNewPlanPrograms.map((p) => {
+                        const isSelected =
+                          newPlanProgram?.program_id === p.program_id;
+                        const alreadySaved = savedPlans.some(
+                          (s) => s.program_id === p.program_id,
+                        );
+                        return (
+                          <button
+                            key={p.program_id}
+                            type="button"
+                            onClick={() => {
+                              setNewPlanProgram(p);
+                              setNewPlanQuery(p.name);
+                              if (p.catalog_year !== newPlanCatalogYear) {
+                                setNewPlanCatalogYear(p.catalog_year);
+                              }
+                              setNewPlanName((prev) =>
+                                !prev.trim() ||
+                                (newPlanProgram && prev === newPlanProgram.name)
+                                  ? p.name
+                                  : prev,
+                              );
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 text-left text-xs transition-colors last:border-b-0 dark:border-slate-800 ${
+                              isSelected
+                                ? "bg-sky-50 text-sky-900 dark:bg-sky-950/50 dark:text-sky-100"
+                                : "hover:bg-white dark:hover:bg-slate-800/60"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <span className="block truncate font-medium">
+                                {p.name}
+                              </span>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {[
+                                  p.credential,
+                                  p.degree_abbrev,
+                                  p.catalog_year !== newPlanCatalogYear
+                                    ? p.catalog_year
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                            </div>
+                            {alreadySaved && (
+                              <span className="shrink-0 rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                Saved
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                  2. Plan name
+                  {carryPreviewOnAdd ? "Plan name" : "2. Plan name"}
                 </label>
                 <input
                   type="text"
+                  autoFocus={carryPreviewOnAdd}
                   value={newPlanName}
                   onChange={(e) => setNewPlanName(e.target.value)}
                   placeholder={
@@ -3450,10 +3612,28 @@ export function DegreePlannerClient({
                 />
               </div>
 
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {carryPreviewOnAdd ? "Minor (optional)" : "3. Minor (optional)"}
+                </label>
+                <select
+                  value={newPlanMinorId}
+                  onChange={(e) => setNewPlanMinorId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="">No minor</option>
+                  {modalMinorOptions.map((m) => (
+                    <option key={m.program_id} value={m.program_id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                    3. Start year
+                    {carryPreviewOnAdd ? "Start year" : "4. Start year"}
                   </label>
                   <select
                     value={newPlanStartYear}
@@ -3491,7 +3671,11 @@ export function DegreePlannerClient({
 
                 <div>
                   <label className="mb-1 flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-400">
-                    <span>4. Course map year</span>
+                    <span>
+                      {carryPreviewOnAdd
+                        ? "Course map year"
+                        : "5. Course map year"}
+                    </span>
                     <span
                       className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
                         newPlanCatalogManuallySet
@@ -3593,7 +3777,13 @@ export function DegreePlannerClient({
                 onClick={() => void handleCreateNewPlan()}
                 className="rounded-xl bg-sky-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {creatingPlan ? "Creating…" : "Create plan"}
+                {creatingPlan
+                  ? carryPreviewOnAdd
+                    ? "Saving…"
+                    : "Creating…"
+                  : carryPreviewOnAdd
+                    ? "Add to my plans"
+                    : "Create plan"}
               </button>
             </div>
           </div>
@@ -3861,7 +4051,7 @@ export function DegreePlannerClient({
                       <div className="flex flex-wrap gap-3">
                         {yearTerms.map(({ term, index: termIndex }) => {
                           const creds = termCredits(term, catalogMap, customs);
-                          const over = creds > CREDIT_CAP;
+                          const over = creds > activeCreditCap;
                           const calYear = termCalendarYear(
                             startYear,
                             term.year,
@@ -3999,7 +4189,7 @@ export function DegreePlannerClient({
                                         );
                                       }
                                     }}
-                                    title={`Above standard ${CREDIT_CAP}-credit load (allowed if required by your program or approved for overload).`}
+                                    title={`Above standard ${activeCreditCap}-credit load (allowed if required by your program or approved for overload).`}
                                     className={`ml-auto cursor-help rounded-full px-2 py-0.5 text-[11px] tabular-nums focus:outline-none ${seasonCreditClass}`}
                                   >
                                     {creds} cr ⚠
@@ -4598,7 +4788,7 @@ export function DegreePlannerClient({
           }}
           className="pointer-events-none w-64 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-left text-[11.5px] leading-snug font-medium text-amber-950 shadow-xl dark:border-amber-700/80 dark:bg-slate-900 dark:text-amber-200"
         >
-          ⚠ {overloadTooltip.creds} credits — above standard {CREDIT_CAP}-credit
+          ⚠ {overloadTooltip.creds} credits — above standard {activeCreditCap}-credit
           load (allowed if required by your program or approved for overload).
         </div>
       )}
