@@ -122,7 +122,7 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
     let query = supabase
       .from("catalog_courses")
       .select(
-        "code, catalog_year, subject, number, subject_course, level, faculty, subject_name, title, short_title, description, credit_hours, hours_lecture, hours_laboratory, hours_tutorial, terms_offered, sections_in_offerings, prerequisite_codes, prerequisite_text, prerequisite_ast, formerly_codes, calendar_url",
+        "code, catalog_year, subject, number, subject_course, level, faculty, subject_name, title, short_title, description, credit_hours, hours_lecture, hours_laboratory, hours_tutorial, terms_offered, sections_in_offerings, prerequisite_codes, prerequisite_text, prerequisite_ast, corequisites, credit_restrictions, formerly_codes, calendar_url",
       )
       .order("code", { ascending: true })
       .limit(limit);
@@ -132,36 +132,65 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
     return query;
   });
 
-  return rows.map((row) => ({
-    code: String(row.code),
-    catalog_year: row.catalog_year ? String(row.catalog_year) : undefined,
-    subject: String(row.subject),
-    number: String(row.number),
-    subject_course: String(row.subject_course),
-    level: Number(row.level ?? 0),
-    faculty: (row.faculty as string | null) ?? null,
-    subject_name: (row.subject_name as string | null) ?? null,
-    title: String(row.title),
-    short_title: (row.short_title as string | null) ?? null,
-    description: (row.description as string | null) ?? null,
-    credit_hours: Number(row.credit_hours ?? 3),
-    hours_lecture: (row.hours_lecture as string | null) ?? null,
-    hours_laboratory: (row.hours_laboratory as string | null) ?? null,
-    hours_tutorial: (row.hours_tutorial as string | null) ?? null,
-    terms_offered: Array.isArray(row.terms_offered)
-      ? (row.terms_offered as string[])
-      : [],
-    sections_in_offerings: Number(row.sections_in_offerings ?? 0),
-    prerequisite_codes: Array.isArray(row.prerequisite_codes)
-      ? (row.prerequisite_codes as string[])
-      : [],
-    prerequisite_text: (row.prerequisite_text as string | null) ?? null,
-    prerequisite_ast: (row.prerequisite_ast as PrereqAstNode | null) ?? null,
-    formerly_codes: Array.isArray(row.formerly_codes)
-      ? (row.formerly_codes as string[])
-      : [],
-    calendar_url: (row.calendar_url as string | null) ?? null,
-  }));
+  return rows.map((row) => {
+    const coreqObj =
+      row.corequisites && typeof row.corequisites === "object"
+        ? (row.corequisites as {
+            codes?: unknown;
+            text?: unknown;
+            ast?: unknown;
+          })
+        : null;
+    const restrictObj =
+      row.credit_restrictions && typeof row.credit_restrictions === "object"
+        ? (row.credit_restrictions as {
+            codes?: unknown;
+            text?: unknown;
+          })
+        : null;
+
+    return {
+      code: String(row.code),
+      catalog_year: row.catalog_year ? String(row.catalog_year) : undefined,
+      subject: String(row.subject),
+      number: String(row.number),
+      subject_course: String(row.subject_course),
+      level: Number(row.level ?? 0),
+      faculty: (row.faculty as string | null) ?? null,
+      subject_name: (row.subject_name as string | null) ?? null,
+      title: String(row.title),
+      short_title: (row.short_title as string | null) ?? null,
+      description: (row.description as string | null) ?? null,
+      credit_hours: Number(row.credit_hours ?? 3),
+      hours_lecture: (row.hours_lecture as string | null) ?? null,
+      hours_laboratory: (row.hours_laboratory as string | null) ?? null,
+      hours_tutorial: (row.hours_tutorial as string | null) ?? null,
+      terms_offered: Array.isArray(row.terms_offered)
+        ? (row.terms_offered as string[])
+        : [],
+      sections_in_offerings: Number(row.sections_in_offerings ?? 0),
+      prerequisite_codes: Array.isArray(row.prerequisite_codes)
+        ? (row.prerequisite_codes as string[])
+        : [],
+      prerequisite_text: (row.prerequisite_text as string | null) ?? null,
+      prerequisite_ast: (row.prerequisite_ast as PrereqAstNode | null) ?? null,
+      corequisite_codes: Array.isArray(coreqObj?.codes)
+        ? (coreqObj.codes as string[])
+        : [],
+      corequisite_text:
+        typeof coreqObj?.text === "string" ? coreqObj.text : null,
+      corequisite_ast: (coreqObj?.ast as PrereqAstNode | null) ?? null,
+      credit_restriction_codes: Array.isArray(restrictObj?.codes)
+        ? (restrictObj.codes as string[])
+        : [],
+      credit_restriction_text:
+        typeof restrictObj?.text === "string" ? restrictObj.text : null,
+      formerly_codes: Array.isArray(row.formerly_codes)
+        ? (row.formerly_codes as string[])
+        : [],
+      calendar_url: (row.calendar_url as string | null) ?? null,
+    };
+  });
 }
 
 /**

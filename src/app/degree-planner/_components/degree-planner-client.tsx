@@ -378,6 +378,10 @@ export function DegreePlannerClient({
     slotIndex: number;
   } | null>(null);
   const [dragTargetKey, setDragTargetKey] = useState<string | null>(null);
+  const [draggingCourse, setDraggingCourse] = useState<{
+    code: string;
+    fromTermIndex: number;
+  } | null>(null);
   const [overloadTooltip, setOverloadTooltip] = useState<{
     termIndex: number;
     creds: number;
@@ -1846,7 +1850,11 @@ export function DegreePlannerClient({
       if (
         isOffered(code, offeringsMap, nextCustoms) &&
         !offeredIn(code, targetTerm.season, offeringsMap, nextCustoms, {
-          calendarYear: targetTerm.year,
+          calendarYear: termCalendarYear(
+            startYear,
+            targetTerm.year,
+            targetTerm.season,
+          ),
           context: offeringContext,
         })
       ) {
@@ -1881,7 +1889,7 @@ export function DegreePlannerClient({
       commitPlan(nextTerms, nextCustoms);
       if (!options?.keepOpen) setPicker(null);
     },
-    [terms, customs, commitPlan, showToast],
+    [terms, customs, commitPlan, showToast, startYear, offeringsMap, offeringContext],
   );
 
   const clearSlot = useCallback(
@@ -2381,6 +2389,7 @@ export function DegreePlannerClient({
     (
       draft: CustomCourse,
       target: { termIndex: number; slotIndex: number } | null,
+      options?: { keepOpen?: boolean },
     ) => {
       const nextCustoms = new Map(customs);
       nextCustoms.set(draft.code, draft);
@@ -2402,8 +2411,10 @@ export function DegreePlannerClient({
         }
         commitPlan(nextTerms, nextCustoms);
       }
-      setPickerTransferMode(false);
-      setPicker(null);
+      if (!options?.keepOpen) {
+        setPickerTransferMode(false);
+        setPicker(null);
+      }
       showToast(
         draft.transfer
           ? removedFromMap
@@ -3856,11 +3867,30 @@ export function DegreePlannerClient({
                             term.season,
                           );
                           const canAddCourse = term.slots.length < MAX_SLOTS_PER_TERM;
+                          const usedCount = term.slots.filter(Boolean).length;
                           const firstEmpty = term.slots.indexOf(null);
                           const targetSlot =
                             firstEmpty >= 0 ? firstEmpty : term.slots.length;
-                          const appendKey = `${termIndex}:${targetSlot}`;
-                          const isAppendDragOver = dragTargetKey === appendKey;
+                          const appendKey = `${termIndex}:append`;
+                          const isAppendDragOver =
+                            firstEmpty === -1 && dragTargetKey === appendKey;
+                          const isOfferedForDrag = Boolean(
+                            draggingCourse &&
+                              termIndex !== draggingCourse.fromTermIndex &&
+                              usedCount < MAX_SLOTS_PER_TERM &&
+                              offeredIn(
+                                draggingCourse.code,
+                                term.season,
+                                offeringsMap,
+                                customs,
+                                {
+                                  calendarYear: calYear,
+                                  context: offeringContext,
+                                },
+                              ),
+                          );
+                          const isAppendOfferedHint =
+                            isOfferedForDrag && firstEmpty === -1;
 
                           const isFall = term.season === "Fall";
                           const isSummerTerm =
@@ -3985,8 +4015,24 @@ export function DegreePlannerClient({
                                 {term.slots.map((code, slotIndex) => {
                                   const slotKey = `${termIndex}:${slotIndex}`;
                                   const isDragOver = dragTargetKey === slotKey;
+                                  const isSlotOfferedHint =
+                                    isOfferedForDrag &&
+                                    firstEmpty >= 0 &&
+                                    slotIndex === firstEmpty;
 
                                   if (!code) {
+                                    const effectiveDragKey =
+                                      draggingCourse &&
+                                      termIndex !== draggingCourse.fromTermIndex &&
+                                      firstEmpty >= 0
+                                        ? `${termIndex}:${firstEmpty}`
+                                        : slotKey;
+                                    const effectiveDropSlot =
+                                      draggingCourse &&
+                                      termIndex !== draggingCourse.fromTermIndex &&
+                                      firstEmpty >= 0
+                                        ? firstEmpty
+                                        : slotIndex;
                                     return (
                                       <button
                                         key={slotKey}
@@ -4001,12 +4047,13 @@ export function DegreePlannerClient({
                                         }}
                                         onDragOver={(e) => {
                                           e.preventDefault();
-                                          setDragTargetKey(slotKey);
+                                          setDragTargetKey(effectiveDragKey);
                                         }}
                                         onDragLeave={() => setDragTargetKey(null)}
                                         onDrop={(e) => {
                                           e.preventDefault();
                                           setDragTargetKey(null);
+                                          setDraggingCourse(null);
                                           const raw =
                                             e.dataTransfer.getData("text/plain");
                                           if (!raw) return;
@@ -4017,16 +4064,20 @@ export function DegreePlannerClient({
                                             ft,
                                             fs,
                                             termIndex,
-                                            slotIndex,
+                                            effectiveDropSlot,
                                           );
                                         }}
                                         className={`flex min-h-[38px] w-full items-center justify-center rounded-xl border border-dashed px-2 text-[12px] font-medium whitespace-nowrap transition-colors ${
                                           isDragOver
-                                            ? "border-sky-400 bg-sky-50 text-sky-600 dark:bg-sky-950/40"
-                                            : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
+                                            ? "border-sky-400 bg-sky-50 text-sky-600 ring-2 ring-sky-400/35 dark:bg-sky-950/40"
+                                            : isSlotOfferedHint
+                                              ? "border-emerald-400 bg-emerald-50/45 text-emerald-700 ring-1 ring-emerald-400/40 dark:border-emerald-500/80 dark:bg-emerald-950/30 dark:text-emerald-300"
+                                              : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
                                         }`}
                                       >
-                                        + Add course
+                                        {isSlotOfferedHint
+                                          ? `Offered ${term.season} · Drop here`
+                                          : "+ Add course"}
                                       </button>
                                     );
                                   }
@@ -4050,7 +4101,13 @@ export function DegreePlannerClient({
                                     catalogMap,
                                     offeringsMap,
                                     customs,
-                                    { startYear, context: offeringContext, equivMap },
+                                    {
+                                      startYear,
+                                      context: offeringContext,
+                                      equivMap,
+                                      program,
+                                      minorProgram,
+                                    },
                                   );
                                   const mismatchReason = planMismatches.get(code);
                                   const flag = mismatchReason
@@ -4107,6 +4164,14 @@ export function DegreePlannerClient({
                                           slotKey,
                                         );
                                         e.dataTransfer.effectAllowed = "move";
+                                        setDraggingCourse({
+                                          code,
+                                          fromTermIndex: termIndex,
+                                        });
+                                      }}
+                                      onDragEnd={() => {
+                                        setDraggingCourse(null);
+                                        setDragTargetKey(null);
                                       }}
                                       onDragOver={(e) => {
                                         e.preventDefault();
@@ -4116,6 +4181,7 @@ export function DegreePlannerClient({
                                       onDrop={(e) => {
                                         e.preventDefault();
                                         setDragTargetKey(null);
+                                        setDraggingCourse(null);
                                         const raw =
                                           e.dataTransfer.getData("text/plain");
                                         if (!raw) return;
@@ -4236,12 +4302,17 @@ export function DegreePlannerClient({
                                     }}
                                     onDragOver={(e) => {
                                       e.preventDefault();
-                                      setDragTargetKey(appendKey);
+                                      setDragTargetKey(
+                                        firstEmpty >= 0
+                                          ? `${termIndex}:${firstEmpty}`
+                                          : appendKey,
+                                      );
                                     }}
                                     onDragLeave={() => setDragTargetKey(null)}
                                     onDrop={(e) => {
                                       e.preventDefault();
                                       setDragTargetKey(null);
+                                      setDraggingCourse(null);
                                       const raw =
                                         e.dataTransfer.getData("text/plain");
                                       if (!raw) return;
@@ -4257,11 +4328,15 @@ export function DegreePlannerClient({
                                     }}
                                     className={`flex min-h-[36px] w-full items-center justify-center rounded-xl border border-dashed px-2 text-[12px] font-medium whitespace-nowrap transition-colors ${
                                       isAppendDragOver
-                                        ? "border-sky-400 bg-sky-50 text-sky-600 dark:bg-sky-950/40"
-                                        : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
+                                        ? "border-sky-400 bg-sky-50 text-sky-600 ring-2 ring-sky-400/35 dark:bg-sky-950/40"
+                                        : isAppendOfferedHint
+                                          ? "border-emerald-400 bg-emerald-50/45 text-emerald-700 ring-1 ring-emerald-400/40 dark:border-emerald-500/80 dark:bg-emerald-950/30 dark:text-emerald-300"
+                                          : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
                                     }`}
                                   >
-                                    + Add course
+                                    {isAppendOfferedHint
+                                      ? `Offered ${term.season} · Drop here`
+                                      : "+ Add course"}
                                   </button>
                                 )}
                               </div>
@@ -4348,6 +4423,7 @@ export function DegreePlannerClient({
           picker={picker}
           initialTransferMode={pickerTransferMode}
           program={picker.modelSource === "minor" ? minorProgram : program}
+          minorProgram={minorProgram}
           terms={terms}
           model={picker.modelSource === "minor" ? minorModel : model}
           catalogCourses={bootstrap.courses}
@@ -4370,6 +4446,7 @@ export function DegreePlannerClient({
           }
           onClearSlot={(ti, si) => requestClearSlot(ti, si)}
           onSaveCustom={handleSaveCustom}
+          onRemoveTransfer={handleRemoveTransfer}
           onToast={showToast}
           suppressEscape={Boolean(pendingRemoveCourse)}
           onSelectedTermChange={(ti) => {
@@ -4393,6 +4470,7 @@ export function DegreePlannerClient({
           equivMap={equivMap}
           customs={customs}
           model={model}
+          program={program}
           minorProgram={minorProgram}
           minorModel={minorModel}
           onClose={() => setSelectedCourse(null)}
@@ -4775,6 +4853,7 @@ function CourseDetailsModal({
   equivMap,
   customs,
   model,
+  program,
   minorProgram,
   minorModel,
   onClose,
@@ -4789,6 +4868,7 @@ function CourseDetailsModal({
   equivMap: Map<string, Set<string>>;
   customs: Map<string, CustomCourse>;
   model: RequirementModel | null;
+  program: DegreeProgramDetail | null;
   minorProgram: DegreeProgramDetail | null;
   minorModel: RequirementModel | null;
   onClose: () => void;
@@ -4807,7 +4887,7 @@ function CourseDetailsModal({
     catalogMap,
     offeringsMap,
     customs,
-    { startYear, context: offeringContext, equivMap },
+    { startYear, context: offeringContext, equivMap, program, minorProgram },
   );
   const equivalentCodes = [...(equivMap.get(selectedCourse.code) ?? [])].sort();
   const isCustom = customs.has(selectedCourse.code);
@@ -4934,6 +5014,34 @@ function CourseDetailsModal({
               </span>
             </div>
           )}
+
+          {course &&
+            !("custom" in course) &&
+            (course.corequisite_text ||
+              (course.corequisite_codes ?? []).length > 0) && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-ink-muted">Corequisites</span>
+                <span className="text-right text-ink-secondary">
+                  {course.corequisite_text ||
+                    (course.corequisite_codes ?? []).join(", ")}
+                </span>
+              </div>
+            )}
+
+          {course &&
+            !("custom" in course) &&
+            (course.credit_restriction_text ||
+              (course.credit_restriction_codes ?? []).length > 0) && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-ink-muted">
+                  Credit restrictions
+                </span>
+                <span className="text-right text-ink-secondary">
+                  {course.credit_restriction_text ||
+                    (course.credit_restriction_codes ?? []).join(", ")}
+                </span>
+              </div>
+            )}
 
           {countsToward.length > 0 && (
             <div className="flex items-start justify-between gap-4">

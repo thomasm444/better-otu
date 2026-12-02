@@ -478,26 +478,152 @@ export function completedBefore(
   return expandWithEquivalents(set, equivMap);
 }
 
+/** Courses completed before OR taken concurrently in `termIndex` (for corequisites). */
+export function completedBeforeOrDuring(
+  terms: PlannerTerm[],
+  termIndex: number,
+  equivMap?: Map<string, Set<string>>,
+  customs?: Map<string, CustomCourse>,
+): Set<string> {
+  const set = new Set<string>();
+  if (customs) {
+    for (const code of transferCodes(customs)) {
+      set.add(code);
+    }
+  }
+  const end = Math.min(termIndex, terms.length - 1);
+  for (let i = 0; i <= end; i++) {
+    for (const code of terms[i].slots) {
+      if (code) set.add(code);
+    }
+  }
+  return expandWithEquivalents(set, equivMap);
+}
+
 const HIGH_SCHOOL_CODE_RE = /^[A-Z]{3}[1-4][UMOECP]$/;
 const HIGH_SCHOOL_TEXT_RE =
   /\b(grade\s*(9|10|11|12)|high\s*school|secondary\s*school|ossd)\b/i;
+const SCRAPER_NOISE_FRAGMENT_RE =
+  /^(?:vectors|recommended|hons\.?|program|i\.e\.?|one\s+of|two\s+of|three\s+of|humanities|justice|higher|above|better|greater|more|third|fourth|fifth)$/i;
+const GRADE_ONLY_CONDITION_RE =
+  /^(?:with\s+)?(?:a\s+)?(?:minimum\s+)?(?:grade\s+of\s+)?[a-d][+-]?(?:\s+grade)?(?:\s+or\s+(?:higher|better))?$/i;
 
 function isAssumedSatisfiedCondition(text: string | null | undefined): boolean {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
   if (HIGH_SCHOOL_CODE_RE.test(trimmed.toUpperCase())) return true;
   if (HIGH_SCHOOL_TEXT_RE.test(trimmed)) return true;
-  // Scraper splits "Grade 12 Calculus and Vectors (MCV4U)" on "and" into
-  // standalone fragments such as "Vectors".
-  if (/^vectors$/i.test(trimmed)) return true;
-  if (/^recommended$/i.test(trimmed)) return true;
+  if (SCRAPER_NOISE_FRAGMENT_RE.test(trimmed)) return true;
+  if (GRADE_ONLY_CONDITION_RE.test(trimmed)) return true;
+  if (/(?:must\s+)?(?:be\s+in\s+)?clear\s+(?:academic\s+)?standing/i.test(trimmed)) {
+    return true;
+  }
   return false;
 }
+
+export type ProgramIdentity = {
+  name?: string | null;
+  degree?: string | null;
+  degree_abbrev?: string | null;
+  faculty?: string | null;
+};
 
 export type PrereqEvalContext = {
   termYear?: number;
   priorCredits?: number;
+  program?: ProgramIdentity | null;
+  minorProgram?: ProgramIdentity | null;
 };
+
+const PROGRAM_RESTRICTION_RULES: Array<{
+  pattern: RegExp;
+  matchesProgram: (haystack: string) => boolean;
+}> = [
+  {
+    pattern: /\b(?:bcom|b\.?com|commerce\s+program|bachelor\s+of\s+commerce)\b/i,
+    matchesProgram: (h) => /\b(bcom|commerce)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:bit\b|information\s+technology\s+program)\b/i,
+    matchesProgram: (h) => /\b(bit|information\s+technology)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:beng|b\.?eng|engineering\s+program)\b/i,
+    matchesProgram: (h) => /\b(beng|engineering)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:bscn|nursing\s+program)\b/i,
+    matchesProgram: (h) => /\b(bscn|nursing)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:ba\s+esdt|educational\s+studies\s+and\s+digital\s+technology)\b/i,
+    matchesProgram: (h) => /\b(esdt|educational\s+studies)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:fssh|faculty\s+of\s+social\s+science)\b/i,
+    matchesProgram: (h) => /\b(social\s+science|fssh)\b/i.test(h),
+  },
+  {
+    pattern: /\bcomputer\s+science\b/i,
+    matchesProgram: (h) => /\bcomputer\s+science\b/i.test(h),
+  },
+  {
+    pattern: /\bforensic\s+psychology\b/i,
+    matchesProgram: (h) => /\bforensic\s+psychology\b/i.test(h),
+  },
+  {
+    pattern: /\bforensic\s+science\b/i,
+    matchesProgram: (h) => /\bforensic\s+science\b/i.test(h),
+  },
+  {
+    pattern: /\bcriminology\b/i,
+    matchesProgram: (h) => /\bcriminology\b/i.test(h),
+  },
+  {
+    pattern: /\baccounting\s+(?:major|program)\b/i,
+    matchesProgram: (h) => /\baccounting\b/i.test(h),
+  },
+  {
+    pattern: /\bmarine\s+biology\b/i,
+    matchesProgram: (h) => /\bmarine\s+biology\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:biological\s+science|biology)\s+program\b/i,
+    matchesProgram: (h) => /\bbiolog/i.test(h),
+  },
+  {
+    pattern: /\bsustainability\s+studies\b/i,
+    matchesProgram: (h) => /\bsustainability\b/i.test(h),
+  },
+  {
+    pattern: /\bkinesiology\b/i,
+    matchesProgram: (h) => /\bkinesiology\b/i.test(h),
+  },
+];
+
+function programHaystack(p: ProgramIdentity | null | undefined): string {
+  if (!p) return "";
+  return [p.name, p.degree, p.degree_abbrev, p.faculty]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function checkProgramRestriction(
+  text: string,
+  ctx?: PrereqEvalContext,
+): boolean | undefined {
+  const matchedRule = PROGRAM_RESTRICTION_RULES.find((r) =>
+    r.pattern.test(text),
+  );
+  if (!matchedRule) return undefined;
+  if (!ctx?.program && !ctx?.minorProgram) return undefined;
+  const majorH = programHaystack(ctx.program);
+  const minorH = programHaystack(ctx.minorProgram);
+  return (
+    (Boolean(majorH) && matchedRule.matchesProgram(majorH)) ||
+    (Boolean(minorH) && matchedRule.matchesProgram(minorH))
+  );
+}
 
 function evalConditionText(
   text: string,
@@ -507,43 +633,88 @@ function evalConditionText(
   if (!ctx) return null;
   const low = text.toLowerCase();
 
-  // Keep co-op / registration gates as informational
-  if (/co-?op\s+program|registration\s+in/i.test(low)) {
+  // Check explicit program / faculty / degree restrictions first
+  const progMatch = checkProgramRestriction(text, ctx);
+  if (progMatch === false) return false;
+
+  // Keep co-op / instructor-permission / GPA gates informational
+  if (
+    /co-?op\s+program|permission\s+of|faculty\s+approval|dean['’]?s|cgpa|\bgpa\b|average/i.test(
+      low,
+    )
+  ) {
     return null;
   }
 
+  // Year standing & year-level checks
   if (
-    /(?:fourth|4th)[- ]year\s+standing|at\s+least\s+three\s+years/i.test(low)
+    /(?:fifth|5th)[- ]year\s+(?:standing|level)|year\s+5\s+standing/i.test(low)
+  ) {
+    if (ctx.termYear === undefined && ctx.priorCredits === undefined) return null;
+    return (ctx.termYear ?? 0) >= 5 || (ctx.priorCredits ?? 0) >= 114;
+  }
+  if (
+    /(?:fourth|4th)[- ]year\s+(?:standing|level)|year\s+4\s+standing|4\s+year\s+level|fourth\s+year\s+of|at\s+least\s+three\s+years/i.test(
+      low,
+    )
   ) {
     if (ctx.termYear === undefined && ctx.priorCredits === undefined) return null;
     return (ctx.termYear ?? 0) >= 4 || (ctx.priorCredits ?? 0) >= 84;
   }
   if (
-    /(?:third|3rd)[- ]year\s+standing|at\s+least\s+two\s+years/i.test(low)
+    /(?:third|3rd)[- ]year\s+(?:standing|level)|year\s+3\s+standing|3\s+year\s+level|third\s+year\s+of|at\s+least\s+two\s+years/i.test(
+      low,
+    )
   ) {
     if (ctx.termYear === undefined && ctx.priorCredits === undefined) return null;
     return (ctx.termYear ?? 0) >= 3 || (ctx.priorCredits ?? 0) >= 54;
   }
   if (
-    /(?:second|2nd)[- ]year\s+standing|at\s+least\s+one\s+year/i.test(low)
+    /(?:second|2nd)[- ]year\s+(?:standing|level)|year\s+2\s+standing|2\s+year\s+level|second\s+year\s+of|at\s+least\s+one\s+year/i.test(
+      low,
+    )
   ) {
     if (ctx.termYear === undefined && ctx.priorCredits === undefined) return null;
     return (ctx.termYear ?? 0) >= 2 || (ctx.priorCredits ?? 0) >= 24;
   }
 
+  // Credit hour thresholds (both "completed 60 credit hours" and bare "60 credit hours")
   const crMatch = low.match(
-    /(?:completed?|completion\s+of)\s+(?:at\s+least\s+|a\s+minimum\s+of\s+)?(\d+)\s+credit\s+hours?/i,
+    /(?:(?:completed?|completion\s+of)\s+(?:at\s+least\s+|a\s+minimum\s+of\s+)?)?(\d+)\s+credit(?:\s+hours?|s)\b/i,
   );
-  if (crMatch && ctx.priorCredits !== undefined) {
-    return ctx.priorCredits >= Number(crMatch[1]);
+  if (crMatch) {
+    const needed = Number(crMatch[1]);
+    if (ctx.priorCredits !== undefined) return ctx.priorCredits >= needed;
+    if (ctx.termYear !== undefined) return (ctx.termYear - 1) * 30 >= needed;
   }
 
-  // Assume clear academic standing
-  if (/(?:be\s+in\s+)?clear\s+(?:academic\s+)?standing/i.test(low)) {
-    return true;
-  }
+  if (progMatch === true) return true;
 
   return null;
+}
+
+function hasCourseNode(node: PrereqAstNode | null | undefined): boolean {
+  if (!node) return false;
+  if (node.type === "course") return true;
+  if (node.type === "and" || node.type === "or") {
+    return node.items.some(hasCourseNode);
+  }
+  return false;
+}
+
+function startsWithComparativeFragment(
+  node: PrereqAstNode | null | undefined,
+): boolean {
+  if (!node) return false;
+  if (node.type === "condition") {
+    return /^(?:or\s+)?(?:higher|above|better|greater|more)\b/i.test(
+      (node.text ?? "").trim(),
+    );
+  }
+  if (node.type === "and" && node.items.length > 0) {
+    return startsWithComparativeFragment(node.items[0]);
+  }
+  return false;
 }
 
 export function evalPrereq(
@@ -564,6 +735,24 @@ export function evalPrereq(
     return unknown ? null : true;
   }
   if (node.type === "or") {
+    // Handle scraper-split phrases like "BIOL 2030U and ... and third-year level or higher"
+    // where "or higher" was mistakenly split into an alternative OR branch without courses.
+    const hasCourseBranch = node.items.some(hasCourseNode);
+    const hasSplitComparative =
+      hasCourseBranch &&
+      node.items.some(
+        (item) => !hasCourseNode(item) && startsWithComparativeFragment(item),
+      );
+    if (hasSplitComparative) {
+      let unknown = false;
+      for (const item of node.items) {
+        const res = evalPrereq(item, completed, ctx);
+        if (res === false) return false;
+        if (res === null) unknown = true;
+      }
+      return unknown ? null : true;
+    }
+
     let unknown = false;
     for (const item of node.items) {
       const res = evalPrereq(item, completed, ctx);
@@ -586,6 +775,8 @@ export function prereqFlag(
     startYear?: number;
     context?: OfferingContext;
     equivMap?: Map<string, Set<string>>;
+    program?: ProgramIdentity | null;
+    minorProgram?: ProgramIdentity | null;
   },
 ): PrereqFlag | null {
   const term = terms[termIndex];
@@ -621,9 +812,6 @@ export function prereqFlag(
   const course = courseOf(code, catalogMap, customs);
   if (!course || "custom" in course) return null;
 
-  const ast = course.prerequisite_ast;
-  if (!ast) return null;
-
   const completed = completedBefore(terms, termIndex, options?.equivMap, customs);
   let priorCredits = 0;
   for (const c of customs.values()) {
@@ -634,12 +822,85 @@ export function prereqFlag(
       if (slotCode) priorCredits += creditsOf(slotCode, catalogMap, customs);
     }
   }
-  const result = evalPrereq(ast, completed, {
+  const evalCtx: PrereqEvalContext = {
     termYear: term?.year,
     priorCredits,
-  });
-  if (result === true) return null;
-  if (result === null) {
+    program: options?.program,
+    minorProgram: options?.minorProgram,
+  };
+
+  let hasUnknown = false;
+
+  // 1. Prerequisites (must be completed in an earlier term)
+  if (course.prerequisite_ast) {
+    const prereqRes = evalPrereq(course.prerequisite_ast, completed, evalCtx);
+    if (prereqRes === false) {
+      const missing = (course.prerequisite_codes ?? []).filter(
+        (dep) => !completed.has(dep),
+      );
+      const rawText = (course.prerequisite_text ?? "").trim();
+      const shortText =
+        rawText.length > 90 ? `${rawText.slice(0, 87)}…` : rawText;
+      return {
+        kind: "prereq",
+        cls: "bad",
+        icon: "⚠",
+        title: missing.length
+          ? `Needs ${missing.join(" / ")} from an earlier term`
+          : shortText
+            ? `Requires ${shortText}`
+            : "Prerequisite not met",
+      };
+    }
+    if (prereqRes === null) hasUnknown = true;
+  }
+
+  // 2. Corequisites (may be completed earlier OR taken in the same term)
+  if (course.corequisite_ast) {
+    const completedOrCurrent = completedBeforeOrDuring(
+      terms,
+      termIndex,
+      options?.equivMap,
+      customs,
+    );
+    const coreqRes = evalPrereq(
+      course.corequisite_ast,
+      completedOrCurrent,
+      evalCtx,
+    );
+    if (coreqRes === false) {
+      const missingCoreqs = (course.corequisite_codes ?? []).filter(
+        (dep) => !completedOrCurrent.has(dep),
+      );
+      return {
+        kind: "prereq",
+        cls: "bad",
+        icon: "⚠",
+        title: missingCoreqs.length
+          ? `Needs corequisite ${missingCoreqs.join(" / ")} (same or earlier term)`
+          : "Corequisite not met",
+      };
+    }
+    if (coreqRes === null) hasUnknown = true;
+  }
+
+  // 3. Credit restrictions (cannot earn credit for both courses)
+  if ((course.credit_restriction_codes ?? []).length > 0) {
+    const allEarned = earnedCodes(terms, customs);
+    const conflicts = (course.credit_restriction_codes ?? []).filter(
+      (rc) => rc !== code && Boolean(findEquivalentInSet(rc, allEarned, options?.equivMap)),
+    );
+    if (conflicts.length > 0) {
+      return {
+        kind: "prereq",
+        cls: "bad",
+        icon: "⚠",
+        title: `Credit restriction with ${conflicts.join(" / ")}`,
+      };
+    }
+  }
+
+  if (hasUnknown) {
     return {
       cls: "unknown",
       icon: "i",
@@ -647,17 +908,7 @@ export function prereqFlag(
     };
   }
 
-  const missing = (course.prerequisite_codes ?? []).filter(
-    (dep) => !completed.has(dep),
-  );
-  return {
-    kind: "prereq",
-    cls: "bad",
-    icon: "⚠",
-    title: missing.length
-      ? `Needs ${missing.join(" / ")} from an earlier term`
-      : "Prerequisite not met by an earlier term",
-  };
+  return null;
 }
 
 function firstCode(node: ProgramItemNode | undefined): string | null {
@@ -796,12 +1047,7 @@ function distributeYear(
           offeredIn(code, term.season, offeringsMap, customs, {
             calendarYear: calYear,
             context,
-          }) ||
-          (code === "CSCI 1050U" &&
-            offeredIn("CSCI 2050U", term.season, offeringsMap, customs, {
-              calendarYear: calYear,
-              context,
-            }));
+          });
         if (!isOfferedTerm) {
           return;
         }
@@ -1693,6 +1939,8 @@ export function collectWarnings(
     context?: OfferingContext;
     planMismatches?: Map<string, string>;
     equivMap?: Map<string, Set<string>>;
+    program?: ProgramIdentity | null;
+    minorProgram?: ProgramIdentity | null;
   },
 ): PlannerWarning[] {
   const out: PlannerWarning[] = [];
@@ -1701,6 +1949,8 @@ export function collectWarnings(
   const context = options?.context;
   const planMismatches = options?.planMismatches;
   const equivMap = options?.equivMap;
+  const program = options?.program;
+  const minorProgram = options?.minorProgram;
 
   terms.forEach((term, termIndex) => {
     const calYear = termCalendarYear(startYear, term.year, term.season);
@@ -1756,22 +2006,13 @@ export function collectWarnings(
         catalogMap,
         offeringsMap,
         customs,
-        { startYear, context, equivMap },
+        { startYear, context, equivMap, program, minorProgram },
       );
       if (flag?.kind === "prereq") {
-        const course = courseOf(code, catalogMap, customs);
-        const deps =
-          course && !("custom" in course) ? course.prerequisite_codes : [];
-        const missingDeps = deps.filter(
-          (d) => !findEquivalentInSet(d, placed, equivMap),
-        );
-        const needs = missingDeps.length
-          ? `${missingDeps.join(" / ")} first`
-          : "an earlier-term prerequisite";
         out.push({
           id: `prereq-${termIndex}-${slotIdx}`,
           code,
-          text: `${code} in Year ${term.year} ${term.season} needs ${needs}.`,
+          text: `${code} in Year ${term.year} ${term.season}: ${flag.title}.`,
         });
       }
     });
@@ -1843,6 +2084,10 @@ export type CourseRecommendation = {
   featured: boolean;
   /** Optional grouping key used to keep featured recommendations balanced. */
   groupKey?: string;
+  /** For "choose" ("One of") courses, identifies which choice group they belong to. */
+  chooseGroupId?: string;
+  /** Stable index of the choice group for color/order grouping. */
+  chooseGroupIndex?: number;
 };
 
 export type ProgramCourseHints = {
@@ -2003,7 +2248,10 @@ export function createCourseRecommender(params: {
     studyYearIdx >= 0
       ? Math.min(4, studyYearIdx + 1)
       : Math.max(1, Math.min(4, term?.year ?? 1));
+  const isSummer = Boolean(term?.summer) || term?.season === "Summer";
+  const nextStudyYear = isSummer ? Math.min(4, studyYear + 1) : studyYear;
   const targetLevel = studyYear * 1000;
+  const nextTargetLevel = nextStudyYear * 1000;
 
   if (!model) {
     return {
@@ -2015,6 +2263,15 @@ export function createCourseRecommender(params: {
 
   const placed = earnedCodes(terms, customs);
   const hints = extractProgramCourseHints(program, catalogMap);
+  const degreeRulesEval = program
+    ? evaluateDegreeRules(program, placed, catalogMap, customs)
+    : null;
+  const max1000Credits = degreeRulesEval?.rules.maxFirstYearCredits ?? null;
+  const used1000Credits = degreeRulesEval?.firstYearCredits ?? 0;
+  const canTakeMore1000Level = (course: CatalogCourse) =>
+    course.level !== 1000 ||
+    max1000Credits === null ||
+    used1000Credits + (Number(course.credit_hours) || 3) <= max1000Credits;
 
   const planSubjects = new Set<string>();
   for (const r of model.required) {
@@ -2061,7 +2318,7 @@ export function createCourseRecommender(params: {
   // 2. Unsatisfied choose groups ("One of: 0/1", etc.)
   const unsatisfiedChoose = new Map<
     string,
-    { intendedYear: number; groupIndex: number }
+    { intendedYear: number; groupIndex: number; groupId: string }
   >();
   const unsatisfiedChooseElectives: Array<{
     label: string;
@@ -2077,6 +2334,7 @@ export function createCourseRecommender(params: {
         unsatisfiedChoose.set(opt, {
           intendedYear: inferCourseYear(opt, hints.courseYear, catalogMap),
           groupIndex,
+          groupId: group.id,
         });
       }
     }
@@ -2102,7 +2360,14 @@ export function createCourseRecommender(params: {
     match: ElectiveMatch;
     specificity: number;
   }> = [];
+  const allSpecificBuckets: Array<{
+    key: string;
+    label: string;
+    match: ElectiveMatch;
+    specificity: number;
+  }> = [];
   const seenBucketKeys = new Set<string>();
+  const seenAllBucketKeys = new Set<string>();
   let hasUnsatisfiedAnyElective = false;
 
   const inspectBucket = (
@@ -2110,6 +2375,15 @@ export function createCourseRecommender(params: {
     assignedCodes: string[],
     earnedCredits: number,
   ) => {
+    if (!isGenericAnyMatch(bucket.match) && !seenAllBucketKeys.has(bucket.key)) {
+      seenAllBucketKeys.add(bucket.key);
+      allSpecificBuckets.push({
+        key: bucket.key,
+        label: bucket.label,
+        match: bucket.match,
+        specificity: bucketSpecificityScore(bucket),
+      });
+    }
     for (const sub of bucket.subs) {
       let subCredits = 0;
       for (const code of assignedCodes) {
@@ -2156,10 +2430,15 @@ export function createCourseRecommender(params: {
   }
 
   unsatisfiedSpecificBuckets.sort((a, b) => b.specificity - a.specificity);
+  allSpecificBuckets.sort((a, b) => b.specificity - a.specificity);
 
-  const yearSpecificMatches = (
-    hints.yearElectiveMatches.get(studyYear) ?? []
-  )
+  const rawYearMatches = [
+    ...(hints.yearElectiveMatches.get(studyYear) ?? []),
+    ...(isSummer && nextStudyYear !== studyYear
+      ? (hints.yearElectiveMatches.get(nextStudyYear) ?? [])
+      : []),
+  ];
+  const yearSpecificMatches = rawYearMatches
     .filter((m) => {
       const hasMatchingBucket = unsatisfiedSpecificBuckets.some(
         (b) => JSON.stringify(b.match) === JSON.stringify(m),
@@ -2181,8 +2460,21 @@ export function createCourseRecommender(params: {
     if (placed.has(course.code)) return null;
 
     const courseLevel = course.level || 0;
-    const levelGap = Math.abs(courseLevel - targetLevel);
-    const isTargetLevel = courseLevel === targetLevel;
+    const levelGap = isSummer
+      ? Math.min(
+          Math.abs(courseLevel - targetLevel),
+          Math.abs(courseLevel - nextTargetLevel),
+        )
+      : Math.abs(courseLevel - targetLevel);
+    const isExactYearLevel = courseLevel === targetLevel;
+    const isSummerNextLevel =
+      isSummer && nextTargetLevel !== targetLevel && courseLevel === nextTargetLevel;
+    const isTargetLevel = isExactYearLevel || isSummerNextLevel;
+    const is1000EligibleElective =
+      courseLevel === 1000 && canTakeMore1000Level(course);
+    const is1000OverCap = courseLevel === 1000 && !canTakeMore1000Level(course);
+    const isElectiveFeaturedLevel =
+      !is1000OverCap && (isTargetLevel || is1000EligibleElective);
     const isEasy = RECOMMENDED_EASY_ELECTIVE_CODES.has(course.code);
     const poolInfo = hints.poolCourses.get(course.code);
 
@@ -2190,11 +2482,11 @@ export function createCourseRecommender(params: {
     if (activeBucket) {
       if (poolInfo) {
         return {
-          tier: isTargetLevel ? 10 : 20,
+          tier: isTargetLevel ? 10 : is1000EligibleElective ? 15 : 22,
           subRank: levelGap,
           label: poolInfo.label,
           kind: "pool",
-          featured: true,
+          featured: !is1000OverCap,
           groupKey: `pool:${poolInfo.label}`,
         };
       }
@@ -2203,17 +2495,17 @@ export function createCourseRecommender(params: {
       );
       if (matchedSub) {
         return {
-          tier: isTargetLevel ? 25 : 35,
+          tier: isTargetLevel ? 25 : is1000EligibleElective ? 28 : 35,
           subRank: levelGap,
           label: `${matchedSub.label} elective`,
           kind: "bucket",
-          featured: isTargetLevel,
+          featured: isElectiveFeaturedLevel,
           groupKey: `sub:${matchedSub.key}`,
         };
       }
-      if (isEasy) {
+      if (isEasy && !is1000OverCap) {
         return {
-          tier: isTargetLevel ? 30 : 40,
+          tier: isTargetLevel ? 30 : is1000EligibleElective ? 34 : 42,
           subRank: levelGap,
           label: "Easy elective",
           kind: "easy",
@@ -2230,6 +2522,16 @@ export function createCourseRecommender(params: {
       if (reqYear === studyYear) {
         return {
           tier: 10,
+          subRank: 0,
+          label: `Required · Year ${reqYear}`,
+          kind: "required",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      if (isSummer && reqYear === nextStudyYear) {
+        return {
+          tier: 14,
           subRank: 0,
           label: `Required · Year ${reqYear}`,
           kind: "required",
@@ -2267,6 +2569,20 @@ export function createCourseRecommender(params: {
           kind: "choose",
           featured: true,
           groupKey: "plan",
+          chooseGroupId: chooseInfo.groupId,
+          chooseGroupIndex: chooseInfo.groupIndex,
+        };
+      }
+      if (isSummer && chooseInfo.intendedYear === nextStudyYear) {
+        return {
+          tier: 22,
+          subRank: chooseInfo.groupIndex,
+          label: `One of · Year ${chooseInfo.intendedYear}`,
+          kind: "choose",
+          featured: true,
+          groupKey: "plan",
+          chooseGroupId: chooseInfo.groupId,
+          chooseGroupIndex: chooseInfo.groupIndex,
         };
       }
       if (chooseInfo.intendedYear < studyYear) {
@@ -2277,6 +2593,8 @@ export function createCourseRecommender(params: {
           kind: "choose",
           featured: true,
           groupKey: "plan",
+          chooseGroupId: chooseInfo.groupId,
+          chooseGroupIndex: chooseInfo.groupIndex,
         };
       }
       return {
@@ -2285,6 +2603,8 @@ export function createCourseRecommender(params: {
         label: `One of · Year ${chooseInfo.intendedYear}`,
         kind: "choose",
         featured: false,
+        chooseGroupId: chooseInfo.groupId,
+        chooseGroupIndex: chooseInfo.groupIndex,
       };
     }
 
@@ -2295,20 +2615,23 @@ export function createCourseRecommender(params: {
     const matchedBucket = unsatisfiedSpecificBuckets.find((b) =>
       matchesBucket(course, b.match),
     );
+    const anyMatchedSpecificBucket =
+      matchedBucket ??
+      allSpecificBuckets.find((b) => matchesBucket(course, b.match));
 
     if (poolInfo) {
       if (matchedSub) {
-        if (isTargetLevel) {
+        if (isElectiveFeaturedLevel) {
           return {
-            tier: 30,
-            subRank: 0,
+            tier: isTargetLevel ? 30 : 32,
+            subRank: isExactYearLevel ? 0 : 1,
             label: poolInfo.label,
             kind: "pool",
             featured: true,
             groupKey: `pool:${poolInfo.label}`,
           };
         }
-        if (levelGap <= 1000) {
+        if (!is1000OverCap && levelGap <= 1000) {
           return {
             tier: 38,
             subRank: levelGap,
@@ -2327,37 +2650,35 @@ export function createCourseRecommender(params: {
         };
       }
       if (matchedBucket || hasUnsatisfiedAnyElective) {
-        if (isTargetLevel) {
+        if (isElectiveFeaturedLevel) {
           return {
-            tier: 36,
-            subRank: 0,
+            tier: isTargetLevel ? 36 : 38,
+            subRank: isExactYearLevel ? 0 : 1,
             label: poolInfo.label,
             kind: "pool",
             featured: true,
             groupKey: `pool:${poolInfo.label}`,
           };
         }
-        if (levelGap <= 1000) {
-          return {
-            tier: 48,
-            subRank: levelGap,
-            label: poolInfo.label,
-            kind: "pool",
-            featured: false,
-          };
-        }
+        return {
+          tier: 50,
+          subRank: levelGap,
+          label: poolInfo.label,
+          kind: "pool",
+          featured: false,
+        };
       }
     }
 
     // 4. Year-specific elective match (e.g. Year 3 CSCI 3000+, Year 4 CSCI 4000+)
-    if (isTargetLevel && yearSpecificMatches.length > 0) {
+    if (isTargetLevel && !is1000OverCap && yearSpecificMatches.length > 0) {
       const yearMatch = yearSpecificMatches.find((m) =>
         matchesBucket(course, m),
       );
       if (yearMatch) {
         return {
           tier: 34,
-          subRank: 0,
+          subRank: isExactYearLevel ? 0 : 1,
           label: yearMatch.label || "Program elective",
           kind: "bucket",
           featured: true,
@@ -2366,49 +2687,84 @@ export function createCourseRecommender(params: {
       }
     }
 
-    // 5. Unsatisfied sub-requirement match at target level (non-pool)
-    if (matchedSub && isTargetLevel) {
+    // 5. Unsatisfied sub-requirement match (non-pool)
+    if (matchedSub) {
+      if (isElectiveFeaturedLevel) {
+        return {
+          tier: isTargetLevel ? 40 : 42,
+          subRank: isEasy ? 0 : 1,
+          label: `${matchedSub.label} elective`,
+          kind: "bucket",
+          featured: true,
+          groupKey: `sub:${matchedSub.key}`,
+        };
+      }
       return {
-        tier: 40,
-        subRank: isEasy ? 0 : 1,
+        tier: 54,
+        subRank: levelGap,
         label: `${matchedSub.label} elective`,
         kind: "bucket",
-        featured: true,
-        groupKey: `sub:${matchedSub.key}`,
+        featured: false,
       };
     }
 
     // 6. Unsatisfied specific elective bucket (e.g. Non-CSCI Science, outside Science)
-    if (matchedBucket && isTargetLevel) {
+    if (matchedBucket) {
       const isPlanSubject = planSubjects.has(course.subject);
       const specPenalty = (100 - Math.min(99, matchedBucket.specificity)) * 10;
       const affinityBonus = isEasy ? 0 : isPlanSubject ? 2 : 5;
+      if (isElectiveFeaturedLevel) {
+        return {
+          tier: isTargetLevel ? 45 : 47,
+          subRank: specPenalty + affinityBonus,
+          label: isEasy
+            ? `${matchedBucket.label} · Easy`
+            : matchedBucket.label,
+          kind: isEasy ? "easy" : "bucket",
+          featured: true,
+          groupKey: `bucket:${matchedBucket.key}`,
+        };
+      }
       return {
-        tier: 45,
+        tier: 56,
         subRank: specPenalty + affinityBonus,
-        label: isEasy ? `${matchedBucket.label} · Easy` : matchedBucket.label,
-        kind: isEasy ? "easy" : "bucket",
-        featured: true,
-        groupKey: `bucket:${matchedBucket.key}`,
+        label:
+          isEasy && !is1000OverCap
+            ? `${matchedBucket.label} · Easy`
+            : matchedBucket.label,
+        kind: isEasy && !is1000OverCap ? "easy" : "bucket",
+        featured: false,
       };
     }
 
     // 7. Curated easy elective when electives are still needed
-    if (isEasy && needsAnyElective) {
+    if (isEasy && needsAnyElective && !is1000OverCap) {
       const eligibleForBucket =
-        hasUnsatisfiedAnyElective || Boolean(matchedBucket) || Boolean(matchedSub);
+        hasUnsatisfiedAnyElective ||
+        Boolean(matchedBucket) ||
+        Boolean(matchedSub);
       if (eligibleForBucket) {
         return {
-          tier: courseLevel <= targetLevel ? 55 : 60,
+          tier: courseLevel <= Math.max(targetLevel, nextTargetLevel) ? 55 : 60,
           subRank: levelGap,
-          label: matchedBucket
-            ? `${matchedBucket.label} · Easy`
-            : "Easy elective",
+          label: "Easy elective",
           kind: "easy",
-          featured: courseLevel <= targetLevel,
+          featured: courseLevel <= Math.max(targetLevel, nextTargetLevel),
           groupKey: "easy",
         };
       }
+    }
+
+    // 8. Even if a specific bucket is already satisfied, still label courses
+    //    that belong to it (e.g. Non-CSCI Science) so search results stay clear.
+    if (anyMatchedSpecificBucket) {
+      return {
+        tier: 72,
+        subRank: 100 - Math.min(99, anyMatchedSpecificBucket.specificity),
+        label: anyMatchedSpecificBucket.label,
+        kind: "bucket",
+        featured: false,
+      };
     }
 
     return null;

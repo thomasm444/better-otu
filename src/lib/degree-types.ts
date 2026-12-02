@@ -32,6 +32,11 @@ export type CatalogCourse = {
   prerequisite_codes: string[];
   prerequisite_text: string | null;
   prerequisite_ast: PrereqAstNode | null;
+  corequisite_codes?: string[];
+  corequisite_text?: string | null;
+  corequisite_ast?: PrereqAstNode | null;
+  credit_restriction_codes?: string[];
+  credit_restriction_text?: string | null;
   formerly_codes?: string[];
   calendar_url: string | null;
 };

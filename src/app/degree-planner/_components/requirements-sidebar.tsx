@@ -616,7 +616,14 @@ export function RequirementsSidebar({
     catalogMap,
     offeringsMap,
     customs,
-    { startYear, context: offeringContext, planMismatches, equivMap },
+    {
+      startYear,
+      context: offeringContext,
+      planMismatches,
+      equivMap,
+      program,
+      minorProgram,
+    },
   );
 
   const subheader = [program.name, program.credential, program.degree_abbrev]
