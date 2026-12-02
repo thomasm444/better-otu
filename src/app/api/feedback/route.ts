@@ -1,5 +1,13 @@
 import { NextResponse } from "next/server";
 
+import {
+  FEEDBACK_ATTACHMENTS_BUCKET,
+  isAllowedAttachmentMimeType,
+  isValidAttachmentPath,
+  MAX_FEEDBACK_ATTACHMENT_BYTES,
+  MAX_FEEDBACK_ATTACHMENTS,
+  sanitizeAttachmentName,
+} from "@/lib/feedback";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
@@ -20,6 +28,13 @@ const ALLOWED_AREAS = new Set([
   "Other",
 ]);
 
+interface FeedbackAttachmentPayload {
+  path?: unknown;
+  name?: unknown;
+  mimeType?: unknown;
+  sizeBytes?: unknown;
+}
+
 interface FeedbackPayload {
   type?: unknown;
   title?: unknown;
@@ -27,6 +42,7 @@ interface FeedbackPayload {
   pageArea?: unknown;
   includeEmail?: unknown;
   contactEmail?: unknown;
+  attachments?: unknown;
 }
 
 function jsonResponse(body: unknown, status = 200) {
@@ -107,6 +123,67 @@ export async function POST(request: Request) {
     contactEmail = rawEmail;
   }
 
+  let attachments: Array<{
+    path: string;
+    name: string;
+    mime_type: string;
+    size_bytes: number;
+  }> = [];
+
+  if (body.attachments !== undefined && body.attachments !== null) {
+    if (!Array.isArray(body.attachments)) {
+      return jsonResponse({ error: "Invalid attachments payload." }, 400);
+    }
+    if (body.attachments.length > MAX_FEEDBACK_ATTACHMENTS) {
+      return jsonResponse(
+        {
+          error:
+            MAX_FEEDBACK_ATTACHMENTS === 1
+              ? "Maximum of 1 screenshot allowed."
+              : `Maximum of ${MAX_FEEDBACK_ATTACHMENTS} screenshots allowed.`,
+        },
+        400,
+      );
+    }
+
+    const seenPaths = new Set<string>();
+    const parsed: typeof attachments = [];
+    for (const raw of body.attachments as FeedbackAttachmentPayload[]) {
+      if (!raw || typeof raw !== "object") {
+        return jsonResponse({ error: "Invalid attachment entry." }, 400);
+      }
+      const path = typeof raw.path === "string" ? raw.path.trim() : "";
+      const mimeType =
+        typeof raw.mimeType === "string" ? raw.mimeType.trim() : "";
+      const sizeBytes = raw.sizeBytes;
+      const rawName = typeof raw.name === "string" ? raw.name : "screenshot";
+
+      if (
+        !isValidAttachmentPath(path, type) ||
+        seenPaths.has(path) ||
+        !isAllowedAttachmentMimeType(mimeType) ||
+        typeof sizeBytes !== "number" ||
+        !Number.isInteger(sizeBytes) ||
+        sizeBytes < 1 ||
+        sizeBytes > MAX_FEEDBACK_ATTACHMENT_BYTES
+      ) {
+        return jsonResponse(
+          { error: "Invalid screenshot attachment metadata." },
+          400,
+        );
+      }
+
+      seenPaths.add(path);
+      parsed.push({
+        path,
+        name: sanitizeAttachmentName(rawName),
+        mime_type: mimeType,
+        size_bytes: sizeBytes,
+      });
+    }
+    attachments = parsed;
+  }
+
   const tableName = type === "bug" ? "bug_reports" : "feature_suggestions";
   const admin = createAdminClient();
 
@@ -118,12 +195,19 @@ export async function POST(request: Request) {
       page_area: pageArea,
       contact_email: contactEmail,
       is_anonymous: contactEmail === null,
+      attachments,
     })
     .select("id")
     .single();
 
   if (insertError) {
     console.error(`Failed to insert into ${tableName}:`, insertError);
+    if (attachments.length > 0) {
+      await admin.storage
+        .from(FEEDBACK_ATTACHMENTS_BUCKET)
+        .remove(attachments.map((item) => item.path))
+        .catch(() => {});
+    }
     return jsonResponse(
       { error: "Failed to submit feedback. Please try again later." },
       500,
@@ -136,6 +220,7 @@ export async function POST(request: Request) {
       id: data?.id ?? null,
       type,
       anonymous: contactEmail === null,
+      attachmentCount: attachments.length,
     },
     201,
   );
