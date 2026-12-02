@@ -82,16 +82,6 @@ export function AuthButton({
     setErrorMessage(null);
     setSubmitting(true);
     try {
-      if (process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID?.trim()) {
-        const current = `${window.location.pathname}${window.location.search}`;
-        const loginUrl =
-          current && current !== "/" && current !== "/login"
-            ? `/login?next=${encodeURIComponent(current)}`
-            : "/login";
-        router.push(loginUrl);
-        setSubmitting(false);
-        return;
-      }
       await signInWithOntarioTechGoogle();
     } catch (err) {
       setErrorMessage(

@@ -19,7 +19,6 @@ const CSP_SHARED_DIRECTIVES = [
   "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.github.com",
   "font-src 'self' data:",
   "style-src 'self' 'unsafe-inline'",
-  "frame-src https://accounts.google.com",
   ...(process.env.NODE_ENV === "production"
     ? ["upgrade-insecure-requests"]
     : []),
@@ -34,7 +33,7 @@ const CSP_ENFORCED = CSP_SHARED_DIRECTIVES.join("; ");
 // violations remain visible while evaluating nonce support.
 const CSP_REPORT_ONLY = [
   "default-src 'self'",
-  "script-src 'self' https://accounts.google.com https://www.gstatic.com",
+  "script-src 'self'",
   ...CSP_SHARED_DIRECTIVES,
 ].join("; ");
 
