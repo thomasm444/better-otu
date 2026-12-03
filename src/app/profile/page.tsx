@@ -15,6 +15,13 @@ export const metadata: Metadata = {
   title: "Profile | Better OTU",
   description:
     "View and update your Ontario Tech year of study, degree program, and minor.",
+  alternates: {
+    canonical: "/profile",
+  },
+  robots: {
+    index: false,
+    follow: false,
+  },
 };
 
 export default function ProfilePage() {

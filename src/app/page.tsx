@@ -10,6 +10,9 @@ export const metadata = {
   title: "Better OTU | Ontario Tech University Student Portal",
   description:
     "Interactive campus room availability, course timetables, and degree planning built for Ontario Tech University students.",
+  alternates: {
+    canonical: "/",
+  },
 };
 
 function formatLastUpdated(iso: string): string {

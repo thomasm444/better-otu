@@ -254,6 +254,7 @@ export function PortalDashboard({
   const [shortcutUrl, setShortcutUrl] = useState("");
   const [googleShortcuts, setGoogleShortcuts] = useState<GoogleShortcutsState>(EMPTY_GOOGLE_STATE);
   const [isGoogleModalOpen, setIsGoogleModalOpen] = useState(false);
+  const [mobileCtaDismissed, setMobileCtaDismissed] = useState(false);
 
   // Load saved Home view, custom shortcuts, and Google shortcuts from localStorage
   useEffect(() => {
@@ -762,6 +763,22 @@ export function PortalDashboard({
                 ) : null}
               </div>
             </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-2">
+              <Link
+                href="/degree-planner"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-3.5 py-2 text-xs font-semibold text-brand-fg shadow-[var(--shadow-xs)] transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
+              >
+                <span>Plan your degree</span>
+                <span aria-hidden="true">&rarr;</span>
+              </Link>
+              <Link
+                href="/course-schedules"
+                className="inline-flex items-center rounded-xl border border-line bg-surface px-3 py-2 text-xs font-medium text-ink-secondary shadow-[var(--shadow-xs)] transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
+              >
+                Build schedule
+              </Link>
+            </div>
           </header>
 
           {effectiveHomeView === "stacked" ? (
@@ -871,6 +888,33 @@ export function PortalDashboard({
           onSave={handleSaveGoogleShortcuts}
           onClose={() => setIsGoogleModalOpen(false)}
         />
+      )}
+
+      {/* Mobile Sticky Primary CTA */}
+      {!mobileCtaDismissed && (
+        <div className="fixed inset-x-3 bottom-[calc(var(--site-footer-height,2.5rem)+0.5rem)] z-30 flex items-center gap-2 rounded-2xl border border-line bg-surface/95 p-2 shadow-[var(--shadow-lg)] backdrop-blur-md sm:hidden">
+          <Link
+            href="/degree-planner"
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-brand px-3 py-2 text-xs font-semibold text-brand-fg transition-opacity hover:opacity-90"
+          >
+            <span>Plan your degree</span>
+            <span aria-hidden="true">&rarr;</span>
+          </Link>
+          <Link
+            href="/course-schedules"
+            className="inline-flex items-center justify-center rounded-xl border border-line bg-surface px-3 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
+          >
+            Schedules
+          </Link>
+          <button
+            type="button"
+            onClick={() => setMobileCtaDismissed(true)}
+            aria-label="Dismiss quick actions"
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-sm text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink"
+          >
+            &times;
+          </button>
+        </div>
       )}
     </main>
   );

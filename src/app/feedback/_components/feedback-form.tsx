@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import { useAuth } from "@/components/auth-provider";
@@ -49,6 +50,7 @@ interface FeedbackUsageState {
 }
 
 export function FeedbackForm() {
+  const router = useRouter();
   const { user } = useAuth();
   const [type, setType] = useState<FeedbackType>("feature");
   const [pageArea, setPageArea] = useState<string>("General");
@@ -66,11 +68,6 @@ export function FeedbackForm() {
     "idle" | "uploading" | "submitting"
   >("idle");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [submittedState, setSubmittedState] = useState<{
-    type: FeedbackType;
-    anonymous: boolean;
-    attachmentCount: number;
-  } | null>(null);
 
   const submitting = submitPhase !== "idle";
   const effectiveLimit = usage?.limit ?? MAX_OPEN_FEEDBACK_SUBMISSIONS;
@@ -344,13 +341,9 @@ export function FeedbackForm() {
         URL.revokeObjectURL(item.previewUrl);
       }
       setAttachments([]);
-      setSubmittedState({
-        type,
-        anonymous: payload.anonymous ?? !includeEmail,
-        attachmentCount: payload.attachmentCount ?? uploadedAttachments.length,
-      });
       setTitle("");
       setDescription("");
+      router.push("/feedback/thank-you");
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : "Failed to submit feedback.",
@@ -358,63 +351,6 @@ export function FeedbackForm() {
     } finally {
       setSubmitPhase("idle");
     }
-  }
-
-  if (submittedState) {
-    return (
-      <div className="space-y-6">
-        <div
-          role="status"
-          className="rounded-xl border border-positive-line bg-positive-soft p-5"
-        >
-          <p className="text-sm font-semibold text-positive">
-            {submittedState.type === "bug"
-              ? "Bug report submitted"
-              : "Feature suggestion submitted"}
-          </p>
-          <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
-            Thank you for helping improve Better OTU. Your feedback
-            {submittedState.attachmentCount > 0
-              ? " and screenshot were"
-              : " was"}{" "}
-            saved{" "}
-            {submittedState.anonymous
-              ? "anonymously."
-              : "with your contact email in case we need to follow up."}
-          </p>
-          {usage && (
-            <p className="mt-2 text-xs font-medium text-ink-muted tabular-nums">
-              {usage.used} of {usage.limit} open submissions used
-              {limitReached
-                ? " — limit reached until an existing submission is resolved."
-                : "."}
-            </p>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3 border-t border-line-subtle pt-5">
-          {!limitReached && (
-            <button
-              type="button"
-              onClick={() => {
-                setSubmittedState(null);
-                setErrorMessage(null);
-              }}
-              className="inline-flex cursor-pointer items-center rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
-            >
-              Submit another
-            </button>
-          )}
-          <Link
-            href="/"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-4 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
-          >
-            <span aria-hidden="true">&larr;</span>
-            <span>Back to Home</span>
-          </Link>
-        </div>
-      </div>
-    );
   }
 
   const canAttachMore = attachments.length < MAX_FEEDBACK_ATTACHMENTS;

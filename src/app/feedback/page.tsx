@@ -6,6 +6,9 @@ export const metadata: Metadata = {
   title: "Feedback | Better OTU",
   description:
     "Report a bug or suggest a new feature for Better OTU, anonymously or with a contact email.",
+  alternates: {
+    canonical: "/feedback",
+  },
 };
 
 export default function FeedbackPage() {

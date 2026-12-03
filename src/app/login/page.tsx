@@ -6,6 +6,13 @@ export const metadata: Metadata = {
   title: "Sign In | Better OTU",
   description:
     "Sign in with your @ontariotechu.net Google account to access Better OTU.",
+  alternates: {
+    canonical: "/login",
+  },
+  robots: {
+    index: false,
+    follow: false,
+  },
 };
 
 export default function LoginPage() {

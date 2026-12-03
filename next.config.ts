@@ -6,6 +6,7 @@ const nextConfig: NextConfig = {
     agentFeedback: true,
     agentUpgrade: "security",
   },
+  productionBrowserSourceMaps: false,
   cacheComponents: true,
   partialPrefetching: true,
   async headers() {

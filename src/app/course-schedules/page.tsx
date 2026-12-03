@@ -14,6 +14,9 @@ export const metadata = {
   title: "Course Schedules | Better OTU",
   description:
     "Plan your Ontario Tech University semester timetable with biweekly side-by-side views, course exploration, prerequisite & fit filtering, time blocking, and Google/Apple Calendar sync.",
+  alternates: {
+    canonical: "/course-schedules",
+  },
 };
 
 const VALID_TERMS = new Set(SCHEDULE_TERMS.map((t) => t.code));

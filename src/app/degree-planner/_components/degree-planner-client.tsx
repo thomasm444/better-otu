@@ -3266,6 +3266,9 @@ export function DegreePlannerClient({
       }
       className="flex-1 bg-canvas text-ink"
     >
+      <h1 className="sr-only">
+        Degree Planner{program?.name ? ` — ${program.name}` : ""}
+      </h1>
       {/* Sticky Top Header */}
       <header
         ref={headerRef}

@@ -9,6 +9,9 @@ export const metadata = {
   title: "Degree Planner | Better OTU",
   description:
     "Plan your Ontario Tech University degree term by term with live prerequisite checking, course offerings, and requirement tracking.",
+  alternates: {
+    canonical: "/degree-planner",
+  },
 };
 
 export default function DegreePlannerPage({

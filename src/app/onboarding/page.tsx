@@ -19,6 +19,13 @@ export const metadata: Metadata = {
   title: "Get Started | Better OTU",
   description:
     "Select your year of study, degree program, optional specialization, and optional minor to prefill your Degree Planner.",
+  alternates: {
+    canonical: "/onboarding",
+  },
+  robots: {
+    index: false,
+    follow: false,
+  },
 };
 
 export default function OnboardingPage({

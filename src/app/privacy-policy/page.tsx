@@ -6,6 +6,9 @@ export const metadata: Metadata = {
   title: "Privacy Policy | Better OTU",
   description:
     "Privacy Policy for Better OTU, explaining Google OAuth data collection, Supabase storage with Row Level Security, limited use commitments, and account deletion.",
+  alternates: {
+    canonical: "/privacy-policy",
+  },
 };
 
 const CONTACT_EMAIL_PLACEHOLDER = "frankant36@gmail.com";

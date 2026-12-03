@@ -48,6 +48,10 @@ function isPublicAuthPath(pathname: string): boolean {
     pathname === "/login" ||
     pathname === "/privacy-policy" ||
     pathname.startsWith("/privacy-policy/") ||
+    pathname === "/terms" ||
+    pathname.startsWith("/terms/") ||
+    pathname === "/contact" ||
+    pathname.startsWith("/contact/") ||
     pathname.startsWith("/auth/") ||
     pathname.startsWith("/api/auth/")
   );
@@ -57,6 +61,10 @@ function isOnboardingExemptPath(pathname: string): boolean {
   return (
     pathname === "/login" ||
     pathname === "/privacy-policy" ||
+    pathname === "/terms" ||
+    pathname.startsWith("/terms/") ||
+    pathname === "/contact" ||
+    pathname.startsWith("/contact/") ||
     pathname === "/onboarding" ||
     pathname.startsWith("/onboarding/") ||
     pathname.startsWith("/auth/") ||
@@ -225,6 +233,6 @@ export default async function proxy(request: NextRequest) {
 export const config = {
   // Everything except Next's static output, static campus map GeoJSON, and public assets.
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|api/geodata/campus-map|data/campus-map\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|woff2?)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|robots\\.txt|sitemap\\.xml|manifest\\.webmanifest|opengraph-image|llms\\.txt|api/geodata/campus-map|data/campus-map\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|woff2?)$).*)",
   ],
 };

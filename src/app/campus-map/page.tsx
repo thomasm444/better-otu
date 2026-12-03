@@ -6,6 +6,9 @@ export const metadata = {
   title: "Campus Map & Room Availability | Better OTU",
   description:
     "Interactive campus map and live room vacancy finder for Ontario Tech University.",
+  alternates: {
+    canonical: "/campus-map",
+  },
 };
 
 export default function CampusMapPage() {

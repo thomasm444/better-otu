@@ -1,0 +1,20 @@
+# Better OTU
+
+> Unofficial student-built portal for Ontario Tech University students. Not affiliated with, sponsored by, or endorsed by Ontario Tech University.
+
+Better OTU helps Ontario Tech University students browse course sections, build conflict-free semester schedules, map multi-year degree plans, and find open campus rooms in real time.
+
+## Public Pages
+
+- `/` — Student Portal Dashboard: quick links, degree & schedule summary, and open campus rooms preview.
+- `/degree-planner` — Degree Planner: interactive 4+ year program planner with specialization & minor support, prerequisite/corequisite checks, credit restrictions, and historical term offerings.
+- `/course-schedules` — Course Schedules: visual semester timetable builder with biweekly A/B week views, RateMyProfessors and faculty salary context, time blocks, and `.ics` / Google Calendar export.
+- `/campus-map` — Campus Map & Room Availability: interactive North Campus map and live room vacancy schedule by building and time.
+- `/feedback` — Community feedback and bug report form.
+- `/contact` — Contact page for inquiries, data corrections, and account requests.
+- `/privacy-policy` — Privacy Policy and Google OAuth limited-use disclosures.
+- `/terms` — Terms of Service.
+
+## Contact
+
+- Email: frankant36@gmail.com
