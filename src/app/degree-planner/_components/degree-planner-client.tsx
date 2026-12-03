@@ -35,9 +35,11 @@ import { createClient } from "@/lib/supabase/client";
 import {
   computeSpecializationDelta,
   filterBaseDegreePrograms,
+  findBaseProgramForSpecialization,
   getBaseDegreeDisplayName,
   getSpecializationsForBaseProgram,
   getSpecializationShortName,
+  normalizeProgramBaseName,
 } from "@/lib/program-specializations";
 
 import {
@@ -385,6 +387,14 @@ export function DegreePlannerClient({
   const removeCourseBackdropProps = useBackdropClose(() =>
     setPendingRemoveCourse(null),
   );
+  const [legacySpecConfirmOpen, setLegacySpecConfirmOpen] = useState(false);
+  const [upgradingLegacySpec, setUpgradingLegacySpec] = useState(false);
+  const [dismissedLegacySpecId, setDismissedLegacySpecId] = useState<
+    string | null
+  >(null);
+  const legacySpecBackdropProps = useBackdropClose(() => {
+    if (!upgradingLegacySpec) setLegacySpecConfirmOpen(false);
+  });
 
   useEffect(() => {
     if (!pendingRemoveCourse) return;
@@ -394,6 +404,17 @@ export function DegreePlannerClient({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [pendingRemoveCourse]);
+
+  useEffect(() => {
+    if (!legacySpecConfirmOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !upgradingLegacySpec) {
+        setLegacySpecConfirmOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [legacySpecConfirmOpen, upgradingLegacySpec]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<"major" | "spec" | "minor">(
     "major",
@@ -563,6 +584,43 @@ export function DegreePlannerClient({
         program && savedPlans.some((p) => p.program_id === program.program_id),
       ),
     [program, savedPlans],
+  );
+
+  const legacySpecializationBase = useMemo(() => {
+    if (!program || program.credential !== "Specialization") return null;
+    return findBaseProgramForSpecialization(program, bootstrap.programs);
+  }, [program, bootstrap.programs]);
+
+  const conflictingLegacyBasePlan = useMemo(() => {
+    if (!legacySpecializationBase) return null;
+    return (
+      savedPlans.find(
+        (p) =>
+          p.program_id === legacySpecializationBase.program_id &&
+          p.program_id !== program?.program_id,
+      ) ?? null
+    );
+  }, [legacySpecializationBase, savedPlans, program?.program_id]);
+
+  const legacySavedPlanIds = useMemo(() => {
+    const progMap = new Map(
+      bootstrap.programs.map((p) => [p.program_id, p]),
+    );
+    const ids = new Set<string>();
+    for (const saved of savedPlans) {
+      const summary = progMap.get(saved.program_id);
+      if (!summary || summary.credential !== "Specialization") continue;
+      if (findBaseProgramForSpecialization(summary, bootstrap.programs)) {
+        ids.add(saved.program_id);
+      }
+    }
+    return ids;
+  }, [savedPlans, bootstrap.programs]);
+
+  const atMaxPlansForLegacyUpgrade = Boolean(
+    user?.email &&
+      !conflictingLegacyBasePlan &&
+      savedPlans.length >= MAX_DEGREE_PLANS,
   );
 
   useEffect(() => {
@@ -1838,8 +1896,47 @@ export function DegreePlannerClient({
         const carriedCustoms = new Map(customs);
         const carriedGapYears = [...gapYears];
 
+        let carriedSpecDetail: DegreeProgramDetail | null = null;
+        const isMatchingBaseDegree =
+          currentProg.credential === "Specialization" &&
+          detail.credential !== "Minor" &&
+          detail.credential !== "Specialization" &&
+          normalizeProgramBaseName(getBaseDegreeDisplayName(currentProg)) ===
+            normalizeProgramBaseName(detail.name);
+        if (isMatchingBaseDegree) {
+          programCacheRef.current.set(currentProg.program_id, currentProg);
+          if (detail.catalog_year === currentProg.catalog_year) {
+            carriedSpecDetail = currentProg;
+          } else {
+            const currentShort = normalizeProgramBaseName(
+              getSpecializationShortName(currentProg),
+            );
+            const matchingSpec = getSpecializationsForBaseProgram(
+              detail,
+              bootstrap.programs,
+              detail.catalog_year,
+            ).find(
+              (s) =>
+                normalizeProgramBaseName(getSpecializationShortName(s)) ===
+                currentShort,
+            );
+            if (matchingSpec) {
+              try {
+                carriedSpecDetail = await loadProgramDetail(
+                  matchingSpec.program_id,
+                );
+              } catch {
+                carriedSpecDetail = currentProg;
+              }
+            } else {
+              carriedSpecDetail = currentProg;
+            }
+          }
+        }
+        const carriedSpecId = carriedSpecDetail?.program_id ?? null;
+
         const prevModel = buildModel(specializationRef.current ?? currentProg);
-        const nextModel = buildModel(detail);
+        const nextModel = buildModel(carriedSpecDetail ?? detail);
         const prevFixed = new Set(prevModel.required.map((r) => r.code));
         for (const g of prevModel.chooseGroups) {
           for (const c of g.options) prevFixed.add(c);
@@ -1861,7 +1958,11 @@ export function DegreePlannerClient({
           }
         }
 
-        const hasCustomName = Boolean(planName && planName !== currentProg.name);
+        const hasCustomName = Boolean(
+          planName &&
+            planName.trim().toLowerCase() !==
+              currentProg.name.trim().toLowerCase(),
+        );
         const nextPlanName = hasCustomName ? planName : detail.name;
         const activeMinorId = minorRef.current?.program_id ?? null;
 
@@ -1880,7 +1981,7 @@ export function DegreePlannerClient({
           carriedGapYears,
           nextPlanName,
           activeMinorId,
-          null,
+          carriedSpecId,
         );
 
         if (user?.email) {
@@ -1892,7 +1993,7 @@ export function DegreePlannerClient({
             degreeName: nextPlanName,
             startYear,
             catalogYear: detail.catalog_year,
-            specializationProgramId: null,
+            specializationProgramId: carriedSpecId,
             minorProgramId: activeMinorId,
             terms: carriedTerms,
             customs: [...carriedCustoms.values()],
@@ -1914,9 +2015,11 @@ export function DegreePlannerClient({
         setPreviousPlan(null);
         setResetConfirmOpen(false);
         setProgram(detail);
-        specializationRef.current = null;
-        setSpecializationProgram(null);
-        setSidebarTab((prev) => (prev === "spec" ? "major" : prev));
+        specializationRef.current = carriedSpecDetail;
+        setSpecializationProgram(carriedSpecDetail);
+        setSidebarTab((prev) =>
+          !carriedSpecDetail && prev === "spec" ? "major" : prev,
+        );
         setCatalogYear(detail.catalog_year);
         setPlanName(nextPlanName);
         setPlanMismatches(nextMismatches);
@@ -1926,9 +2029,11 @@ export function DegreePlannerClient({
 
         const mismatchCount = nextMismatches.size;
         showToast(
-          mismatchCount > 0
-            ? `Updated plan degree to ${detail.name} (${mismatchCount} ${mismatchCount === 1 ? "course" : "courses"} flagged)`
-            : `Updated plan degree to ${detail.name}`,
+          carriedSpecDetail
+            ? `Updated to ${detail.name} (${getSpecializationShortName(carriedSpecDetail)} specialization)`
+            : mismatchCount > 0
+              ? `Updated plan degree to ${detail.name} (${mismatchCount} ${mismatchCount === 1 ? "course" : "courses"} flagged)`
+              : `Updated plan degree to ${detail.name}`,
         );
       } catch {
         showToast("Could not change degree for this plan");
@@ -1938,6 +2043,7 @@ export function DegreePlannerClient({
       }
     },
     [
+      bootstrap.programs,
       changingPlanDegree,
       customs,
       equivMap,
@@ -1953,6 +2059,140 @@ export function DegreePlannerClient({
       user,
     ],
   );
+
+  const handleConfirmLegacySpecUpgrade = useCallback(async () => {
+    const currentProg = programRef.current;
+    if (!currentProg || !legacySpecializationBase || upgradingLegacySpec) {
+      return;
+    }
+
+    if (
+      savedPlansRef.current.some(
+        (p) => p.program_id === legacySpecializationBase.program_id,
+      )
+    ) {
+      showToast(
+        `You already have a saved "${conflictingLegacyBasePlan?.degree_name || legacySpecializationBase.name}" plan. Delete it first to create the updated plan.`,
+      );
+      return;
+    }
+
+    if (user?.email && savedPlansRef.current.length >= MAX_DEGREE_PLANS) {
+      showToast(MAX_DEGREE_PLANS_MESSAGE);
+      return;
+    }
+
+    setUpgradingLegacySpec(true);
+    setLoadingProgram(true);
+    try {
+      await flushPendingSave();
+
+      const baseDetail = await loadProgramDetail(
+        legacySpecializationBase.program_id,
+      );
+      const carriedTerms = terms.map((t) => ({
+        ...t,
+        slots: normalizeTermSlots(t.slots),
+      }));
+      const carriedCustoms = new Map(customs);
+      const carriedGapYears = [...gapYears];
+      const activeMinorId = minorRef.current?.program_id ?? null;
+      const specProgramId = currentProg.program_id;
+      programCacheRef.current.set(specProgramId, currentProg);
+
+      const nextPlanName = planName.trim() || currentProg.name;
+
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        url.searchParams.set("program", baseDetail.program_id);
+        window.history.replaceState(null, "", url.toString());
+      }
+
+      persistPlan(
+        baseDetail.program_id,
+        carriedTerms,
+        carriedCustoms,
+        startYear,
+        carriedGapYears,
+        nextPlanName,
+        activeMinorId,
+        specProgramId,
+      );
+
+      if (user?.email) {
+        const savedRecord = await upsertDegreePlan(supabase, {
+          userId: user.id,
+          userEmail: user.email,
+          degreeName: nextPlanName,
+          startYear,
+          catalogYear: baseDetail.catalog_year,
+          programId: baseDetail.program_id,
+          specializationProgramId: specProgramId,
+          minorProgramId: activeMinorId,
+          terms: carriedTerms,
+          customs: [...carriedCustoms.values()],
+        });
+        setSavedPlans((prev) => {
+          const next = [
+            savedRecord,
+            ...prev.filter((p) => p.program_id !== savedRecord.program_id),
+          ];
+          savedPlansRef.current = next;
+          return next;
+        });
+
+        void (async () => {
+          try {
+            await supabase
+              .from("profiles")
+              .update({
+                degree_program_id: baseDetail.program_id,
+                specialization_program_id: specProgramId,
+                has_specialization: true,
+              })
+              .eq("id", user.id)
+              .eq("degree_program_id", currentProg.program_id);
+          } catch {
+            // Non-fatal background profile sync
+          }
+        })();
+      }
+
+      setPreviousPlan(null);
+      setResetConfirmOpen(false);
+      setProgram(baseDetail);
+      specializationRef.current = currentProg;
+      setSpecializationProgram(currentProg);
+      setCatalogYear(baseDetail.catalog_year);
+      setPlanName(nextPlanName);
+      setPlanMismatches(new Map());
+      setLegacySpecConfirmOpen(false);
+      showToast(
+        `Created "${nextPlanName}" with ${baseDetail.name} (${getSpecializationShortName(currentProg)} specialization)`,
+      );
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : "Could not create updated plan",
+      );
+    } finally {
+      setUpgradingLegacySpec(false);
+      setLoadingProgram(false);
+    }
+  }, [
+    conflictingLegacyBasePlan,
+    customs,
+    flushPendingSave,
+    gapYears,
+    legacySpecializationBase,
+    loadProgramDetail,
+    planName,
+    showToast,
+    startYear,
+    supabase,
+    terms,
+    upgradingLegacySpec,
+    user,
+  ]);
 
   const openAddPlanModal = useCallback(() => {
     setPlansMenuOpen(false);
@@ -3603,6 +3843,9 @@ export function DegreePlannerClient({
                         savedPlans.map((saved) => {
                           const isActive =
                             saved.program_id === program?.program_id;
+                          const isLegacy = legacySavedPlanIds.has(
+                            saved.program_id,
+                          );
                           const courseCount = saved.terms.reduce(
                             (sum, t) => sum + t.slots.filter(Boolean).length,
                             0,
@@ -3628,6 +3871,11 @@ export function DegreePlannerClient({
                                   {isActive && (
                                     <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
                                       Active
+                                    </span>
+                                  )}
+                                  {isLegacy && (
+                                    <span className="shrink-0 rounded-full border border-warning-line bg-warning-soft px-1.5 py-0.5 text-[10px] leading-none font-medium text-warning">
+                                      Legacy
                                     </span>
                                   )}
                                 </div>
@@ -3837,7 +4085,131 @@ export function DegreePlannerClient({
             </div>
           </div>
         )}
+
+        {program &&
+          legacySpecializationBase &&
+          dismissedLegacySpecId !== program.program_id && (
+            <div className="border-t border-warning-line/70 bg-warning-soft/50">
+              <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-1.5">
+                <div className="flex min-w-0 items-center gap-2 text-xs">
+                  <span className="shrink-0 rounded-md border border-warning-line bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium text-warning">
+                    Legacy degree
+                  </span>
+                  <span className="min-w-0 text-ink-secondary">
+                    Specializations are now separate from your major. Switch to{" "}
+                    <strong className="font-semibold text-ink">
+                      {legacySpecializationBase.name}
+                    </strong>{" "}
+                    with the{" "}
+                    <strong className="font-semibold text-ink">
+                      {getSpecializationShortName(program)}
+                    </strong>{" "}
+                    specialization to unlock the Spec tab.
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setLegacySpecConfirmOpen(true)}
+                    className="cursor-pointer rounded-lg bg-brand px-2.5 py-1 text-xs font-medium text-brand-fg shadow-2xs transition-colors hover:bg-brand-hover"
+                  >
+                    Change degree
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss legacy degree notice"
+                    onClick={() => setDismissedLegacySpecId(program.program_id)}
+                    className="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-xs text-ink-muted transition-colors hover:bg-surface hover:text-ink"
+                  >
+                    &times;
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
       </header>
+
+      {/* Legacy Specialization Upgrade Confirmation Modal */}
+      {legacySpecConfirmOpen && program && legacySpecializationBase && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="legacy-spec-upgrade-title"
+          className="fixed inset-0 z-[1300] flex items-center justify-center bg-[#0b1018]/55 p-4 backdrop-blur-sm"
+          {...legacySpecBackdropProps}
+        >
+          <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-6 shadow-[var(--shadow-lg)]">
+            <h2
+              id="legacy-spec-upgrade-title"
+              className="text-lg font-semibold text-ink"
+            >
+              Create updated {legacySpecializationBase.name} plan?
+            </h2>
+            <p className="mt-2 text-sm leading-relaxed text-ink-secondary">
+              This will create a new plan named{" "}
+              <strong className="font-semibold text-ink">
+                {planName.trim() || program.name}
+              </strong>{" "}
+              with all of your planned courses, custom courses, and any minor,
+              set the major to{" "}
+              <strong className="font-semibold text-ink">
+                {legacySpecializationBase.name}
+              </strong>{" "}
+              with the{" "}
+              <strong className="font-semibold text-ink">
+                {getSpecializationShortName(program)}
+              </strong>{" "}
+              specialization in the{" "}
+              <strong className="font-semibold text-ink">Spec</strong> tab, and
+              keep your old legacy plan intact.
+            </p>
+
+            {(conflictingLegacyBasePlan || atMaxPlansForLegacyUpgrade) && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-warning-line bg-warning-soft px-3.5 py-2.5 text-xs leading-relaxed text-warning"
+              >
+                {conflictingLegacyBasePlan ? (
+                  <>
+                    You already have a saved plan for{" "}
+                    <strong>
+                      {conflictingLegacyBasePlan.degree_name ||
+                        legacySpecializationBase.name}
+                    </strong>
+                    . Delete that plan from your saved plans list first before
+                    creating this one.
+                  </>
+                ) : (
+                  MAX_DEGREE_PLANS_MESSAGE
+                )}
+              </div>
+            )}
+
+            <div className="mt-6 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={upgradingLegacySpec}
+                onClick={() => setLegacySpecConfirmOpen(false)}
+                className="cursor-pointer rounded-xl border border-line bg-surface px-4 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={
+                  upgradingLegacySpec ||
+                  Boolean(conflictingLegacyBasePlan) ||
+                  atMaxPlansForLegacyUpgrade
+                }
+                onClick={() => void handleConfirmLegacySpecUpgrade()}
+                className="cursor-pointer rounded-xl bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {upgradingLegacySpec ? "Creating..." : "Yes, create new plan"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Reset Confirmation Modal */}
       {resetConfirmOpen && (
