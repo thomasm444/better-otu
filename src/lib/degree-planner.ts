@@ -620,6 +620,115 @@ export function resolveActiveCourseCode(
   return cur;
 }
 
+/**
+ * Given a course code and a specific target term (`season`, `calendarYear`),
+ * returns the code itself if offered in that term, or otherwise an equivalent
+ * (`Formerly:`) peer that IS offered in that term (working in both directions:
+ * old <-> new). Prefers non-superseded and caveat-free peers.
+ */
+export function resolveCourseCodeForTerm(
+  code: string,
+  season: TermSeason,
+  calendarYear: number,
+  offeringsMap: Map<string, OfferingEntry>,
+  customs: Map<string, CustomCourse>,
+  equivMap?: Map<string, Set<string>>,
+  context?: OfferingContext,
+  catalogMap?: Map<string, CatalogCourse>,
+): string {
+  if (!code || customs.has(code)) return code;
+  if (offeredIn(code, season, offeringsMap, customs, { calendarYear, context })) {
+    return code;
+  }
+  const peers = equivMap?.get(code);
+  if (!peers || peers.size === 0) return code;
+
+  const candidates = [...peers].filter(
+    (peer) =>
+      (!catalogMap || catalogMap.has(peer)) &&
+      offeredIn(peer, season, offeringsMap, customs, { calendarYear, context }),
+  );
+  if (candidates.length === 0) return code;
+
+  candidates.sort((a, b) => {
+    const aSup = offeringOf(a, offeringsMap)?.supersededBy ? 1 : 0;
+    const bSup = offeringOf(b, offeringsMap)?.supersededBy ? 1 : 0;
+    if (aSup !== bSup) return aSup - bSup;
+    const aCav = futureOfferingCaveat(
+      a,
+      season,
+      calendarYear,
+      offeringsMap,
+      customs,
+      context,
+    )
+      ? 1
+      : 0;
+    const bCav = futureOfferingCaveat(
+      b,
+      season,
+      calendarYear,
+      offeringsMap,
+      customs,
+      context,
+    )
+      ? 1
+      : 0;
+    if (aCav !== bCav) return aCav - bCav;
+    return a.localeCompare(b);
+  });
+
+  return candidates[0];
+}
+
+/**
+ * Normalizes every placed course across `terms` so that if a course is placed in a
+ * term where it isn't offered but an equivalent (`Formerly:`) peer IS offered
+ * (and isn't already placed elsewhere), it automatically swaps to that peer.
+ */
+export function normalizeEquivalentCodesForTerms(
+  terms: PlannerTerm[],
+  startYear: number,
+  offeringsMap: Map<string, OfferingEntry>,
+  customs: Map<string, CustomCourse>,
+  equivMap?: Map<string, Set<string>>,
+  context?: OfferingContext,
+  catalogMap?: Map<string, CatalogCourse>,
+): PlannerTerm[] {
+  if (!equivMap || equivMap.size === 0 || offeringsMap.size === 0) return terms;
+  const occupied = placedCodes(terms);
+  let anyChanged = false;
+
+  const nextTerms = terms.map((term) => {
+    const calYear = termCalendarYear(startYear, term.year, term.season);
+    let termChanged = false;
+    const nextSlots = term.slots.map((code) => {
+      if (!code) return code;
+      const resolved = resolveCourseCodeForTerm(
+        code,
+        term.season,
+        calYear,
+        offeringsMap,
+        customs,
+        equivMap,
+        context,
+        catalogMap,
+      );
+      if (resolved !== code && !occupied.has(resolved)) {
+        occupied.delete(code);
+        occupied.add(resolved);
+        termChanged = true;
+        anyChanged = true;
+        return resolved;
+      }
+      return code;
+    });
+    return termChanged ? { ...term, slots: nextSlots } : term;
+  });
+
+  return anyChanged ? nextTerms : terms;
+}
+
 export function offeringOf(
   code: string,
   offeringsMap: Map<string, OfferingEntry>,
@@ -2099,6 +2208,8 @@ export function buildDefaultPlan(
     });
   }
 
+  const equivMap = buildEquivalenceMap([...catalogMap.values()]);
+
   let carry: (string | null)[] = [];
   for (let studyYear = 1; studyYear <= 4; studyYear++) {
     const targetAcademicYear = studyToAcademicYear.get(studyYear) ?? studyYear;
@@ -2107,25 +2218,79 @@ export function buildDefaultPlan(
     const seenYearCodes = new Set<string>();
     const resolvedInput = carry.concat(codes).map((code) => {
       if (!code) return null;
-      const rep = resolveActiveCourseCode(code, offeringsMap, catalogMap);
       let chosen = code;
-      if (rep !== code) {
-        const codeRunsInYear = yearTerms.some((t) =>
-          offeredIn(code, t.season, offeringsMap, customs, {
-            calendarYear: termCalendarYear(startYear, t.year, t.season),
-            context,
-          }),
-        );
-        const repRunsInYear = yearTerms.some((t) =>
-          offeredIn(rep, t.season, offeringsMap, customs, {
-            calendarYear: termCalendarYear(startYear, t.year, t.season),
-            context,
-          }),
-        );
-        if (!codeRunsInYear && repRunsInYear) {
-          chosen = rep;
-          if (!intendedYearOfCode.has(rep)) {
-            intendedYearOfCode.set(rep, intendedYearOfCode.get(code) ?? studyYear);
+      const codeRunsInYear = yearTerms.some((t) =>
+        offeredIn(code, t.season, offeringsMap, customs, {
+          calendarYear: termCalendarYear(startYear, t.year, t.season),
+          context,
+        }),
+      );
+      if (!codeRunsInYear) {
+        const peers = equivMap.get(code);
+        const matchingPeers = peers
+          ? [...peers].filter(
+              (peer) =>
+                catalogMap.has(peer) &&
+                yearTerms.some((t) =>
+                  offeredIn(peer, t.season, offeringsMap, customs, {
+                    calendarYear: termCalendarYear(startYear, t.year, t.season),
+                    context,
+                  }),
+                ),
+            )
+          : [];
+        if (matchingPeers.length > 0) {
+          matchingPeers.sort((a, b) => {
+            const aSup = offeringOf(a, offeringsMap)?.supersededBy ? 1 : 0;
+            const bSup = offeringOf(b, offeringsMap)?.supersededBy ? 1 : 0;
+            if (aSup !== bSup) return aSup - bSup;
+            const aClean = yearTerms.some((t) => {
+              const calY = termCalendarYear(startYear, t.year, t.season);
+              return (
+                offeredIn(a, t.season, offeringsMap, customs, {
+                  calendarYear: calY,
+                  context,
+                }) &&
+                !futureOfferingCaveat(
+                  a,
+                  t.season,
+                  calY,
+                  offeringsMap,
+                  customs,
+                  context,
+                )
+              );
+            })
+              ? 0
+              : 1;
+            const bClean = yearTerms.some((t) => {
+              const calY = termCalendarYear(startYear, t.year, t.season);
+              return (
+                offeredIn(b, t.season, offeringsMap, customs, {
+                  calendarYear: calY,
+                  context,
+                }) &&
+                !futureOfferingCaveat(
+                  b,
+                  t.season,
+                  calY,
+                  offeringsMap,
+                  customs,
+                  context,
+                )
+              );
+            })
+              ? 0
+              : 1;
+            if (aClean !== bClean) return aClean - bClean;
+            return a.localeCompare(b);
+          });
+          chosen = matchingPeers[0];
+          if (!intendedYearOfCode.has(chosen)) {
+            intendedYearOfCode.set(
+              chosen,
+              intendedYearOfCode.get(code) ?? studyYear,
+            );
           }
         }
       }

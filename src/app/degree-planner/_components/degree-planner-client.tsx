@@ -66,11 +66,13 @@ import {
   MAX_START_YEAR,
   MIN_PLAN_CATALOG_YEAR,
   MIN_START_YEAR,
+  normalizeEquivalentCodesForTerms,
   normalizeTermSlots,
   placedCodes,
   placedTermIndex,
   prereqFlag,
   resolveCatalogYearForStartYear,
+  resolveCourseCodeForTerm,
   sanitizeMergedCoursePrerequisites,
   seasonsOf,
   SLOTS_PER_TERM,
@@ -622,11 +624,20 @@ export function DegreePlannerClient({
       setGapYearToInsert(null);
 
       if (saved.terms && saved.terms.length > 0) {
+        const cleanedTerms = saved.terms.map((t) => ({
+          ...t,
+          slots: normalizeTermSlots(t.slots),
+        }));
         setTerms(
-          saved.terms.map((t) => ({
-            ...t,
-            slots: normalizeTermSlots(t.slots),
-          })),
+          normalizeEquivalentCodesForTerms(
+            cleanedTerms,
+            nextStartYear,
+            offeringsMap,
+            nextCustoms,
+            equivMap,
+            offeringContext,
+            catalogMap,
+          ),
         );
         setUnscheduled([]);
       } else {
@@ -648,7 +659,14 @@ export function DegreePlannerClient({
       setEditingPlanName(false);
       setEditingPlanDegree(false);
     },
-    [catalogMap, offeringsMap, offeringContext, startYear, availableCatalogYears],
+    [
+      catalogMap,
+      equivMap,
+      offeringsMap,
+      offeringContext,
+      startYear,
+      availableCatalogYears,
+    ],
   );
 
   const loadProgramDetail = useCallback(async (programId: string) => {
@@ -1596,10 +1614,19 @@ export function DegreePlannerClient({
       nextSpecializationProgramId: string | null | undefined = specializationRef
         .current?.program_id ?? null,
     ) => {
-      const normalizedTerms = nextTerms.map((t) => ({
+      const cleanedTerms = nextTerms.map((t) => ({
         ...t,
         slots: normalizeTermSlots(t.slots),
       }));
+      const normalizedTerms = normalizeEquivalentCodesForTerms(
+        cleanedTerms,
+        nextStartYear,
+        offeringsMap,
+        nextCustoms,
+        equivMap,
+        offeringContext,
+        catalogMap,
+      );
       setTerms(normalizedTerms);
       setCustoms(nextCustoms);
       setStartYear(nextStartYear);
@@ -1645,7 +1672,18 @@ export function DegreePlannerClient({
         }, 800);
       }
     },
-    [program, flushPendingSave, user, startYear, gapYears, planName],
+    [
+      program,
+      flushPendingSave,
+      user,
+      startYear,
+      gapYears,
+      planName,
+      offeringsMap,
+      equivMap,
+      offeringContext,
+      catalogMap,
+    ],
   );
 
   const handleSelectSpecialization = useCallback(
@@ -2219,18 +2257,30 @@ export function DegreePlannerClient({
       const targetTerm = nextTerms[termIndex];
       if (!targetTerm) return;
 
+      const targetCalYear = termCalendarYear(
+        startYear,
+        targetTerm.year,
+        targetTerm.season,
+      );
+      const resolvedCode = resolveCourseCodeForTerm(
+        code,
+        targetTerm.season,
+        targetCalYear,
+        offeringsMap,
+        nextCustoms,
+        equivMap,
+        offeringContext,
+        catalogMap,
+      );
+
       if (
-        isOffered(code, offeringsMap, nextCustoms) &&
-        !offeredIn(code, targetTerm.season, offeringsMap, nextCustoms, {
-          calendarYear: termCalendarYear(
-            startYear,
-            targetTerm.year,
-            targetTerm.season,
-          ),
+        isOffered(resolvedCode, offeringsMap, nextCustoms) &&
+        !offeredIn(resolvedCode, targetTerm.season, offeringsMap, nextCustoms, {
+          calendarYear: targetCalYear,
           context: offeringContext,
         })
       ) {
-        showToast(`${code} is not offered in ${targetTerm.season}`);
+        showToast(`${resolvedCode} is not offered in ${targetTerm.season}`);
         if (!options?.keepOpen) setPicker(null);
         return;
       }
@@ -2245,11 +2295,20 @@ export function DegreePlannerClient({
         targetTerm.slots.push(null);
       }
 
-      const existingTermIdx = placedTermIndex(nextTerms, code);
+      let existingTermIdx = placedTermIndex(nextTerms, code);
+      let existingCode = code;
+      if (existingTermIdx < 0 && resolvedCode !== code) {
+        existingTermIdx = placedTermIndex(nextTerms, resolvedCode);
+        existingCode = resolvedCode;
+      }
       if (existingTermIdx >= 0) {
         const oldTerm = nextTerms[existingTermIdx];
-        const oldSlotIdx = oldTerm.slots.indexOf(code);
-        if (existingTermIdx === termIndex && oldSlotIdx === slotIndex) {
+        const oldSlotIdx = oldTerm.slots.indexOf(existingCode);
+        if (
+          existingTermIdx === termIndex &&
+          oldSlotIdx === slotIndex &&
+          existingCode === resolvedCode
+        ) {
           if (!options?.keepOpen) setPicker(null);
           return;
         }
@@ -2257,11 +2316,26 @@ export function DegreePlannerClient({
         oldTerm.slots[oldSlotIdx] = displaced;
       }
 
-      targetTerm.slots[slotIndex] = code;
+      targetTerm.slots[slotIndex] = resolvedCode;
       commitPlan(nextTerms, nextCustoms);
+      if (resolvedCode !== code) {
+        showToast(
+          `Updated ${code} → ${resolvedCode} for ${targetTerm.season} ${targetCalYear}`,
+        );
+      }
       if (!options?.keepOpen) setPicker(null);
     },
-    [terms, customs, commitPlan, showToast, startYear, offeringsMap, offeringContext],
+    [
+      terms,
+      customs,
+      commitPlan,
+      showToast,
+      startYear,
+      offeringsMap,
+      offeringContext,
+      equivMap,
+      catalogMap,
+    ],
   );
 
   const clearSlot = useCallback(
@@ -2853,14 +2927,53 @@ export function DegreePlannerClient({
         );
         return;
       }
+      const targetCalYear = termCalendarYear(
+        startYear,
+        targetTerm.year,
+        targetTerm.season,
+      );
+      const resolvedCode = resolveCourseCodeForTerm(
+        code,
+        targetTerm.season,
+        targetCalYear,
+        offeringsMap,
+        customs,
+        equivMap,
+        offeringContext,
+        catalogMap,
+      );
+      if (
+        isOffered(resolvedCode, offeringsMap, customs) &&
+        !offeredIn(resolvedCode, targetTerm.season, offeringsMap, customs, {
+          calendarYear: targetCalYear,
+          context: offeringContext,
+        })
+      ) {
+        showToast(`${resolvedCode} is not offered in ${targetTerm.season}`);
+        return;
+      }
       const emptyIdx = targetTerm.slots.indexOf(null);
       const slotIndex = emptyIdx >= 0 ? emptyIdx : targetTerm.slots.length;
-      placeCourse(termIndex, slotIndex, code, undefined, { keepOpen: true });
+      placeCourse(termIndex, slotIndex, resolvedCode, undefined, {
+        keepOpen: true,
+      });
       showToast(
-        `Added ${code} to Year ${targetTerm.year} ${targetTerm.season}`,
+        resolvedCode !== code
+          ? `Added ${resolvedCode} (equivalent to ${code}) to Year ${targetTerm.year} ${targetTerm.season}`
+          : `Added ${resolvedCode} to Year ${targetTerm.year} ${targetTerm.season}`,
       );
     },
-    [terms, placeCourse, showToast],
+    [
+      terms,
+      startYear,
+      offeringsMap,
+      customs,
+      equivMap,
+      offeringContext,
+      catalogMap,
+      placeCourse,
+      showToast,
+    ],
   );
 
   const handleRemoveTransfer = useCallback(
@@ -2887,14 +3000,90 @@ export function DegreePlannerClient({
       const nextTerms = terms.map((t) => ({ ...t, slots: t.slots.slice() }));
       const moving = nextTerms[fromTerm]?.slots[fromSlot] ?? null;
       const target = nextTerms[toTerm]?.slots[toSlot] ?? null;
-      while (nextTerms[toTerm].slots.length <= toSlot) {
-        nextTerms[toTerm].slots.push(null);
+      const toTermObj = nextTerms[toTerm];
+      const fromTermObj = nextTerms[fromTerm];
+      if (!toTermObj || !fromTermObj) return;
+
+      const occupiedOther = placedCodes(nextTerms);
+      if (moving) occupiedOther.delete(moving);
+      if (target) occupiedOther.delete(target);
+
+      const toCalYear = termCalendarYear(
+        startYear,
+        toTermObj.year,
+        toTermObj.season,
+      );
+      const fromCalYear = termCalendarYear(
+        startYear,
+        fromTermObj.year,
+        fromTermObj.season,
+      );
+
+      let nextMoving = moving;
+      if (moving) {
+        const candidateMoving = resolveCourseCodeForTerm(
+          moving,
+          toTermObj.season,
+          toCalYear,
+          offeringsMap,
+          customs,
+          equivMap,
+          offeringContext,
+          catalogMap,
+        );
+        const resolvedMoving =
+          candidateMoving !== moving && !occupiedOther.has(candidateMoving)
+            ? candidateMoving
+            : moving;
+        nextMoving = resolvedMoving;
+        occupiedOther.add(resolvedMoving);
       }
-      nextTerms[toTerm].slots[toSlot] = moving;
-      nextTerms[fromTerm].slots[fromSlot] = target;
+
+      let nextTarget = target;
+      if (target) {
+        const candidateTarget = resolveCourseCodeForTerm(
+          target,
+          fromTermObj.season,
+          fromCalYear,
+          offeringsMap,
+          customs,
+          equivMap,
+          offeringContext,
+          catalogMap,
+        );
+        if (candidateTarget !== target && !occupiedOther.has(candidateTarget)) {
+          nextTarget = candidateTarget;
+        }
+      }
+
+      while (toTermObj.slots.length <= toSlot) {
+        toTermObj.slots.push(null);
+      }
+      toTermObj.slots[toSlot] = nextMoving;
+      fromTermObj.slots[fromSlot] = nextTarget;
       commitPlan(nextTerms, customs);
+
+      if (moving && nextMoving && nextMoving !== moving) {
+        showToast(
+          `Updated ${moving} → ${nextMoving} for ${toTermObj.season} ${toCalYear}`,
+        );
+      } else if (target && nextTarget && nextTarget !== target) {
+        showToast(
+          `Updated ${target} → ${nextTarget} for ${fromTermObj.season} ${fromCalYear}`,
+        );
+      }
     },
-    [terms, customs, commitPlan, showToast],
+    [
+      terms,
+      startYear,
+      offeringsMap,
+      customs,
+      equivMap,
+      offeringContext,
+      catalogMap,
+      commitPlan,
+      showToast,
+    ],
   );
 
   const academicYears = useMemo(() => {
