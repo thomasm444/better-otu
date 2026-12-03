@@ -2,6 +2,13 @@ import "server-only";
 
 import { cacheLife, cacheTag } from "next/cache";
 
+import {
+  buildEquivalenceMap,
+  HIGH_SCHOOL_ONLY_PREREQ_RE,
+  matchesCoreqOrPrefixRename,
+  sanitizeMergedCoursePrerequisites,
+  symmetrizeCreditRestrictions,
+} from "@/lib/degree-planner";
 import { collectPages } from "@/lib/queries";
 import { getPublicClient } from "@/lib/supabase/public";
 
@@ -389,12 +396,32 @@ export async function getDegreeBootstrap(): Promise<DegreeBootstrapData> {
     });
   }
 
+  const equivMap = buildEquivalenceMap(courses);
+
   const mergedCourses: CatalogCourse[] = courses.map((course) => {
     const rule = bannerRulesMap.get(course.subject_course.toUpperCase());
     if (!rule) return course;
 
-    const mergedPrereqAst = rule.prerequisite_ast ?? course.prerequisite_ast;
-    const mergedPrereqCodes = rule.prerequisite_ast
+    const coreqSet = new Set(course.corequisite_codes ?? []);
+    const isHighSchoolOnly =
+      (course.prerequisite_codes ?? []).length === 0 &&
+      HIGH_SCHOOL_ONLY_PREREQ_RE.test(course.prerequisite_text ?? "");
+    const isOnlyPromotedCoreqs =
+      (course.prerequisite_codes ?? []).length === 0 &&
+      coreqSet.size > 0 &&
+      (rule.prerequisite_codes ?? []).length > 0 &&
+      rule.prerequisite_codes.every((dep) =>
+        matchesCoreqOrPrefixRename(dep, coreqSet, equivMap),
+      );
+    const useBannerPrereq =
+      Boolean(rule.prerequisite_ast) &&
+      !isHighSchoolOnly &&
+      !isOnlyPromotedCoreqs;
+
+    const mergedPrereqAst = useBannerPrereq
+      ? rule.prerequisite_ast
+      : course.prerequisite_ast;
+    const mergedPrereqCodes = useBannerPrereq
       ? rule.prerequisite_codes
       : course.prerequisite_codes;
     const mergedPrereqText =
@@ -458,7 +485,9 @@ export async function getDegreeBootstrap(): Promise<DegreeBootstrapData> {
     subjects,
     programs,
     catalogYears,
-    courses: mergedCourses,
+    courses: sanitizeMergedCoursePrerequisites(
+      symmetrizeCreditRestrictions(mergedCourses),
+    ),
     offerings,
   };
 }

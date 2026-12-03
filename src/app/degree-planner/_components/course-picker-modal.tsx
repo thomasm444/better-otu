@@ -133,7 +133,11 @@ const CHOOSE_GROUP_PALETTE = [
   },
 ];
 
-function matchesCourseQuery(course: CatalogCourse, rawQuery: string): boolean {
+function matchesCourseQuery(
+  course: CatalogCourse,
+  rawQuery: string,
+  equivCodes?: Set<string>,
+): boolean {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
   if (
@@ -143,7 +147,20 @@ function matchesCourseQuery(course: CatalogCourse, rawQuery: string): boolean {
     return true;
   }
   const qCompact = q.replace(/\s+/g, "");
-  return course.code.toLowerCase().replace(/\s+/g, "").includes(qCompact);
+  if (course.code.toLowerCase().replace(/\s+/g, "").includes(qCompact)) {
+    return true;
+  }
+  if (equivCodes) {
+    for (const eq of equivCodes) {
+      if (
+        eq.toLowerCase().includes(q) ||
+        eq.toLowerCase().replace(/\s+/g, "").includes(qCompact)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 type CoursePickerModalProps = {
@@ -623,7 +640,9 @@ export function CoursePickerModal({
       rows = rows.filter((c) => matchesBucket(c, bucket.match));
     }
     if (query.trim()) {
-      rows = rows.filter((c) => matchesCourseQuery(c, query));
+      rows = rows.filter((c) =>
+        matchesCourseQuery(c, query, equivMap?.get(c.code)),
+      );
     }
     if (filterPrereq) {
       rows = rows.filter((c) => {
@@ -916,16 +935,7 @@ export function CoursePickerModal({
     };
   }, [placed, catalogMap, customs, program?.total_credit_hours, programDetail]);
 
-  const chooseGroupMeta = useMemo(() => {
-    const order = new Map<string, number>();
-    for (const c of filteredRows) {
-      const rec = recommendationMap.get(c.code);
-      if (rec?.kind === "choose" && rec.chooseGroupId && !order.has(rec.chooseGroupId)) {
-        order.set(rec.chooseGroupId, order.size);
-      }
-    }
-    return { order, count: order.size };
-  }, [filteredRows, recommendationMap]);
+  const chooseGroupCount = model?.chooseGroups.length ?? 0;
 
   const addedTransfers = useMemo(
     () => [...customs.values()].filter((c) => c.transfer),
@@ -1060,9 +1070,7 @@ export function CoursePickerModal({
     const isExpanded = expandedCourseCode === course.code;
 
     const chooseOrdinal =
-      rec?.kind === "choose" && rec.chooseGroupId
-        ? chooseGroupMeta.order.get(rec.chooseGroupId)
-        : undefined;
+      rec?.kind === "choose" ? rec.chooseGroupIndex : undefined;
     const choosePalette =
       chooseOrdinal !== undefined
         ? CHOOSE_GROUP_PALETTE[chooseOrdinal % CHOOSE_GROUP_PALETTE.length]
@@ -1075,8 +1083,11 @@ export function CoursePickerModal({
       rec &&
       rec.kind === "choose" &&
       chooseLetter &&
-      chooseGroupMeta.count > 1
-        ? rec.label.replace(/^One of/, `One of (${chooseLetter})`)
+      chooseGroupCount > 1
+        ? rec.label.replace(
+            /^((?:One|Two|Three|Four)\s+of|Choose\s+\d+)/,
+            `$1 (${chooseLetter})`,
+          )
         : rec?.label;
     const badgeClass = choosePalette
       ? choosePalette.pill
@@ -1278,6 +1289,33 @@ export function CoursePickerModal({
               </p>
             )}
 
+            {(() => {
+              const supersededBy = offeringOf(course.code, offeringsMap)?.supersededBy;
+              if (supersededBy) {
+                return (
+                  <p className="mt-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                    Replaced by:{" "}
+                    <span className="font-mono font-semibold">
+                      {supersededBy}
+                    </span>
+                  </p>
+                );
+              }
+              if ((equivMap?.get(course.code)?.size ?? 0) > 0) {
+                return (
+                  <p className="mt-1.5 text-[11px] text-ink-secondary">
+                    <span className="font-medium text-ink">
+                      Equivalent / Formerly:{" "}
+                    </span>
+                    <span className="font-mono font-medium text-ink">
+                      {[...(equivMap?.get(course.code) ?? [])].sort().join(", ")}
+                    </span>
+                  </p>
+                );
+              }
+              return null;
+            })()}
+
             <div className="mt-2 space-y-1.5 border-t border-line-subtle/80 pt-2 text-[11.5px]">
               <div>
                 <span className="font-medium text-ink">Prerequisites: </span>
@@ -1289,26 +1327,33 @@ export function CoursePickerModal({
                   <span className="text-ink-muted">None</span>
                 )}
               </div>
-              {course.prerequisite_codes.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {course.prerequisite_codes.map((dep) => {
-                    const met = completed.has(dep);
-                    return (
-                      <span
-                        key={dep}
-                        className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] ${
-                          met
-                            ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
-                            : "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300"
-                        }`}
-                      >
-                        <span>{met ? "✓" : "⚠"}</span>
-                        <span>{dep}</span>
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              {(() => {
+                const coreqSet = new Set(course.corequisite_codes ?? []);
+                const prereqPills = course.prerequisite_codes.filter(
+                  (dep) => !coreqSet.has(dep),
+                );
+                if (prereqPills.length === 0) return null;
+                return (
+                  <div className="flex flex-wrap gap-1">
+                    {prereqPills.map((dep) => {
+                      const met = effCompleted.has(dep);
+                      return (
+                        <span
+                          key={dep}
+                          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] ${
+                            met
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
+                              : "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300"
+                          }`}
+                        >
+                          <span>{met ? "✓" : "⚠"}</span>
+                          <span>{dep}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
               {(course.corequisite_text ||
                 (course.corequisite_codes ?? []).length > 0) && (
                 <>

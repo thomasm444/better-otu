@@ -286,6 +286,7 @@ export async function POST(request: Request) {
   }
 
   let existingPlan: ExistingPlanRow | null = null;
+  let shouldSwitchEmptyPlanProgram = false;
   let effectiveDegreeProgramId: string | null = degreeProgram?.program_id ?? null;
 
   if (degreeProgram) {
@@ -346,9 +347,22 @@ export async function POST(request: Request) {
       const nonEmptySameDegree = sameDegreePlans.find(hasPlanTerms) ?? null;
       existingPlan =
         nonEmptySameDegree ?? exactMatch ?? sameDegreePlans[0] ?? null;
+
+      if (
+        existingPlan &&
+        existingPlan.program_id !== degreeProgram.program_id &&
+        !hasPlanTerms(existingPlan) &&
+        !userPlans.some(
+          (p) =>
+            p.program_id === degreeProgram.program_id &&
+            p.id !== existingPlan?.id,
+        )
+      ) {
+        shouldSwitchEmptyPlanProgram = true;
+      }
     }
 
-    if (existingPlan) {
+    if (existingPlan && !shouldSwitchEmptyPlanProgram) {
       effectiveDegreeProgramId = existingPlan.program_id;
     }
   }
@@ -423,6 +437,12 @@ export async function POST(request: Request) {
       const planPatch: Record<string, unknown> = {
         updated_at: nowIso,
       };
+
+      if (shouldSwitchEmptyPlanProgram) {
+        planPatch.program_id = degreeProgram.program_id;
+        planPatch.catalog_year = degreeProgram.catalog_year;
+        planPatch.degree_name = degreeProgram.name;
+      }
 
       if (hasSpecialization !== null) {
         planPatch.specialization_program_id = hasSpecialization

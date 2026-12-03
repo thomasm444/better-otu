@@ -99,6 +99,7 @@ export type OfferingEntry = {
   termKeys: Set<string>;
   sections: number;
   credits: number;
+  supersededBy?: string;
 };
 
 export type OfferingContext = {

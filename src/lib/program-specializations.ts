@@ -52,6 +52,16 @@ export function getSpecializationShortName(
   return program.name.replace(/\s+specialization$/i, "").trim();
 }
 
+/** Return the clean base degree name, stripping any specialization suffix when grouped. */
+export function getBaseDegreeDisplayName(
+  program: Pick<ProgramSummary, "name" | "credential">,
+): string {
+  if (program.credential === "Specialization") {
+    return parseSpecializationName(program.name)?.baseName ?? program.name;
+  }
+  return program.name;
+}
+
 /**
  * Find the standalone base degree program corresponding to a Specialization record.
  * Prefers the same catalog year as `spec`, falling back to the newest catalog year.
@@ -80,31 +90,72 @@ export function findBaseProgramForSpecialization<
   )[0];
 }
 
+function groupSpecializationOnlyByBaseYear<T extends ProgramSummary>(
+  unmatchedSpecs: T[],
+): Map<string, { canonical: T; baseName: string }> {
+  const groups = new Map<string, T[]>();
+  const baseDisplayByKey = new Map<string, string>();
+
+  for (const spec of unmatchedSpecs) {
+    const parsed = parseSpecializationName(spec.name);
+    if (!parsed) continue;
+    const key = `${normalizeProgramBaseName(parsed.baseName)}::${spec.catalog_year}`;
+    const list = groups.get(key) ?? [];
+    list.push(spec);
+    groups.set(key, list);
+    if (!baseDisplayByKey.has(key)) {
+      baseDisplayByKey.set(key, parsed.baseName);
+    }
+  }
+
+  const result = new Map<string, { canonical: T; baseName: string }>();
+  for (const [key, list] of groups) {
+    const sorted = [...list].sort((a, b) =>
+      getSpecializationShortName(a).localeCompare(getSpecializationShortName(b)),
+    );
+    result.set(key, {
+      canonical: sorted[0],
+      baseName: baseDisplayByKey.get(key)!,
+    });
+  }
+  return result;
+}
+
 /**
- * Filter out Minors and any Specialization that has a standalone base degree program.
- * Specializations with no standalone base (e.g. Forensic Science, Health Sciences)
- * remain selectable in the primary degree list.
+ * Filter out Minors and all `Specialization` records.
+ * Specializations that have a standalone base degree are excluded, while
+ * specialization-only degree families (e.g. Forensic Science, Health Sciences)
+ * are grouped into a single clean `Major` entry backed by a canonical `program_id`.
  */
 export function filterBaseDegreePrograms<T extends ProgramSummary>(
   allPrograms: T[],
 ): T[] {
   const baseNames = new Set<string>();
+  const nonSpecNonMinor: T[] = [];
+
   for (const p of allPrograms) {
-    if (p.credential !== "Minor" && p.credential !== "Specialization") {
-      baseNames.add(normalizeProgramBaseName(p.name));
-    }
+    if (p.credential === "Minor" || p.credential === "Specialization") continue;
+    baseNames.add(normalizeProgramBaseName(p.name));
+    nonSpecNonMinor.push(p);
   }
 
-  return allPrograms.filter((p) => {
-    if (p.credential === "Minor") return false;
-    if (p.credential === "Specialization") {
-      const parsed = parseSpecializationName(p.name);
-      if (parsed && baseNames.has(normalizeProgramBaseName(parsed.baseName))) {
-        return false;
-      }
-    }
-    return true;
+  const unmatchedSpecs = allPrograms.filter((p) => {
+    if (p.credential !== "Specialization") return false;
+    const parsed = parseSpecializationName(p.name);
+    return !parsed || !baseNames.has(normalizeProgramBaseName(parsed.baseName));
   });
+
+  const grouped = groupSpecializationOnlyByBaseYear(unmatchedSpecs);
+  const synthesized: T[] = [];
+  for (const { canonical, baseName } of grouped.values()) {
+    synthesized.push({
+      ...canonical,
+      name: baseName,
+      credential: "Major",
+    });
+  }
+
+  return [...nonSpecNonMinor, ...synthesized];
 }
 
 /**
@@ -116,12 +167,23 @@ export function getSpecializationsForBaseProgram<T extends ProgramSummary>(
   allPrograms: T[],
   catalogYear?: string,
 ): T[] {
-  if (!baseProgram) return [];
-  if (baseProgram.credential === "Minor" || baseProgram.credential === "Specialization") {
-    return [];
+  if (!baseProgram || baseProgram.credential === "Minor") return [];
+
+  if (baseProgram.credential === "Specialization") {
+    const hasStandaloneBase = allPrograms.some(
+      (p) =>
+        p.credential !== "Minor" &&
+        p.credential !== "Specialization" &&
+        normalizeProgramBaseName(p.name) ===
+          normalizeProgramBaseName(getBaseDegreeDisplayName(baseProgram)),
+    );
+    if (hasStandaloneBase) return [];
   }
+
   const targetYear = catalogYear ?? baseProgram.catalog_year;
-  const targetBase = normalizeProgramBaseName(baseProgram.name);
+  const targetBase = normalizeProgramBaseName(
+    getBaseDegreeDisplayName(baseProgram),
+  );
 
   return allPrograms
     .filter((p) => {
@@ -136,6 +198,77 @@ export function getSpecializationsForBaseProgram<T extends ProgramSummary>(
     .sort((a, b) =>
       getSpecializationShortName(a).localeCompare(getSpecializationShortName(b)),
     );
+}
+
+/**
+ * Return all Specialization options for `baseProgram` starting from `startCatalogYear`:
+ * - First: specializations offered in `startCatalogYear`, sorted alphabetically.
+ * - Below: distinct specializations introduced in later catalog years (`> startCatalogYear`)
+ *   that were not offered in `startCatalogYear`, sorted by catalog year ascending then name.
+ */
+export function getSpecializationsForBaseProgramFromYear<T extends ProgramSummary>(
+  baseProgram: Pick<ProgramSummary, "name" | "credential"> | null,
+  allPrograms: T[],
+  startCatalogYear: string,
+): T[] {
+  if (!baseProgram || baseProgram.credential === "Minor") return [];
+
+  const targetBase = normalizeProgramBaseName(
+    getBaseDegreeDisplayName(baseProgram),
+  );
+  if (baseProgram.credential === "Specialization") {
+    const hasStandaloneBase = allPrograms.some(
+      (p) =>
+        p.credential !== "Minor" &&
+        p.credential !== "Specialization" &&
+        normalizeProgramBaseName(p.name) === targetBase,
+    );
+    if (hasStandaloneBase) return [];
+  }
+
+  const eligible = allPrograms.filter((p) => {
+    if (p.credential !== "Specialization" || p.catalog_year < startCatalogYear) {
+      return false;
+    }
+    const parsed = parseSpecializationName(p.name);
+    return (
+      parsed !== null && normalizeProgramBaseName(parsed.baseName) === targetBase
+    );
+  });
+
+  const startYearSpecs = eligible
+    .filter((p) => p.catalog_year === startCatalogYear)
+    .sort((a, b) =>
+      getSpecializationShortName(a).localeCompare(getSpecializationShortName(b)),
+    );
+
+  const seenNames = new Set(
+    startYearSpecs.map((p) =>
+      normalizeProgramBaseName(getSpecializationShortName(p)),
+    ),
+  );
+
+  // For specializations introduced in later years, keep the newest version per distinct name.
+  const laterByName = new Map<string, T>();
+  const laterCandidates = eligible
+    .filter((p) => p.catalog_year > startCatalogYear)
+    .sort((a, b) => b.catalog_year.localeCompare(a.catalog_year));
+
+  for (const spec of laterCandidates) {
+    const key = normalizeProgramBaseName(getSpecializationShortName(spec));
+    if (seenNames.has(key) || laterByName.has(key)) continue;
+    laterByName.set(key, spec);
+  }
+
+  const laterYearSpecs = [...laterByName.values()].sort((a, b) => {
+    const yrCmp = a.catalog_year.localeCompare(b.catalog_year);
+    if (yrCmp !== 0) return yrCmp;
+    return getSpecializationShortName(a).localeCompare(
+      getSpecializationShortName(b),
+    );
+  });
+
+  return [...startYearSpecs, ...laterYearSpecs];
 }
 
 /**
@@ -166,6 +299,23 @@ export function normalizeDegreeAndSpecialization(
         degreeProgramId: base.program_id,
         specializationProgramId: specializationProgramId ?? degProg.program_id,
       };
+    }
+
+    const parsed = parseSpecializationName(degProg.name);
+    if (parsed) {
+      const grouped = filterBaseDegreePrograms(allPrograms);
+      const targetBase = normalizeProgramBaseName(parsed.baseName);
+      const canonical = grouped.find(
+        (p) =>
+          p.catalog_year === degProg.catalog_year &&
+          normalizeProgramBaseName(p.name) === targetBase,
+      );
+      if (canonical) {
+        return {
+          degreeProgramId: canonical.program_id,
+          specializationProgramId: specializationProgramId ?? degProg.program_id,
+        };
+      }
     }
   }
 

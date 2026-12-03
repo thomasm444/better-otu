@@ -73,8 +73,9 @@ export const MAX_START_YEAR = 2027;
 export const MIN_PLAN_CATALOG_YEAR = "2021-22";
 
 /**
- * Builds an undirected equivalence map from `formerly_codes` on catalog courses
- * (e.g. CSCI 1050U <-> CSCI 2050U, including transitive chains).
+ * Builds an undirected equivalence map from explicit `formerly_codes` AND inferred
+ * course renumbers/rebrands (same normalized title + mutual credit restriction, where
+ * either both share the same subject code or their offered term keys never overlap).
  * Each key maps to the set of *other* equivalent course codes.
  */
 export function buildEquivalenceMap(
@@ -82,28 +83,78 @@ export function buildEquivalenceMap(
 ): Map<string, Set<string>> {
   const adj = new Map<string, Set<string>>();
   const addEdge = (a: string, b: string) => {
-    if (!a || !b || a === b) return;
-    let sa = adj.get(a);
+    const codeA = a.trim().toUpperCase();
+    const codeB = b.trim().toUpperCase();
+    if (!codeA || !codeB || codeA === codeB) return;
+    let sa = adj.get(codeA);
     if (!sa) {
       sa = new Set();
-      adj.set(a, sa);
+      adj.set(codeA, sa);
     }
-    sa.add(b);
-    let sb = adj.get(b);
+    sa.add(codeB);
+    let sb = adj.get(codeB);
     if (!sb) {
       sb = new Set();
-      adj.set(b, sb);
+      adj.set(codeB, sb);
     }
-    sb.add(a);
+    sb.add(codeA);
   };
 
+  const byCode = new Map<string, CatalogCourse>();
   for (const course of courses) {
+    byCode.set(course.code.trim().toUpperCase(), course);
     for (const former of course.formerly_codes ?? []) {
       addEdge(course.code, former);
     }
   }
   // CSCI 1050U (2026-27+) replaced CSCI 2050U (2025-26 and earlier)
   addEdge("CSCI 1050U", "CSCI 2050U");
+
+  const normTitle = (title: string | null | undefined) =>
+    String(title ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+
+  const termKeysByCode = new Map<string, Set<string>>();
+  const getKeys = (c: CatalogCourse): Set<string> => {
+    const key = c.code.trim().toUpperCase();
+    let set = termKeysByCode.get(key);
+    if (!set) {
+      set = extractTermKeys(c.terms_offered ?? []);
+      termKeysByCode.set(key, set);
+    }
+    return set;
+  };
+
+  const termsOverlap = (a: CatalogCourse, b: CatalogCourse): boolean => {
+    const keysA = getKeys(a);
+    const keysB = getKeys(b);
+    if (keysA.size === 0 || keysB.size === 0) return false;
+    for (const k of keysA) {
+      if (keysB.has(k)) return true;
+    }
+    return false;
+  };
+
+  // Infer rename/renumber equivalence pairs missing from `formerly_codes`
+  for (const course of courses) {
+    const titleA = normTitle(course.title);
+    if (!titleA) continue;
+    const targets = [
+      ...(course.credit_restriction_codes ?? []),
+      ...(course.mutual_exclusion_codes ?? []),
+    ];
+    for (const rawTarget of targets) {
+      const targetCode = rawTarget.trim().toUpperCase();
+      const other = byCode.get(targetCode);
+      if (!other || other.code === course.code) continue;
+      if (normTitle(other.title) !== titleA) continue;
+      if (course.subject === other.subject || !termsOverlap(course, other)) {
+        addEdge(course.code, other.code);
+      }
+    }
+  }
 
   // Compute connected components so transitive renames are all linked
   const equiv = new Map<string, Set<string>>();
@@ -132,6 +183,82 @@ export function buildEquivalenceMap(
   return equiv;
 }
 
+/**
+ * Ensures credit restrictions and mutual exclusions are bidirectional across courses:
+ * if course A restricts/excludes course B (or A and B are `Formerly:` equivalents),
+ * both courses include each other in `credit_restriction_codes`.
+ */
+export function symmetrizeCreditRestrictions(
+  courses: CatalogCourse[],
+): CatalogCourse[] {
+  const reverseMap = new Map<string, Set<string>>();
+  const addRestriction = (targetCode: string, sourceCode: string) => {
+    if (!targetCode || !sourceCode || targetCode === sourceCode) return;
+    let peers = reverseMap.get(targetCode);
+    if (!peers) {
+      peers = new Set();
+      reverseMap.set(targetCode, peers);
+    }
+    peers.add(sourceCode);
+  };
+
+  for (const course of courses) {
+    const selfCode = course.code.trim().toUpperCase();
+    if (!selfCode) continue;
+    const restricted = [
+      ...(course.credit_restriction_codes ?? []),
+      ...(course.mutual_exclusion_codes ?? []),
+    ];
+    for (const raw of restricted) {
+      addRestriction(raw.trim().toUpperCase(), selfCode);
+    }
+  }
+
+  const equivMap = buildEquivalenceMap(courses);
+  for (const [code, peers] of equivMap) {
+    const targetCode = code.trim().toUpperCase();
+    for (const peer of peers) {
+      addRestriction(targetCode, peer.trim().toUpperCase());
+    }
+  }
+
+  return courses.map((course) => {
+    const selfCode = course.code.trim().toUpperCase();
+    const inferred = reverseMap.get(selfCode);
+    if (!inferred || inferred.size === 0) return course;
+
+    const existing = course.credit_restriction_codes ?? [];
+    const existingSet = new Set(existing.map((c) => c.trim().toUpperCase()));
+    const added: string[] = [];
+    for (const code of inferred) {
+      if (!existingSet.has(code)) {
+        added.push(code);
+      }
+    }
+    if (added.length === 0) return course;
+
+    added.sort();
+    const mergedCodes = [...new Set([...existing, ...added])];
+
+    let nextText = course.credit_restriction_text ?? null;
+    if (nextText && nextText.trim()) {
+      const lowerText = nextText.toLowerCase();
+      const missing = added.filter(
+        (code) => !lowerText.includes(code.toLowerCase()),
+      );
+      if (missing.length > 0) {
+        nextText = `${nextText.trim()} · Also restricted with ${missing.join(", ")}`;
+      }
+    }
+
+    return {
+      ...course,
+      credit_restriction_codes: mergedCodes,
+      credit_restriction_text: nextText,
+    };
+  });
+}
+
 export function findEquivalentInSet(
   code: string,
   codeSet: Set<string>,
@@ -144,6 +271,75 @@ export function findEquivalentInSet(
     if (codeSet.has(peer)) return peer;
   }
   return null;
+}
+
+export const HIGH_SCHOOL_ONLY_PREREQ_RE =
+  /\b(?:grade\s*12|mhf4u|mcv4u|mdm4u|sph4u|sch4u|sbi4u|eng4u|4u|high\s*school)\b/i;
+
+export const UNIVERSITY_COURSE_CODE_RE = /\b[A-Z]{2,6}\s*\d{4}[A-Z]?\b/;
+
+/**
+ * Checks whether a prerequisite code matches an entry in `coreqSet`,
+ * either directly/via `equivMap` or by sharing the same 4-digit course number
+ * when Banner uses an updated/old subject prefix (e.g. `HLSC 1503U` <-> `NURS 1503U`).
+ */
+export function matchesCoreqOrPrefixRename(
+  dep: string,
+  coreqSet: Set<string>,
+  equivMap?: Map<string, Set<string>>,
+): boolean {
+  if (findEquivalentInSet(dep, coreqSet, equivMap)) return true;
+  const depNum = dep.match(/\b(\d{4}[A-Z]?)\b/i)?.[1]?.toUpperCase();
+  if (!depNum) return false;
+  for (const c of coreqSet) {
+    const cNum = c.match(/\b(\d{4}[A-Z]?)\b/i)?.[1]?.toUpperCase();
+    if (cNum === depNum) return true;
+  }
+  return false;
+}
+
+/**
+ * Strips false prerequisites injected when Banner HTML omits its Concurrent column,
+ * turning high-school-only or corequisite requirements into blocking prerequisites.
+ */
+export function sanitizeMergedCoursePrerequisites(
+  courses: CatalogCourse[],
+): CatalogCourse[] {
+  const equivMap = buildEquivalenceMap(courses);
+  return courses.map((course) => {
+    if ((course.prerequisite_codes ?? []).length === 0) return course;
+
+    const prereqText = course.prerequisite_text ?? "";
+    const hasUniversityCodeInText = UNIVERSITY_COURSE_CODE_RE.test(prereqText);
+
+    if (
+      HIGH_SCHOOL_ONLY_PREREQ_RE.test(prereqText) &&
+      !hasUniversityCodeInText
+    ) {
+      return {
+        ...course,
+        prerequisite_codes: [],
+        prerequisite_ast: null,
+      };
+    }
+
+    const coreqCodes = course.corequisite_codes ?? [];
+    if (coreqCodes.length > 0 && (!prereqText || !hasUniversityCodeInText)) {
+      const coreqSet = new Set(coreqCodes);
+      const allCoreqs = course.prerequisite_codes.every((dep) =>
+        matchesCoreqOrPrefixRename(dep, coreqSet, equivMap),
+      );
+      if (allCoreqs) {
+        return {
+          ...course,
+          prerequisite_codes: [],
+          prerequisite_ast: null,
+        };
+      }
+    }
+
+    return course;
+  });
 }
 
 export function expandWithEquivalents(
@@ -317,9 +513,17 @@ export function buildOfferingContext(
   return { knownTermKeys, minCalendarYear, maxCalendarYear };
 }
 
+function academicYearOfTermKey(key: string): number {
+  const [season, yearStr] = key.split(":");
+  const y = Number(yearStr);
+  if (!Number.isFinite(y)) return -1;
+  return season === "Fall" ? y : y - 1;
+}
+
 export function buildOfferingsMap(
   offerings: CourseOffering[],
   courses: CatalogCourse[],
+  equivMap?: Map<string, Set<string>>,
 ): Map<string, OfferingEntry> {
   const map = new Map<string, OfferingEntry>();
 
@@ -346,7 +550,74 @@ export function buildOfferingsMap(
     }
   }
 
+  // Detect directional renames within `Formerly:` equivalence groups:
+  // when a single code ran in a strictly newer academic year than older peer(s),
+  // keep each course's own offering history and mark older code(s) as `supersededBy`.
+  const eq = equivMap ?? buildEquivalenceMap(courses);
+  const visited = new Set<string>();
+  const maxAyOf = (code: string): number => {
+    const entry = map.get(compactCourseKey(code));
+    if (!entry) return -1;
+    let maxAy = -1;
+    for (const k of entry.termKeys) {
+      const ay = academicYearOfTermKey(k);
+      if (ay > maxAy) maxAy = ay;
+    }
+    return maxAy;
+  };
+
+  for (const startCode of eq.keys()) {
+    if (visited.has(startCode)) continue;
+    const group = [startCode, ...(eq.get(startCode) ?? [])];
+    for (const code of group) visited.add(code);
+
+    const ayByCode = group.map((code) => ({ code, maxAy: maxAyOf(code) }));
+    const bestAy = Math.max(...ayByCode.map((item) => item.maxAy));
+    if (bestAy < 0) continue;
+
+    const active = ayByCode.filter((item) => item.maxAy === bestAy);
+    if (active.length !== 1) continue;
+
+    const replacement = active[0].code;
+    for (const item of ayByCode) {
+      if (item.code === replacement || item.maxAy >= bestAy) continue;
+      const key = compactCourseKey(item.code);
+      const existing = map.get(key);
+      if (existing) {
+        existing.supersededBy = replacement;
+      } else {
+        map.set(key, {
+          terms: new Set<string>(),
+          termKeys: new Set<string>(),
+          sections: 0,
+          credits: 3,
+          supersededBy: replacement,
+        });
+      }
+    }
+  }
+
   return map;
+}
+
+/**
+ * Resolves a retired (`Formerly:`-superseded) course code to its newer active replacement code.
+ */
+export function resolveActiveCourseCode(
+  code: string,
+  offeringsMap: Map<string, OfferingEntry>,
+  catalogMap?: Map<string, CatalogCourse>,
+): string {
+  let cur = code;
+  const visited = new Set<string>([cur]);
+  for (let i = 0; i < 6; i++) {
+    const next = offeringOf(cur, offeringsMap)?.supersededBy;
+    if (!next || visited.has(next)) break;
+    if (catalogMap && !catalogMap.has(next)) break;
+    visited.add(next);
+    cur = next;
+  }
+  return cur;
 }
 
 export function offeringOf(
@@ -385,6 +656,7 @@ export function offeredIn(
     if (options.context.knownTermKeys.has(key)) {
       return entry.termKeys.has(key);
     }
+    if (entry.supersededBy) return false;
     // Future term not yet in the database: check recent 2 years for that season
     const recentCutoff = options.context.maxCalendarYear - 2;
     for (const k of entry.termKeys) {
@@ -1466,6 +1738,21 @@ function orderWithinYear(
   return out.concat(remaining);
 }
 
+function strictPrereqDepsOf(
+  code: string,
+  catalogMap: Map<string, CatalogCourse>,
+): string[] {
+  const course = catalogMap.get(code);
+  if (!course) return [];
+  const concurrentSet = new Set<string>([
+    ...(course.corequisite_codes ?? []),
+    ...(course.prerequisite_concurrency_codes ?? []),
+  ]);
+  return (course.prerequisite_codes ?? []).filter(
+    (d) => !concurrentSet.has(d),
+  );
+}
+
 function distributeYear(
   codes: (string | null)[],
   ownTerms: PlannerTerm[],
@@ -1479,11 +1766,37 @@ function distributeYear(
   creditCap: number = CREDIT_CAP,
 ): (string | null)[] {
   const present = new Set(codes.filter((c): c is string => Boolean(c)));
+  const prereqTargets = new Set<string>();
+  for (const code of present) {
+    for (const dep of strictPrereqDepsOf(code, catalogMap)) {
+      if (present.has(dep)) prereqTargets.add(dep);
+    }
+  }
   const termOf = new Map<string, number>();
   const remaining: (string | null)[] = [];
   const calStart = ownTerms[0]
     ? startYear + (ownTerms[0].year - 1)
     : startYear;
+
+  const isTermOffered = (code: string, term: PlannerTerm): boolean =>
+    offeringsMap.size === 0 ||
+    offeredIn(code, term.season, offeringsMap, customs, {
+      calendarYear: termCalendarYear(startYear, term.year, term.season),
+      context,
+    });
+
+  const hasOfferingCaveat = (code: string, term: PlannerTerm): boolean =>
+    offeringsMap.size > 0 &&
+    Boolean(
+      futureOfferingCaveat(
+        code,
+        term.season,
+        termCalendarYear(startYear, term.year, term.season),
+        offeringsMap,
+        customs,
+        context,
+      ),
+    );
 
   for (const code of codes) {
     if (
@@ -1502,41 +1815,90 @@ function distributeYear(
 
   for (let t = 0; t < ownTerms.length; t++) {
     const term = ownTerms[t];
-    const calYear = termCalendarYear(startYear, term.year, term.season);
     while (term.slots.length < maxSlotsPerTerm && remaining.length) {
       const currentCredits = termCredits(term, catalogMap, customs);
-      const eligible: { index: number; code: string | null }[] = [];
+      const eligible: { index: number; code: string | null; caveat: boolean }[] = [];
       remaining.forEach((code, index) => {
         if (!code) {
-          eligible.push({ index, code });
+          eligible.push({ index, code, caveat: false });
           return;
         }
         const cr = creditsOf(code, catalogMap, customs);
         if (currentCredits > 0 && currentCredits + cr > creditCap) {
           return;
         }
-        const isOfferedTerm =
-          offeringsMap.size === 0 ||
-          offeredIn(code, term.season, offeringsMap, customs, {
-            calendarYear: calYear,
-            context,
-          });
-        if (!isOfferedTerm) {
+        if (!isTermOffered(code, term)) {
           return;
         }
-        const deps = catalogMap.get(code)?.prerequisite_codes ?? [];
+        const deps = strictPrereqDepsOf(code, catalogMap);
         const ok = deps.every(
           (d) => !present.has(d) || (termOf.has(d) && (termOf.get(d) ?? 0) < t),
         );
-        if (ok) eligible.push({ index, code });
+        if (!ok) return;
+
+        const caveat = hasOfferingCaveat(code, term);
+        if (caveat && !prereqTargets.has(code)) {
+          const hasCleanLaterTerm = ownTerms
+            .slice(t + 1)
+            .some(
+              (laterTerm) =>
+                isTermOffered(code, laterTerm) &&
+                !hasOfferingCaveat(code, laterTerm),
+            );
+          if (hasCleanLaterTerm) return;
+        }
+
+        eligible.push({ index, code, caveat });
       });
 
       if (!eligible.length) break;
-      const pick = eligible.find((e) => e.code !== null) ?? eligible[0];
+      const pick =
+        eligible.find((e) => e.code !== null && !e.caveat) ??
+        eligible.find((e) => e.code !== null) ??
+        eligible[0];
       remaining.splice(pick.index, 1);
       term.slots.push(pick.code);
       if (pick.code) termOf.set(pick.code, t);
     }
+  }
+
+  if (remaining.some(Boolean)) {
+    const stillRemaining: (string | null)[] = [];
+    for (const code of remaining) {
+      if (!code) {
+        stillRemaining.push(null);
+        continue;
+      }
+      let placed = false;
+      for (let t = 0; t < ownTerms.length; t++) {
+        const term = ownTerms[t];
+        if (!isTermOffered(code, term)) continue;
+        const deps = strictPrereqDepsOf(code, catalogMap);
+        const depsOk = deps.every(
+          (d) => !present.has(d) || (termOf.has(d) && (termOf.get(d) ?? 0) < t),
+        );
+        if (!depsOk) continue;
+        const currentCredits = termCredits(term, catalogMap, customs);
+        const cr = creditsOf(code, catalogMap, customs);
+        if (currentCredits > 0 && currentCredits + cr > creditCap) continue;
+        const slot =
+          term.slots.length < maxSlotsPerTerm
+            ? term.slots.length
+            : term.slots.indexOf(null);
+        if (slot === -1) continue;
+        if (slot === term.slots.length) {
+          term.slots.push(code);
+        } else {
+          term.slots[slot] = code;
+          stillRemaining.push(null);
+        }
+        termOf.set(code, t);
+        placed = true;
+        break;
+      }
+      if (!placed) stillRemaining.push(code);
+    }
+    return stillRemaining;
   }
 
   return remaining;
@@ -1740,10 +2102,40 @@ export function buildDefaultPlan(
   let carry: (string | null)[] = [];
   for (let studyYear = 1; studyYear <= 4; studyYear++) {
     const targetAcademicYear = studyToAcademicYear.get(studyYear) ?? studyYear;
+    const yearTerms = terms.filter((t) => t.year === targetAcademicYear);
     const codes = (plan.get(studyYear) ?? []).slice();
+    const seenYearCodes = new Set<string>();
+    const resolvedInput = carry.concat(codes).map((code) => {
+      if (!code) return null;
+      const rep = resolveActiveCourseCode(code, offeringsMap, catalogMap);
+      let chosen = code;
+      if (rep !== code) {
+        const codeRunsInYear = yearTerms.some((t) =>
+          offeredIn(code, t.season, offeringsMap, customs, {
+            calendarYear: termCalendarYear(startYear, t.year, t.season),
+            context,
+          }),
+        );
+        const repRunsInYear = yearTerms.some((t) =>
+          offeredIn(rep, t.season, offeringsMap, customs, {
+            calendarYear: termCalendarYear(startYear, t.year, t.season),
+            context,
+          }),
+        );
+        if (!codeRunsInYear && repRunsInYear) {
+          chosen = rep;
+          if (!intendedYearOfCode.has(rep)) {
+            intendedYearOfCode.set(rep, intendedYearOfCode.get(code) ?? studyYear);
+          }
+        }
+      }
+      if (seenYearCodes.has(chosen)) return null;
+      seenYearCodes.add(chosen);
+      return chosen;
+    });
     carry = distributeYear(
-      orderWithinYear(carry.concat(codes), catalogMap),
-      terms.filter((t) => t.year === targetAcademicYear),
+      orderWithinYear(resolvedInput, catalogMap),
+      yearTerms,
       catalogMap,
       offeringsMap,
       customs,
@@ -1775,6 +2167,27 @@ export function buildDefaultPlan(
           const aOk = terms[a].year >= minAcademicYear ? 0 : 1;
           const bOk = terms[b].year >= minAcademicYear ? 0 : 1;
           if (aOk !== bOk) return aOk - bOk;
+          const aCaveat = futureOfferingCaveat(
+            code,
+            terms[a].season,
+            termCalendarYear(startYear, terms[a].year, terms[a].season),
+            offeringsMap,
+            customs,
+            context,
+          )
+            ? 1
+            : 0;
+          const bCaveat = futureOfferingCaveat(
+            code,
+            terms[b].season,
+            termCalendarYear(startYear, terms[b].year, terms[b].season),
+            offeringsMap,
+            customs,
+            context,
+          )
+            ? 1
+            : 0;
+          if (aCaveat !== bCaveat) return aCaveat - bCaveat;
           return a - b;
         });
 
@@ -1802,7 +2215,7 @@ export function buildDefaultPlan(
         if (currentCredits > 0 && currentCredits + courseCredits > defaultCreditCap) {
           continue;
         }
-        const deps = catalogMap.get(code)?.prerequisite_codes ?? [];
+        const deps = strictPrereqDepsOf(code, catalogMap);
         if (
           !deps.every(
             (d) => !placedAt.has(d) || (placedAt.get(d) ?? 0) < index,
@@ -2792,16 +3205,27 @@ export function createCourseRecommender(params: {
   const unplacedRequired = new Map<string, number>();
   for (const req of model.required) {
     if (findEquivalentInSet(req.code, placed, equivMap)) continue;
-    unplacedRequired.set(
-      req.code,
-      inferCourseYear(req.code, hints.courseYear, catalogMap),
-    );
+    const intendedYear = inferCourseYear(req.code, hints.courseYear, catalogMap);
+    unplacedRequired.set(req.code, intendedYear);
+    for (const peer of equivMap?.get(req.code) ?? []) {
+      if (!unplacedRequired.has(peer)) {
+        unplacedRequired.set(peer, intendedYear);
+      }
+    }
   }
 
-  // 2. Unsatisfied choose groups ("One of: 0/1", etc.)
+  // 2. Unsatisfied choose groups ("One of: 0/1", "Two of: 0/2", etc.)
+  const formatChoosePrefix = (required: number): string => {
+    if (required === 1) return "One of";
+    if (required === 2) return "Two of";
+    if (required === 3) return "Three of";
+    if (required === 4) return "Four of";
+    return `Choose ${required}`;
+  };
+
   const unsatisfiedChoose = new Map<
     string,
-    { intendedYear: number; groupIndex: number; groupId: string }
+    { intendedYear: number; groupIndex: number; groupId: string; required: number }
   >();
   const unsatisfiedChooseElectives: Array<{
     label: string;
@@ -2813,12 +3237,20 @@ export function createCourseRecommender(params: {
     if (hits >= group.required) return;
     for (const opt of group.options) {
       if (findEquivalentInSet(opt, placed, equivMap)) continue;
+      const intendedYear = inferCourseYear(opt, hints.courseYear, catalogMap);
+      const entry = {
+        intendedYear,
+        groupIndex,
+        groupId: group.id,
+        required: group.required,
+      };
       if (!unsatisfiedChoose.has(opt)) {
-        unsatisfiedChoose.set(opt, {
-          intendedYear: inferCourseYear(opt, hints.courseYear, catalogMap),
-          groupIndex,
-          groupId: group.id,
-        });
+        unsatisfiedChoose.set(opt, entry);
+      }
+      for (const peer of equivMap?.get(opt) ?? []) {
+        if (!unsatisfiedChoose.has(peer)) {
+          unsatisfiedChoose.set(peer, entry);
+        }
       }
     }
     if (group.elective) {
@@ -2940,7 +3372,7 @@ export function createCourseRecommender(params: {
     unsatisfiedChooseElectives.length > 0;
 
   const recommend = (course: CatalogCourse): CourseRecommendation | null => {
-    if (placed.has(course.code)) return null;
+    if (findEquivalentInSet(course.code, placed, equivMap)) return null;
 
     const courseLevel = course.level || 0;
     const levelGap = isSummer
@@ -3032,6 +3464,16 @@ export function createCourseRecommender(params: {
           groupKey: "plan",
         };
       }
+      if (reqYear <= studyYear + 1 || (courseLevel > 0 && courseLevel <= targetLevel)) {
+        return {
+          tier: 27,
+          subRank: reqYear,
+          label: `Required · Year ${reqYear}`,
+          kind: "required",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
       return {
         tier: 65,
         subRank: reqYear,
@@ -3044,11 +3486,12 @@ export function createCourseRecommender(params: {
     // 2. Unsatisfied "One of / Choose" course
     const chooseInfo = unsatisfiedChoose.get(course.code);
     if (chooseInfo) {
+      const chooseLabel = `${formatChoosePrefix(chooseInfo.required)} · Year ${chooseInfo.intendedYear}`;
       if (chooseInfo.intendedYear === studyYear) {
         return {
           tier: 20,
           subRank: chooseInfo.groupIndex,
-          label: `One of · Year ${chooseInfo.intendedYear}`,
+          label: chooseLabel,
           kind: "choose",
           featured: true,
           groupKey: "plan",
@@ -3060,7 +3503,7 @@ export function createCourseRecommender(params: {
         return {
           tier: 22,
           subRank: chooseInfo.groupIndex,
-          label: `One of · Year ${chooseInfo.intendedYear}`,
+          label: chooseLabel,
           kind: "choose",
           featured: true,
           groupKey: "plan",
@@ -3072,7 +3515,22 @@ export function createCourseRecommender(params: {
         return {
           tier: 28,
           subRank: chooseInfo.intendedYear * 100 + chooseInfo.groupIndex,
-          label: `One of · Year ${chooseInfo.intendedYear}`,
+          label: chooseLabel,
+          kind: "choose",
+          featured: true,
+          groupKey: "plan",
+          chooseGroupId: chooseInfo.groupId,
+          chooseGroupIndex: chooseInfo.groupIndex,
+        };
+      }
+      if (
+        chooseInfo.intendedYear <= studyYear + 1 ||
+        (courseLevel > 0 && courseLevel <= targetLevel)
+      ) {
+        return {
+          tier: 29,
+          subRank: chooseInfo.intendedYear * 100 + chooseInfo.groupIndex,
+          label: chooseLabel,
           kind: "choose",
           featured: true,
           groupKey: "plan",
@@ -3083,7 +3541,7 @@ export function createCourseRecommender(params: {
       return {
         tier: 68,
         subRank: chooseInfo.intendedYear * 100 + chooseInfo.groupIndex,
-        label: `One of · Year ${chooseInfo.intendedYear}`,
+        label: chooseLabel,
         kind: "choose",
         featured: false,
         chooseGroupId: chooseInfo.groupId,

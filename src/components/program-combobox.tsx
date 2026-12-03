@@ -142,6 +142,8 @@ interface ProgramComboboxProps {
   showCredential?: boolean;
   preferredCatalogYear?: string;
   getOptionLabel?: (program: ProgramSummary) => string;
+  getOptionBadge?: (program: ProgramSummary) => string | null;
+  formatSelectedLabel?: (program: ProgramSummary) => string;
   disabled?: boolean;
   inputRef?: React.RefObject<HTMLInputElement | null>;
 }
@@ -157,6 +159,8 @@ export function ProgramCombobox({
   showCredential = true,
   preferredCatalogYear,
   getOptionLabel = (program) => program.name,
+  getOptionBadge,
+  formatSelectedLabel,
   disabled = false,
   inputRef,
 }: ProgramComboboxProps) {
@@ -191,7 +195,9 @@ export function ProgramCombobox({
   const displayValue = isSearching
     ? query
     : resolvedSelected
-      ? getOptionLabel(resolvedSelected)
+      ? formatSelectedLabel
+        ? formatSelectedLabel(resolvedSelected)
+        : getOptionLabel(resolvedSelected)
       : "";
 
   function setMergedInputRef(node: HTMLInputElement | null) {
@@ -447,12 +453,34 @@ export function ProgramCombobox({
                   <span className="min-w-0 truncate">{getOptionLabel(prog)}</span>
 
                   <span className="flex shrink-0 items-center gap-2">
-                    {preferredCatalogYear &&
+                    {getOptionBadge ? (
+                      (() => {
+                        const badge = getOptionBadge(prog);
+                        if (!badge) return null;
+                        const isLaterYear = Boolean(
+                          preferredCatalogYear &&
+                            prog.catalog_year > preferredCatalogYear,
+                        );
+                        return (
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                              isLaterYear
+                                ? "bg-accent-soft text-accent-ink"
+                                : "bg-surface-subtle text-ink-muted"
+                            }`}
+                          >
+                            {badge}
+                          </span>
+                        );
+                      })()
+                    ) : (
+                      preferredCatalogYear &&
                       prog.catalog_year !== preferredCatalogYear && (
                         <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium text-ink-muted">
                           {prog.catalog_year}
                         </span>
-                      )}
+                      )
+                    )}
                     {showCredential && prog.credential && (
                       <span
                         className={`text-xs ${

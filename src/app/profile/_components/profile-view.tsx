@@ -8,6 +8,7 @@ import { ProfilePreferencesCard } from "@/components/profile-preferences-card";
 import {
   mergeProgramsPreferringCatalogYear,
   ProgramCombobox,
+  programIdentityKey,
   sortDegreePrograms,
   sortMinorPrograms,
 } from "@/components/program-combobox";
@@ -128,6 +129,14 @@ export function ProfileView({
     [programs],
   );
 
+  const degreeProgramsById = useMemo(() => {
+    const map = new Map<string, ProgramSummary>();
+    for (const p of allDegreePrograms) {
+      map.set(p.program_id, p);
+    }
+    return map;
+  }, [allDegreePrograms]);
+
   const allMinorPrograms = useMemo(
     () => programs.filter((p) => p.credential === "Minor"),
     [programs],
@@ -149,8 +158,13 @@ export function ProfileView({
   }, [derivedStartYear, availableCatalogYears]);
 
   const selectedDegree = useMemo(
-    () => (degreeProgramId ? (programsById.get(degreeProgramId) ?? null) : null),
-    [degreeProgramId, programsById],
+    () =>
+      degreeProgramId
+        ? (degreeProgramsById.get(degreeProgramId) ??
+          programsById.get(degreeProgramId) ??
+          null)
+        : null,
+    [degreeProgramId, degreeProgramsById, programsById],
   );
 
   const selectedSpecialization = useMemo(
@@ -167,8 +181,13 @@ export function ProfileView({
   );
 
   const draftSelectedDegree = useMemo(
-    () => (draftDegreeId ? (programsById.get(draftDegreeId) ?? null) : null),
-    [draftDegreeId, programsById],
+    () =>
+      draftDegreeId
+        ? (degreeProgramsById.get(draftDegreeId) ??
+          programsById.get(draftDegreeId) ??
+          null)
+        : null,
+    [draftDegreeId, degreeProgramsById, programsById],
   );
 
   const draftSelectedSpecialization = useMemo(
@@ -202,13 +221,26 @@ export function ProfileView({
     [selectedDegree, programs, targetCatalogYear],
   );
 
+  const draftAvailableDegreePlans = useMemo(() => {
+    if (!draftSelectedDegree) return [];
+    const targetIdentity = programIdentityKey(draftSelectedDegree);
+    return allDegreePrograms
+      .filter(
+        (p) =>
+          programIdentityKey(p) === targetIdentity &&
+          (p.catalog_year >= targetCatalogYear ||
+            p.program_id === draftSelectedDegree.program_id),
+      )
+      .sort((a, b) => a.catalog_year.localeCompare(b.catalog_year));
+  }, [draftSelectedDegree, allDegreePrograms, targetCatalogYear]);
+
   const minorOptions = useMemo(() => {
     const merged = mergeProgramsPreferringCatalogYear(
       allMinorPrograms,
-      targetCatalogYear,
+      selectedDegree?.catalog_year ?? targetCatalogYear,
     );
     return sortMinorPrograms(merged, "");
-  }, [allMinorPrograms, targetCatalogYear]);
+  }, [allMinorPrograms, selectedDegree, targetCatalogYear]);
 
   function startEdit(field: EditableField) {
     if (saving) return;
@@ -319,12 +351,13 @@ export function ProfileView({
       remappedSpecializationId = null;
     }
 
+    const effectiveCatYear = remappedDegree?.catalog_year ?? nextCatalogYear;
     let remappedMinorId = minorProgramId;
-    if (selectedMinor && selectedMinor.catalog_year !== nextCatalogYear) {
+    if (selectedMinor && selectedMinor.catalog_year !== effectiveCatYear) {
       const match = findProgramInCatalogYear(
         allMinorPrograms,
         selectedMinor,
-        nextCatalogYear,
+        effectiveCatYear,
       );
       if (match) remappedMinorId = match.program_id;
     }
@@ -338,25 +371,48 @@ export function ProfileView({
   }
 
   function handleSaveDegree() {
+    const nextDegree = draftDegreeId
+      ? (degreeProgramsById.get(draftDegreeId) ??
+        programsById.get(draftDegreeId) ??
+        null)
+      : null;
     let nextSpecializationId = specializationProgramId;
-    if (nextSpecializationId) {
-      const nextDegree = draftDegreeId
-        ? (programsById.get(draftDegreeId) ?? null)
-        : null;
+    if (nextSpecializationId && nextDegree) {
       const validSpecs = getSpecializationsForBaseProgram(
         nextDegree,
         programs,
-        nextDegree?.catalog_year ?? targetCatalogYear,
+        nextDegree.catalog_year,
       );
-      if (!validSpecs.some((s) => s.program_id === nextSpecializationId)) {
-        nextSpecializationId = null;
-      }
+      const exactMatch = validSpecs.find(
+        (s) => s.program_id === nextSpecializationId,
+      );
+      const remappedSpec =
+        exactMatch ??
+        (selectedSpecialization
+          ? findProgramInCatalogYear(
+              validSpecs,
+              selectedSpecialization,
+              nextDegree.catalog_year,
+            )
+          : null);
+      nextSpecializationId = remappedSpec ? remappedSpec.program_id : null;
+    } else if (!nextDegree) {
+      nextSpecializationId = null;
+    }
+    let nextMinorId = minorProgramId;
+    if (selectedMinor && nextDegree && selectedMinor.catalog_year !== nextDegree.catalog_year) {
+      const matchedMinor = findProgramInCatalogYear(
+        allMinorPrograms,
+        selectedMinor,
+        nextDegree.catalog_year,
+      );
+      if (matchedMinor) nextMinorId = matchedMinor.program_id;
     }
     void persistProfile("degree", {
       year: yearOfStudy,
       degreeId: draftDegreeId,
       specializationId: nextSpecializationId,
-      minorId: minorProgramId,
+      minorId: nextMinorId,
     });
   }
 
@@ -577,6 +633,12 @@ export function ProfileView({
                   }`}
                 >
                   {selectedDegree?.name ?? "Not set"}
+                  {selectedDegree &&
+                    selectedDegree.catalog_year !== targetCatalogYear && (
+                      <span className="ml-2 font-mono text-xs font-normal text-ink-muted">
+                        ({selectedDegree.catalog_year} plan)
+                      </span>
+                    )}
                 </p>
               )}
             </div>
@@ -625,6 +687,40 @@ export function ProfileView({
                 showCredential
                 disabled={saving}
               />
+
+              {draftAvailableDegreePlans.length > 1 && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-ink-muted">
+                    Plan year
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Course map plan year"
+                    className="flex flex-wrap gap-1.5"
+                  >
+                    {draftAvailableDegreePlans.map((plan) => {
+                      const isSelectedPlan =
+                        plan.program_id === draftSelectedDegree?.program_id;
+                      return (
+                        <button
+                          key={plan.program_id}
+                          type="button"
+                          disabled={saving}
+                          aria-pressed={isSelectedPlan}
+                          onClick={() => setDraftDegreeId(plan.program_id)}
+                          className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors disabled:opacity-50 ${
+                            isSelectedPlan
+                              ? "border-accent-line bg-accent-soft text-accent-ink"
+                              : "border-line bg-surface text-ink-secondary hover:border-line-strong hover:text-ink"
+                          }`}
+                        >
+                          {plan.catalog_year}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <div className="mt-3 flex items-center justify-end gap-2">
                 <button

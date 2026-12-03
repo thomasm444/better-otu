@@ -34,6 +34,7 @@ import { createClient } from "@/lib/supabase/client";
 import {
   computeSpecializationDelta,
   filterBaseDegreePrograms,
+  getBaseDegreeDisplayName,
   getSpecializationsForBaseProgram,
   getSpecializationShortName,
 } from "@/lib/program-specializations";
@@ -70,10 +71,12 @@ import {
   placedTermIndex,
   prereqFlag,
   resolveCatalogYearForStartYear,
+  sanitizeMergedCoursePrerequisites,
   seasonsOf,
   SLOTS_PER_TERM,
   startYearToCatalogYear,
   STORE_PREFIX,
+  symmetrizeCreditRestrictions,
   termCalendarYear,
   termCredits,
   transferCodes,
@@ -204,25 +207,33 @@ export function DegreePlannerClient({
   bootstrap,
   initialProgram,
 }: DegreePlannerClientProps) {
-  const catalogMap = useMemo(() => {
-    const map = new Map<string, CatalogCourse>();
-    for (const c of bootstrap.courses) map.set(c.code, c);
-    return map;
-  }, [bootstrap.courses]);
-
-  const equivMap = useMemo(
-    () => buildEquivalenceMap(bootstrap.courses),
+  const catalogCourses = useMemo(
+    () =>
+      sanitizeMergedCoursePrerequisites(
+        symmetrizeCreditRestrictions(bootstrap.courses),
+      ),
     [bootstrap.courses],
   );
 
+  const catalogMap = useMemo(() => {
+    const map = new Map<string, CatalogCourse>();
+    for (const c of catalogCourses) map.set(c.code, c);
+    return map;
+  }, [catalogCourses]);
+
+  const equivMap = useMemo(
+    () => buildEquivalenceMap(catalogCourses),
+    [catalogCourses],
+  );
+
   const offeringsMap = useMemo(
-    () => buildOfferingsMap(bootstrap.offerings, bootstrap.courses),
-    [bootstrap.offerings, bootstrap.courses],
+    () => buildOfferingsMap(bootstrap.offerings, catalogCourses),
+    [bootstrap.offerings, catalogCourses],
   );
 
   const offeringContext = useMemo(
-    () => buildOfferingContext(bootstrap.offerings, bootstrap.courses),
-    [bootstrap.offerings, bootstrap.courses],
+    () => buildOfferingContext(bootstrap.offerings, catalogCourses),
+    [bootstrap.offerings, catalogCourses],
   );
 
   const startYearOptions = useMemo(() => {
@@ -238,7 +249,7 @@ export function DegreePlannerClient({
     for (const s of bootstrap.subjects) {
       seen.set(s.code, s.faculty ?? null);
     }
-    for (const c of bootstrap.courses) {
+    for (const c of catalogCourses) {
       if (!c.subject) continue;
       if (!seen.has(c.subject) || (!seen.get(c.subject) && c.faculty)) {
         seen.set(c.subject, c.faculty ?? null);
@@ -248,7 +259,7 @@ export function DegreePlannerClient({
       subjects: [...seen.keys()].sort(),
       subjectFaculty: seen,
     };
-  }, [bootstrap.subjects, bootstrap.courses]);
+  }, [bootstrap.subjects, catalogCourses]);
 
   const programCacheRef = useRef<Map<string, DegreeProgramDetail>>(
     new Map(initialProgram ? [[initialProgram.program_id, initialProgram]] : []),
@@ -453,6 +464,9 @@ export function DegreePlannerClient({
   const degreeEditContainerRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
   const activePickerTermRef = useRef<number | null>(null);
+  const [activePickerTermIndex, setActivePickerTermIndex] = useState<
+    number | null
+  >(null);
   const [headerHeight, setHeaderHeight] = useState(152);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1920,12 +1934,16 @@ export function DegreePlannerClient({
     setPlansMenuOpen(false);
     setMenuOpen(false);
     setCarryPreviewOnAdd(true);
+    const baseDisplay = getBaseDegreeDisplayName(program);
     const matchingSummary =
-      bootstrap.programs.find((p) => p.program_id === program.program_id) ?? {
+      filterBaseDegreePrograms(bootstrap.programs).find(
+        (p) => p.program_id === program.program_id,
+      ) ?? {
         program_id: program.program_id,
         catalog_year: program.catalog_year,
-        name: program.name,
-        credential: program.credential,
+        name: baseDisplay,
+        credential:
+          program.credential === "Specialization" ? "Major" : program.credential,
         degree: program.degree,
         degree_abbrev: program.degree_abbrev,
         faculty: program.faculty,
@@ -1937,9 +1955,9 @@ export function DegreePlannerClient({
       startYear,
       availableCatalogYears,
     );
-    setNewPlanQuery(program.name);
+    setNewPlanQuery(baseDisplay);
     setNewPlanProgram(matchingSummary);
-    setNewPlanName(program.name);
+    setNewPlanName(baseDisplay);
     setNewPlanSpecializationId(specializationProgram?.program_id ?? "");
     setNewPlanMinorId(minorProgram?.program_id ?? "");
     setNewPlanStartYear(startYear);
@@ -3042,6 +3060,11 @@ export function DegreePlannerClient({
             initialQuery,
           });
         }}
+        activeTermIndex={
+          inModal && picker
+            ? (activePickerTermIndex ?? picker.termIndex)
+            : undefined
+        }
         inModal={inModal}
       />
     );
@@ -3084,8 +3107,8 @@ export function DegreePlannerClient({
               <span className="truncate font-semibold">
                 {program
                   ? isCurrentProgramSaved
-                    ? planName || program.name
-                    : program.name
+                    ? planName || getBaseDegreeDisplayName(program)
+                    : getBaseDegreeDisplayName(program)
                   : "Select plan"}
               </span>
               {catalogYear && (
@@ -3602,7 +3625,7 @@ export function DegreePlannerClient({
                   Preview
                 </span>
                 <span className="truncate font-medium text-ink">
-                  {program.name}
+                  {getBaseDegreeDisplayName(program)}
                 </span>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
@@ -5090,7 +5113,7 @@ export function DegreePlannerClient({
           minorProgram={minorProgram}
           terms={terms}
           model={picker.modelSource === "minor" ? minorModel : model}
-          catalogCourses={bootstrap.courses}
+          catalogCourses={catalogCourses}
           catalogMap={catalogMap}
           offeringsMap={offeringsMap}
           offeringContext={offeringContext}
@@ -5102,6 +5125,7 @@ export function DegreePlannerClient({
           subjectFaculty={subjectFaculty}
           onClose={() => {
             activePickerTermRef.current = null;
+            setActivePickerTermIndex(null);
             setPicker(null);
             setPickerTransferMode(false);
           }}
@@ -5115,6 +5139,7 @@ export function DegreePlannerClient({
           suppressEscape={Boolean(pendingRemoveCourse)}
           onSelectedTermChange={(ti) => {
             activePickerTermRef.current = ti;
+            setActivePickerTermIndex(ti);
           }}
           sidebarSlot={
             program && model ? renderRequirementsSidebar(true) : undefined

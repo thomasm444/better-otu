@@ -14,12 +14,14 @@ import {
   evaluatePlanRequirements,
   expandWithEquivalents,
   findEquivalentInSet,
+  futureOfferingCaveat,
   isOffered,
   matchesBucket,
   MAX_SLOTS_PER_TERM,
   offeredIn,
   parseSectionYearRange,
   placedTermIndex,
+  resolveActiveCourseCode,
   resolveCourseYearForSection,
   seasonsOf,
   termCalendarYear,
@@ -38,6 +40,7 @@ import type {
   UnscheduledItem,
 } from "@/lib/degree-types";
 import {
+  getBaseDegreeDisplayName,
   getSpecializationShortName,
   type SpecializationDelta,
 } from "@/lib/program-specializations";
@@ -78,6 +81,7 @@ type RequirementsSidebarProps = {
   onPickMinorBucket: (bucketKey: string) => void;
   onPlaceCourseInTerm: (termIndex: number, code: string) => void;
   onOpenMinorSearch: (initialQuery?: string) => void;
+  activeTermIndex?: number;
   inModal?: boolean;
 };
 
@@ -136,6 +140,7 @@ export function RequirementsSidebar({
   onPickMinorBucket,
   onPlaceCourseInTerm,
   onOpenMinorSearch,
+  activeTermIndex,
   inModal = false,
 }: RequirementsSidebarProps) {
   const [minorQuery, setMinorQuery] = useState("");
@@ -155,6 +160,21 @@ export function RequirementsSidebar({
   const [expandedChoiceGroups, setExpandedChoiceGroups] = useState<
     Record<string, boolean>
   >({});
+  const [hideCompletedChoiceGroups, setHideCompletedChoiceGroups] =
+    useState(true);
+  const [sectionOpenOverrides, setSectionOpenOverrides] = useState<
+    Record<string, boolean>
+  >({});
+  const isSectionOpen = (sectionKey: string, defaultOpen: boolean) =>
+    sectionKey in sectionOpenOverrides
+      ? sectionOpenOverrides[sectionKey]
+      : defaultOpen;
+  const toggleSectionOpen = (sectionKey: string, defaultOpen: boolean) => {
+    setSectionOpenOverrides((prev) => {
+      const current = sectionKey in prev ? prev[sectionKey] : defaultOpen;
+      return { ...prev, [sectionKey]: !current };
+    });
+  };
 
   const programCourseYear = useMemo(() => {
     const map = new Map<string, number>();
@@ -225,9 +245,22 @@ export function RequirementsSidebar({
         calendarYear: calYear,
         context: offeringContext,
       });
+      const hasCaveat =
+        runs &&
+        Boolean(
+          futureOfferingCaveat(
+            code,
+            t.season,
+            calYear,
+            offeringsMap,
+            customs,
+            offeringContext,
+          ),
+        );
       const hasEmpty = t.slots.includes(null);
       const yearMatch = t.year === targetYear ? 4 : t.year > targetYear ? 1 : 0;
-      const score = (runs ? 5 : 0) + yearMatch + (hasEmpty ? 2 : 0);
+      const score =
+        (runs ? (hasCaveat ? 4 : 6) : 0) + yearMatch + (hasEmpty ? 2 : 0);
       if (score > bestScore) {
         bestScore = score;
         bestIndex = i;
@@ -372,15 +405,45 @@ export function RequirementsSidebar({
     [specDelta],
   );
 
+  const activeTerm =
+    inModal && activeTermIndex !== undefined
+      ? (terms[activeTermIndex] ?? null)
+      : null;
+  const activeTermCalYear = activeTerm
+    ? termCalendarYear(startYear, activeTerm.year, activeTerm.season)
+    : null;
+
+  const resolveDisplayCourseList = (
+    codes: string[],
+    placedSet: Set<string>,
+  ): Array<{ code: string; formerCode?: string }> => {
+    const out: Array<{ code: string; formerCode?: string }> = [];
+    const seen = new Set<string>();
+    for (const rawCode of codes) {
+      const active = placedSet.has(rawCode)
+        ? rawCode
+        : resolveActiveCourseCode(rawCode, offeringsMap, catalogMap);
+      if (seen.has(active)) continue;
+      seen.add(active);
+      out.push({
+        code: active,
+        formerCode: active !== rawCode ? rawCode : undefined,
+      });
+    }
+    return out;
+  };
+
   const renderCourseOptionRow = ({
     rowKey,
     code,
+    formerCode,
     placedSet,
     accent,
     compact = false,
   }: {
     rowKey: string;
     code: string;
+    formerCode?: string;
     placedSet: Set<string>;
     accent: "major" | "spec" | "minor";
     compact?: boolean;
@@ -394,13 +457,44 @@ export function RequirementsSidebar({
     const isMajor = accent === "major";
     const isSpec = accent === "spec";
     const isSpecInMajor = isMajor && specCourseSet.has(code);
+    const isUnavailableInActiveTerm =
+      Boolean(
+        activeTerm &&
+          activeTermCalYear !== null &&
+          !picked &&
+          offeringsMap.size > 0,
+      ) &&
+      (!isOffered(code, offeringsMap, customs) ||
+        !offeredIn(code, activeTerm!.season, offeringsMap, customs, {
+          calendarYear: activeTermCalYear!,
+          context: offeringContext,
+        }));
+    const activeTermCaveat =
+      activeTerm &&
+      activeTermCalYear !== null &&
+      !picked &&
+      !isUnavailableInActiveTerm &&
+      offeringsMap.size > 0
+        ? futureOfferingCaveat(
+            code,
+            activeTerm.season,
+            activeTermCalYear,
+            offeringsMap,
+            customs,
+            offeringContext,
+          )
+        : null;
 
     return (
       <li
         key={rowKey}
         className={compact ? "py-0.5 text-[11px]" : "py-0.5 text-[12px]"}
       >
-        <div className="flex items-center gap-1.5">
+        <div
+          className={`flex items-center gap-1.5 transition-opacity ${
+            isUnavailableInActiveTerm && !isAdding ? "opacity-40" : ""
+          }`}
+        >
           <span
             className={`w-3 shrink-0 text-center text-[10.5px] ${
               picked
@@ -414,11 +508,13 @@ export function RequirementsSidebar({
             className={`shrink-0 font-mono font-medium ${
               compact ? "text-[10.5px]" : "text-[11px]"
             } ${
-              isSpec || isSpecInMajor
-                ? "text-teal-700 dark:text-teal-300"
-                : isMajor
-                  ? "text-sky-700 dark:text-sky-300"
-                  : "text-violet-700 dark:text-violet-300"
+              isUnavailableInActiveTerm
+                ? "text-slate-400 dark:text-slate-500"
+                : isSpec || isSpecInMajor
+                  ? "text-teal-700 dark:text-teal-300"
+                  : isMajor
+                    ? "text-sky-700 dark:text-sky-300"
+                    : "text-violet-700 dark:text-violet-300"
             }`}
           >
             {code}
@@ -427,23 +523,45 @@ export function RequirementsSidebar({
             className={`min-w-0 flex-1 truncate ${
               compact ? "text-[11px]" : "text-[11.5px]"
             } ${
-              picked
+              picked || isUnavailableInActiveTerm
                 ? "text-slate-400 dark:text-slate-500"
                 : "text-slate-700 dark:text-slate-300"
             }`}
-            title={
-              course?.title
-                ? matchedCode && matchedCode !== code
+            title={(() => {
+              const titleWithFormer =
+                formerCode && !picked && course?.title
+                  ? `${code} — ${course.title} (formerly ${formerCode})`
+                  : course?.title
+                    ? `${code} — ${course.title}`
+                    : code;
+              const base =
+                matchedCode && matchedCode !== code && course?.title
                   ? `${code} — ${course.title} (satisfied by ${matchedCode})`
-                  : `${code} — ${course.title}`
-                : code
-            }
+                  : titleWithFormer;
+              if (
+                isUnavailableInActiveTerm &&
+                activeTerm &&
+                activeTermCalYear !== null
+              ) {
+                return `${base} — Not offered in ${activeTerm.season} ${activeTermCalYear}`;
+              }
+              return activeTermCaveat ? `${base} — ${activeTermCaveat}` : base;
+            })()}
           >
             {course?.title ?? "Course title unavailable"}
           </span>
           {isSpecInMajor && (
             <span className="shrink-0 rounded-full bg-teal-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
               Spec
+            </span>
+          )}
+          {activeTermCaveat && (
+            <span
+              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-amber-100 text-[10px] font-bold text-amber-700 dark:bg-amber-950/80 dark:text-amber-300"
+              title={`Notice: ${activeTermCaveat}`}
+              aria-label={`Notice: ${activeTermCaveat}`}
+            >
+              ⚠
             </span>
           )}
           {picked && placedTerm ? (
@@ -718,8 +836,9 @@ export function RequirementsSidebar({
     };
   }, [specializationProgram, specDelta, placed, equivMap, baseProgram.sections]);
 
+  const baseDisplayName = getBaseDegreeDisplayName(baseProgram);
   const subheader = [
-    baseProgram.name,
+    baseDisplayName,
     specializationProgram
       ? getSpecializationShortName(specializationProgram)
       : null,
@@ -980,75 +1099,133 @@ export function RequirementsSidebar({
       {activeTab === "major" ? (
       <div className="space-y-1 p-2.5 pb-4">
         {/* Required courses */}
-        <details className="group" open>
-          <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-            <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-              ▸
-            </span>
-            <span>Required courses</span>
-            <span
-              className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
-                doneRequired.length === model.required.length
-                  ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
-                  : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
-              }`}
+        {(() => {
+          const isComplete =
+            model.required.length > 0 &&
+            doneRequired.length === model.required.length;
+          const defaultOpen = !isComplete;
+          return (
+            <details
+              className="group"
+              open={isSectionOpen("major-required", defaultOpen)}
             >
-              {doneRequired.length}/{model.required.length}
-            </span>
-          </summary>
-          <ul className="mb-1.5 space-y-0.5 pl-4 pr-1">
-            {model.required.map((r) =>
-              renderCourseOptionRow({
-                rowKey: `major-req:${r.code}`,
-                code: r.code,
-                placedSet: placed,
-                accent: "major",
-              }),
-            )}
-          </ul>
-        </details>
+              <summary
+                onClick={(e) => {
+                  e.preventDefault();
+                  toggleSectionOpen("major-required", defaultOpen);
+                }}
+                className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+              >
+                <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                  ▸
+                </span>
+                <span>Required courses</span>
+                <span
+                  className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
+                    isComplete
+                      ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                      : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
+                  }`}
+                >
+                  {doneRequired.length}/{model.required.length}
+                </span>
+              </summary>
+              <ul className="mb-1.5 space-y-0.5 pl-4 pr-1">
+                {resolveDisplayCourseList(
+                  model.required.map((r) => r.code),
+                  placed,
+                ).map((item) =>
+                  renderCourseOptionRow({
+                    rowKey: `major-req:${item.code}`,
+                    code: item.code,
+                    formerCode: item.formerCode,
+                    placedSet: placed,
+                    accent: "major",
+                  }),
+                )}
+              </ul>
+            </details>
+          );
+        })()}
 
         {/* Choice groups */}
-        {model.chooseGroups.length > 0 && (
-          <details className="group">
-            <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-              <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-                ▸
-              </span>
-              <span>Choice groups</span>
-              {(() => {
-                const doneGroups = model.chooseGroups.filter(
-                  (g) => (chooseHits.get(g.id) ?? 0) >= g.required,
-                ).length;
-                return (
+        {model.chooseGroups.length > 0 &&
+          (() => {
+            const doneGroups = model.chooseGroups.filter(
+              (g) => (chooseHits.get(g.id) ?? 0) >= g.required,
+            ).length;
+            const isComplete = doneGroups === model.chooseGroups.length;
+            const defaultOpen = !isComplete;
+            const canHideCompleted =
+              doneGroups > 0 && doneGroups < model.chooseGroups.length;
+            const hidingCompleted =
+              canHideCompleted && hideCompletedChoiceGroups;
+            const visibleChooseGroups = hidingCompleted
+              ? model.chooseGroups.filter(
+                  (g) => (chooseHits.get(g.id) ?? 0) < g.required,
+                )
+              : model.chooseGroups;
+            return (
+              <details
+                className="group"
+                open={isSectionOpen("major-choose", defaultOpen)}
+              >
+                <summary
+                  onClick={(e) => {
+                    e.preventDefault();
+                    toggleSectionOpen("major-choose", defaultOpen);
+                  }}
+                  className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+                >
+                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                    ▸
+                  </span>
+                  <span>Choice groups</span>
                   <span
                     className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
-                      doneGroups === model.chooseGroups.length
+                      isComplete
                         ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
                         : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
                     }`}
                   >
                     {doneGroups}/{model.chooseGroups.length}
                   </span>
-                );
-              })()}
-            </summary>
+                </summary>
             <div className="space-y-2 pl-3 pr-1 pb-1">
-              {model.chooseGroups.map((group) => {
+              {canHideCompleted && (
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setHideCompletedChoiceGroups((prev) => !prev)
+                    }
+                    className="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  >
+                    {hidingCompleted
+                      ? `Show ${doneGroups} completed`
+                      : `Hide ${doneGroups} completed`}
+                  </button>
+                </div>
+              )}
+              {visibleChooseGroups.map((group) => {
                 const hitCount = chooseHits.get(group.id) ?? 0;
                 const ok = hitCount >= group.required;
-                const available = group.options.filter((c) =>
-                  isOffered(c, offeringsMap, customs),
+                const resolvedOptions = resolveDisplayCourseList(
+                  group.options,
+                  placed,
                 );
-                const hidden = group.options.length - available.length;
-                const listCodes =
-                  available.length > 0 ? available : group.options;
+                const available = resolvedOptions.filter((item) =>
+                  isOffered(item.code, offeringsMap, customs),
+                );
+                const hidden = resolvedOptions.length - available.length;
+                const listItems =
+                  available.length > 0 ? available : resolvedOptions;
                 const groupKey = `major-choose:${group.id}`;
                 const expanded = Boolean(expandedChoiceGroups[groupKey]);
-                const visibleCodes =
-                  expanded || listCodes.length <= 6
-                    ? listCodes
-                    : listCodes.slice(0, 6);
+                const visibleItems =
+                  expanded || listItems.length <= 6
+                    ? listItems
+                    : listItems.slice(0, 6);
                 return (
                   <div
                     key={group.id}
@@ -1069,10 +1246,11 @@ export function RequirementsSidebar({
                       </span>
                     </div>
                     <ul className="space-y-0.5">
-                      {visibleCodes.map((code) =>
+                      {visibleItems.map((item) =>
                         renderCourseOptionRow({
-                          rowKey: `major-choose:${group.id}:${code}`,
-                          code,
+                          rowKey: `major-choose:${group.id}:${item.code}`,
+                          code: item.code,
+                          formerCode: item.formerCode,
                           placedSet: placed,
                           accent: "major",
                           compact: true,
@@ -1084,9 +1262,9 @@ export function RequirementsSidebar({
                         Or: {group.elective.label}
                       </div>
                     )}
-                    {(listCodes.length > 6 || hidden > 0) && (
+                    {(listItems.length > 6 || hidden > 0) && (
                       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-                        {listCodes.length > 6 ? (
+                        {listItems.length > 6 ? (
                           <button
                             type="button"
                             onClick={() => toggleChoiceGroupExpanded(groupKey)}
@@ -1094,7 +1272,7 @@ export function RequirementsSidebar({
                           >
                             {expanded
                               ? "Show fewer ▴"
-                              : `Show all ${listCodes.length} options ▾`}
+                              : `Show all ${listItems.length} options ▾`}
                           </button>
                         ) : (
                           <span />
@@ -1114,80 +1292,100 @@ export function RequirementsSidebar({
               })}
             </div>
           </details>
-        )}
+            );
+          })()}
 
         {/* Electives */}
-        {model.buckets.length > 0 && (
-          <details className="group" open>
-            <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-              <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-                ▸
-              </span>
-              <span>Electives</span>
-              {(() => {
-                const doneBuckets = model.buckets.filter(
-                  (b) =>
-                    (majorElectiveAllocations.get(b.key)?.credits ?? 0) >=
-                    b.credits,
-                ).length;
-                return (
+        {model.buckets.length > 0 &&
+          (() => {
+            const doneBuckets = model.buckets.filter(
+              (b) =>
+                (majorElectiveAllocations.get(b.key)?.credits ?? 0) >=
+                b.credits,
+            ).length;
+            const isComplete = doneBuckets === model.buckets.length;
+            const defaultOpen = !isComplete;
+            return (
+              <details
+                className="group"
+                open={isSectionOpen("major-electives", defaultOpen)}
+              >
+                <summary
+                  onClick={(e) => {
+                    e.preventDefault();
+                    toggleSectionOpen("major-electives", defaultOpen);
+                  }}
+                  className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+                >
+                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                    ▸
+                  </span>
+                  <span>Electives</span>
                   <span
                     className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
-                      doneBuckets === model.buckets.length
+                      isComplete
                         ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
                         : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
                     }`}
                   >
                     {doneBuckets}/{model.buckets.length}
                   </span>
-                );
-              })()}
-            </summary>
-            <div className="space-y-1">
-              {model.buckets.map((b) =>
-                renderBucket(
-                  b,
-                  majorElectiveAllocations.get(b.key),
-                  freeCodes,
-                  onPickBucket,
-                  "major",
-                ),
-              )}
-            </div>
-          </details>
-        )}
+                </summary>
+                <div className="space-y-1">
+                  {model.buckets.map((b) =>
+                    renderBucket(
+                      b,
+                      majorElectiveAllocations.get(b.key),
+                      freeCodes,
+                      onPickBucket,
+                      "major",
+                    ),
+                  )}
+                </div>
+              </details>
+            );
+          })()}
 
         {/* Elective mix (Breadth) */}
-        {model.breadth.length > 0 && (
-          <details className="group" open>
-            <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-              <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-                ▸
-              </span>
-              <span>Elective mix (Breadth)</span>
-              {(() => {
-                const done = model.breadth.filter((b) => {
-                  const assigned =
-                    breadthAssignment.assignedByBucket.get(b.key) ?? [];
-                  const credits = assigned.reduce(
-                    (sum, code) => sum + creditsOf(code, catalogMap, customs),
-                    0,
-                  );
-                  return credits >= b.credits;
-                }).length;
-                return (
+        {model.breadth.length > 0 &&
+          (() => {
+            const doneBreadth = model.breadth.filter((b) => {
+              const assigned =
+                breadthAssignment.assignedByBucket.get(b.key) ?? [];
+              const credits = assigned.reduce(
+                (sum, code) => sum + creditsOf(code, catalogMap, customs),
+                0,
+              );
+              return credits >= b.credits;
+            }).length;
+            const isComplete = doneBreadth === model.breadth.length;
+            const defaultOpen = !isComplete;
+            return (
+              <details
+                className="group"
+                open={isSectionOpen("major-breadth", defaultOpen)}
+              >
+                <summary
+                  onClick={(e) => {
+                    e.preventDefault();
+                    toggleSectionOpen("major-breadth", defaultOpen);
+                  }}
+                  className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+                >
+                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                    ▸
+                  </span>
+                  <span>Elective mix (Breadth)</span>
                   <span
                     className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
-                      done === model.breadth.length
+                      isComplete
                         ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
                         : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
                     }`}
                   >
-                    {done}/{model.breadth.length}
+                    {doneBreadth}/{model.breadth.length}
                   </span>
-                );
-              })()}
-            </summary>
+                </summary>
             <p className="px-2 pb-1 pl-5 text-[11.5px] text-slate-500 dark:text-slate-400">
               Mutually exclusive — drag courses between eligible buckets to
               rearrange.
@@ -1396,7 +1594,8 @@ export function RequirementsSidebar({
               })}
             </div>
           </details>
-        )}
+            );
+          })()}
 
         {/* Level & credit rules (from Note:) */}
         {(degreeRules.rules.maxFirstYearCredits !== null ||
@@ -1560,7 +1759,7 @@ export function RequirementsSidebar({
                     : "Add a specialization"}
                 </div>
                 <p className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">
-                  Specialization requirements merge into your {baseProgram.name} plan.
+                  Specialization requirements merge into your {baseDisplayName} plan.
                 </p>
               </div>
               {specializationProgram && (
@@ -1577,7 +1776,7 @@ export function RequirementsSidebar({
             <div className="max-h-72 divide-y divide-slate-100 overflow-auto rounded-xl border border-slate-200/80 bg-slate-50/40 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/40">
               {specializationOptions.length === 0 ? (
                 <div className="p-4 text-center text-xs text-slate-500">
-                  No specializations available for {baseProgram.name} ({baseProgram.catalog_year}).
+                  No specializations available for {baseDisplayName} ({baseProgram.catalog_year}).
                 </div>
               ) : (
                 specializationOptions.map((spec) => {
@@ -1623,7 +1822,9 @@ export function RequirementsSidebar({
                     {getSpecializationShortName(specializationProgram)}
                   </div>
                   <div className="mt-0.5 text-[11px] font-medium text-teal-700 tabular-nums dark:text-teal-300">
-                    {specStats.completedSteps}/{specStats.totalSteps} specialization courses checked
+                    {specStats.totalSteps > 0
+                      ? `${specStats.completedSteps}/${specStats.totalSteps} specialization courses checked`
+                      : "All courses for this specialization are tracked in the Major tab."}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -1648,75 +1849,138 @@ export function RequirementsSidebar({
             </div>
 
             {/* Specialization Required Courses */}
-            {specDelta.addedRequired.length > 0 && (
-              <details className="group" open>
-                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-                    ▸
-                  </span>
-                  <span>Required specialization courses</span>
-                  <span
-                    className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
-                      specStats.doneAddedReq.length === specDelta.addedRequired.length
-                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
-                        : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
-                    }`}
+            {specDelta.addedRequired.length > 0 &&
+              (() => {
+                const isComplete =
+                  specStats.doneAddedReq.length ===
+                  specDelta.addedRequired.length;
+                const defaultOpen = !isComplete;
+                return (
+                  <details
+                    className="group"
+                    open={isSectionOpen("spec-required", defaultOpen)}
                   >
-                    {specStats.doneAddedReq.length}/{specDelta.addedRequired.length}
-                  </span>
-                </summary>
-                <ul className="mb-1.5 space-y-1 pl-4 pr-1">
-                  {specDelta.addedRequired.map((r) =>
-                    renderCourseOptionRow({
-                      rowKey: `spec-req:${r.code}`,
-                      code: r.code,
-                      placedSet: placed,
-                      accent: "spec",
-                    }),
-                  )}
-                </ul>
-              </details>
-            )}
+                    <summary
+                      onClick={(e) => {
+                        e.preventDefault();
+                        toggleSectionOpen("spec-required", defaultOpen);
+                      }}
+                      className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+                    >
+                      <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                        ▸
+                      </span>
+                      <span>Required specialization courses</span>
+                      <span
+                        className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
+                          isComplete
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                            : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
+                        }`}
+                      >
+                        {specStats.doneAddedReq.length}/
+                        {specDelta.addedRequired.length}
+                      </span>
+                    </summary>
+                    <ul className="mb-1.5 space-y-1 pl-4 pr-1">
+                      {resolveDisplayCourseList(
+                        specDelta.addedRequired.map((r) => r.code),
+                        placed,
+                      ).map((item) =>
+                        renderCourseOptionRow({
+                          rowKey: `spec-req:${item.code}`,
+                          code: item.code,
+                          formerCode: item.formerCode,
+                          placedSet: placed,
+                          accent: "spec",
+                        }),
+                      )}
+                    </ul>
+                  </details>
+                );
+              })()}
 
             {/* Specialization Choice Groups */}
-            {specDelta.addedChooseGroups.length > 0 && (
-              <details className="group" open>
-                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-                    ▸
-                  </span>
-                  <span>Specialization choices</span>
-                  {(() => {
-                    const doneGroups = specDelta.addedChooseGroups.filter(
+            {specDelta.addedChooseGroups.length > 0 &&
+              (() => {
+                const doneGroups = specDelta.addedChooseGroups.filter(
+                  (g) =>
+                    g.options.filter((c) =>
+                      Boolean(findEquivalentInSet(c, placed, equivMap)),
+                    ).length >= g.required,
+                ).length;
+                const isComplete =
+                  doneGroups === specDelta.addedChooseGroups.length;
+                const defaultOpen = !isComplete;
+                const canHideCompleted =
+                  doneGroups > 0 &&
+                  doneGroups < specDelta.addedChooseGroups.length;
+                const hidingCompleted =
+                  canHideCompleted && hideCompletedChoiceGroups;
+                const visibleSpecGroups = hidingCompleted
+                  ? specDelta.addedChooseGroups.filter(
                       (g) =>
                         g.options.filter((c) =>
                           Boolean(findEquivalentInSet(c, placed, equivMap)),
-                        ).length >= g.required,
-                    ).length;
-                    return (
+                        ).length < g.required,
+                    )
+                  : specDelta.addedChooseGroups;
+                return (
+                  <details
+                    className="group"
+                    open={isSectionOpen("spec-choose", defaultOpen)}
+                  >
+                    <summary
+                      onClick={(e) => {
+                        e.preventDefault();
+                        toggleSectionOpen("spec-choose", defaultOpen);
+                      }}
+                      className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+                    >
+                      <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                        ▸
+                      </span>
+                      <span>Specialization choices</span>
                       <span
                         className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
-                          doneGroups === specDelta.addedChooseGroups.length
+                          isComplete
                             ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
                             : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
                         }`}
                       >
                         {doneGroups}/{specDelta.addedChooseGroups.length}
                       </span>
-                    );
-                  })()}
-                </summary>
+                    </summary>
                 <div className="space-y-2.5 pl-3 pr-1 pb-1">
-                  {specDelta.addedChooseGroups.map((group) => {
+                  {canHideCompleted && (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setHideCompletedChoiceGroups((prev) => !prev)
+                        }
+                        className="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                      >
+                        {hidingCompleted
+                          ? `Show ${doneGroups} completed`
+                          : `Hide ${doneGroups} completed`}
+                      </button>
+                    </div>
+                  )}
+                  {visibleSpecGroups.map((group) => {
                     const hits = group.options.filter((c) =>
                       Boolean(findEquivalentInSet(c, placed, equivMap)),
                     );
                     const ok = hits.length >= group.required;
-                    const available = group.options.filter((c) =>
-                      isOffered(c, offeringsMap, customs),
+                    const resolvedOptions = resolveDisplayCourseList(
+                      group.options,
+                      placed,
                     );
-                    const listCodes =
-                      available.length > 0 ? available : group.options;
+                    const available = resolvedOptions.filter((item) =>
+                      isOffered(item.code, offeringsMap, customs),
+                    );
+                    const listItems =
+                      available.length > 0 ? available : resolvedOptions;
                     return (
                       <div
                         key={group.id}
@@ -1737,10 +2001,11 @@ export function RequirementsSidebar({
                           </span>
                         </div>
                         <ul className="space-y-1">
-                          {listCodes.map((code) =>
+                          {listItems.map((item) =>
                             renderCourseOptionRow({
-                              rowKey: `spec-choose:${group.id}:${code}`,
-                              code,
+                              rowKey: `spec-choose:${group.id}:${item.code}`,
+                              code: item.code,
+                              formerCode: item.formerCode,
                               placedSet: placed,
                               accent: "spec",
                             }),
@@ -1751,7 +2016,8 @@ export function RequirementsSidebar({
                   })}
                 </div>
               </details>
-            )}
+                );
+              })()}
 
             {/* Replaced Base Courses */}
             {specDelta.removedRequired.length > 0 && (
@@ -1919,75 +2185,135 @@ export function RequirementsSidebar({
             </div>
 
             {/* Minor Required Courses */}
-            {minorModel.required.length > 0 && (
-              <details className="group" open>
-                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-                    ▸
-                  </span>
-                  <span>Required minor courses</span>
-                  <span
-                    className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
-                      minorStats.doneReq.length === minorModel.required.length
-                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
-                        : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
-                    }`}
+            {minorModel.required.length > 0 &&
+              (() => {
+                const isComplete =
+                  minorStats.doneReq.length === minorModel.required.length;
+                const defaultOpen = !isComplete;
+                return (
+                  <details
+                    className="group"
+                    open={isSectionOpen("minor-required", defaultOpen)}
                   >
-                    {minorStats.doneReq.length}/{minorModel.required.length}
-                  </span>
-                </summary>
-                <ul className="mb-1.5 space-y-1 pl-4 pr-1">
-                  {minorModel.required.map((r) =>
-                    renderCourseOptionRow({
-                      rowKey: `req:${r.code}`,
-                      code: r.code,
-                      placedSet: placed,
-                      accent: "minor",
-                    }),
-                  )}
-                </ul>
-              </details>
-            )}
+                    <summary
+                      onClick={(e) => {
+                        e.preventDefault();
+                        toggleSectionOpen("minor-required", defaultOpen);
+                      }}
+                      className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+                    >
+                      <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                        ▸
+                      </span>
+                      <span>Required minor courses</span>
+                      <span
+                        className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
+                          isComplete
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                            : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
+                        }`}
+                      >
+                        {minorStats.doneReq.length}/{minorModel.required.length}
+                      </span>
+                    </summary>
+                    <ul className="mb-1.5 space-y-1 pl-4 pr-1">
+                      {resolveDisplayCourseList(
+                        minorModel.required.map((r) => r.code),
+                        placed,
+                      ).map((item) =>
+                        renderCourseOptionRow({
+                          rowKey: `req:${item.code}`,
+                          code: item.code,
+                          formerCode: item.formerCode,
+                          placedSet: placed,
+                          accent: "minor",
+                        }),
+                      )}
+                    </ul>
+                  </details>
+                );
+              })()}
 
             {/* Minor Electives (Choose From) */}
-            {minorModel.chooseGroups.length > 0 && (
-              <details className="group" open>
-                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-                    ▸
-                  </span>
-                  <span>Minor electives (choose from)</span>
-                  {(() => {
-                    const doneGroups = minorModel.chooseGroups.filter(
+            {minorModel.chooseGroups.length > 0 &&
+              (() => {
+                const doneGroups = minorModel.chooseGroups.filter(
+                  (g) =>
+                    g.options.filter((c) =>
+                      Boolean(findEquivalentInSet(c, placed, equivMap)),
+                    ).length >= g.required,
+                ).length;
+                const isComplete = doneGroups === minorModel.chooseGroups.length;
+                const defaultOpen = !isComplete;
+                const canHideCompleted =
+                  doneGroups > 0 &&
+                  doneGroups < minorModel.chooseGroups.length;
+                const hidingCompleted =
+                  canHideCompleted && hideCompletedChoiceGroups;
+                const visibleMinorGroups = hidingCompleted
+                  ? minorModel.chooseGroups.filter(
                       (g) =>
                         g.options.filter((c) =>
                           Boolean(findEquivalentInSet(c, placed, equivMap)),
-                        ).length >= g.required,
-                    ).length;
-                    return (
+                        ).length < g.required,
+                    )
+                  : minorModel.chooseGroups;
+                return (
+                  <details
+                    className="group"
+                    open={isSectionOpen("minor-choose", defaultOpen)}
+                  >
+                    <summary
+                      onClick={(e) => {
+                        e.preventDefault();
+                        toggleSectionOpen("minor-choose", defaultOpen);
+                      }}
+                      className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+                    >
+                      <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                        ▸
+                      </span>
+                      <span>Minor electives (choose from)</span>
                       <span
                         className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
-                          doneGroups === minorModel.chooseGroups.length
+                          isComplete
                             ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
                             : "bg-amber-50 text-amber-700 dark:bg-amber-950/50 dark:text-amber-400"
                         }`}
                       >
                         {doneGroups}/{minorModel.chooseGroups.length}
                       </span>
-                    );
-                  })()}
-                </summary>
+                    </summary>
                 <div className="space-y-2.5 pl-3 pr-1 pb-1">
-                  {minorModel.chooseGroups.map((group) => {
+                  {canHideCompleted && (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setHideCompletedChoiceGroups((prev) => !prev)
+                        }
+                        className="rounded-md px-1.5 py-0.5 text-[10.5px] font-medium text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                      >
+                        {hidingCompleted
+                          ? `Show ${doneGroups} completed`
+                          : `Hide ${doneGroups} completed`}
+                      </button>
+                    </div>
+                  )}
+                  {visibleMinorGroups.map((group) => {
                     const hits = group.options.filter((c) =>
                       Boolean(findEquivalentInSet(c, placed, equivMap)),
                     );
                     const ok = hits.length >= group.required;
-                    const available = group.options.filter((c) =>
-                      isOffered(c, offeringsMap, customs),
+                    const resolvedOptions = resolveDisplayCourseList(
+                      group.options,
+                      placed,
                     );
-                    const listCodes =
-                      available.length > 0 ? available : group.options;
+                    const available = resolvedOptions.filter((item) =>
+                      isOffered(item.code, offeringsMap, customs),
+                    );
+                    const listItems =
+                      available.length > 0 ? available : resolvedOptions;
                     return (
                       <div
                         key={group.id}
@@ -2008,10 +2334,11 @@ export function RequirementsSidebar({
                           </span>
                         </div>
                         <ul className="space-y-1">
-                          {listCodes.map((code) =>
+                          {listItems.map((item) =>
                             renderCourseOptionRow({
-                              rowKey: `choose:${group.id}:${code}`,
-                              code,
+                              rowKey: `choose:${group.id}:${item.code}`,
+                              code: item.code,
+                              formerCode: item.formerCode,
                               placedSet: placed,
                               accent: "minor",
                             }),
@@ -2022,33 +2349,59 @@ export function RequirementsSidebar({
                   })}
                 </div>
               </details>
-            )}
+                );
+              })()}
 
             {/* Minor Elective Buckets */}
-            {minorModel.buckets.length > 0 && (
-              <details className="group" open>
-                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60">
-                  <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
-                    ▸
-                  </span>
-                  <span>Minor electives</span>
-                  <span className="ml-auto rounded-full bg-slate-100 px-2 py-0.5 tabular-nums text-[11px] font-semibold text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                    {minorModel.buckets.length}
-                  </span>
-                </summary>
-                <div className="space-y-1">
-                  {minorModel.buckets.map((b) =>
-                    renderBucket(
-                      b,
-                      minorStats.minorBucketAllocations.get(b.key),
-                      minorStats.minorFree,
-                      onPickMinorBucket,
-                      "minor",
-                    ),
-                  )}
-                </div>
-              </details>
-            )}
+            {minorModel.buckets.length > 0 &&
+              (() => {
+                const doneBuckets = minorModel.buckets.filter(
+                  (b) =>
+                    (minorStats.minorBucketAllocations.get(b.key)?.credits ??
+                      0) >= b.credits,
+                ).length;
+                const isComplete = doneBuckets === minorModel.buckets.length;
+                const defaultOpen = !isComplete;
+                return (
+                  <details
+                    className="group"
+                    open={isSectionOpen("minor-electives", defaultOpen)}
+                  >
+                    <summary
+                      onClick={(e) => {
+                        e.preventDefault();
+                        toggleSectionOpen("minor-electives", defaultOpen);
+                      }}
+                      className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-2 py-2 text-[13px] font-semibold text-slate-800 transition-colors hover:bg-slate-50/90 dark:text-slate-100 dark:hover:bg-slate-800/60"
+                    >
+                      <span className="text-[10px] text-slate-400 transition-transform group-open:rotate-90">
+                        ▸
+                      </span>
+                      <span>Minor electives</span>
+                      <span
+                        className={`ml-auto rounded-full px-2 py-0.5 tabular-nums text-[11px] font-semibold ${
+                          isComplete
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-400"
+                            : "bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+                        }`}
+                      >
+                        {doneBuckets}/{minorModel.buckets.length}
+                      </span>
+                    </summary>
+                    <div className="space-y-1">
+                      {minorModel.buckets.map((b) =>
+                        renderBucket(
+                          b,
+                          minorStats.minorBucketAllocations.get(b.key),
+                          minorStats.minorFree,
+                          onPickMinorBucket,
+                          "minor",
+                        ),
+                      )}
+                    </div>
+                  </details>
+                );
+              })()}
 
             {/* Minor Elective Rules & Additional Course Notes (for calendar text minors) */}
             {minorStats.notes.length > 0 && (

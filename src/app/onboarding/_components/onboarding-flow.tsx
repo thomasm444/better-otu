@@ -115,6 +115,14 @@ export function OnboardingFlow({
     [programs],
   );
 
+  const degreeProgramsById = useMemo(() => {
+    const map = new Map<string, ProgramSummary>();
+    for (const p of allDegreePrograms) {
+      map.set(p.program_id, p);
+    }
+    return map;
+  }, [allDegreePrograms]);
+
   const allDegreeProgramIds = useMemo(
     () => new Set(allDegreePrograms.map((p) => p.program_id)),
     [allDegreePrograms],
@@ -141,8 +149,13 @@ export function OnboardingFlow({
   }, [derivedStartYear, availableCatalogYears]);
 
   const selectedDegree = useMemo(
-    () => (degreeProgramId ? (programsById.get(degreeProgramId) ?? null) : null),
-    [degreeProgramId, programsById],
+    () =>
+      degreeProgramId
+        ? (degreeProgramsById.get(degreeProgramId) ??
+          programsById.get(degreeProgramId) ??
+          null)
+        : null,
+    [degreeProgramId, degreeProgramsById, programsById],
   );
 
   const selectedSpecialization = useMemo(
@@ -167,6 +180,23 @@ export function OnboardingFlow({
       ),
     [selectedDegree, programs, targetCatalogYear],
   );
+
+  const availableDegreePlans = useMemo(() => {
+    if (!selectedDegree) return [];
+    const targetIdentity = programIdentityKey(selectedDegree);
+    const matching = allDegreePrograms.filter(
+      (p) =>
+        programIdentityKey(p) === targetIdentity &&
+        (p.catalog_year >= targetCatalogYear ||
+          p.program_id === selectedDegree.program_id),
+    );
+    return matching.sort((a, b) =>
+      a.catalog_year.localeCompare(b.catalog_year),
+    );
+  }, [selectedDegree, allDegreePrograms, targetCatalogYear]);
+
+  const effectiveCatalogYear =
+    selectedDegree?.catalog_year ?? targetCatalogYear;
 
   const steps = useMemo<OnboardingStep[]>(
     () =>
@@ -197,7 +227,9 @@ export function OnboardingFlow({
       ];
       const preservedIdentities = new Set<string>();
       for (const saved of orderedSaved) {
-        const savedProg = programsById.get(saved.program_id);
+        const savedProg =
+          degreeProgramsById.get(saved.program_id) ??
+          programsById.get(saved.program_id);
         if (!savedProg || !allDegreeProgramIds.has(savedProg.program_id)) continue;
         const identity = programIdentityKey(savedProg);
         if (preservedIdentities.has(identity)) continue;
@@ -210,6 +242,7 @@ export function OnboardingFlow({
   }, [
     allDegreePrograms,
     allDegreeProgramIds,
+    degreeProgramsById,
     targetCatalogYear,
     savedPlans,
     programsById,
@@ -218,10 +251,10 @@ export function OnboardingFlow({
   const minorOptions = useMemo(() => {
     const merged = mergeProgramsPreferringCatalogYear(
       allMinorPrograms,
-      targetCatalogYear,
+      effectiveCatalogYear,
     );
     return sortMinorPrograms(merged, "");
-  }, [allMinorPrograms, targetCatalogYear]);
+  }, [allMinorPrograms, effectiveCatalogYear]);
 
   useEffect(() => {
     if (!completed) return;
@@ -264,25 +297,26 @@ export function OnboardingFlow({
       }
     }
 
+    const finalCatalogYear = effectiveDegree?.catalog_year ?? nextCatalogYear;
     if (selectedSpecialization && effectiveDegree) {
       const candidateSpecs = getSpecializationsForBaseProgram(
         effectiveDegree,
         programs,
-        effectiveDegree.catalog_year,
+        finalCatalogYear,
       );
       const remappedSpec = findProgramInCatalogYear(
         candidateSpecs,
         selectedSpecialization,
-        effectiveDegree.catalog_year,
+        finalCatalogYear,
       );
       setSpecializationProgramId(remappedSpec ? remappedSpec.program_id : null);
     }
 
-    if (selectedMinor && selectedMinor.catalog_year !== nextCatalogYear) {
+    if (selectedMinor && selectedMinor.catalog_year !== finalCatalogYear) {
       const remappedMinor = findProgramInCatalogYear(
         allMinorPrograms,
         selectedMinor,
-        nextCatalogYear,
+        finalCatalogYear,
       );
       if (remappedMinor) {
         setMinorProgramId(remappedMinor.program_id);
@@ -292,7 +326,11 @@ export function OnboardingFlow({
 
   function handleSelectDegree(nextDegreeId: string | null) {
     setDegreeProgramId(nextDegreeId);
-    const nextDegree = nextDegreeId ? (programsById.get(nextDegreeId) ?? null) : null;
+    const nextDegree = nextDegreeId
+      ? (degreeProgramsById.get(nextDegreeId) ??
+        programsById.get(nextDegreeId) ??
+        null)
+      : null;
     if (!nextDegree) {
       setSpecializationProgramId(null);
       return;
@@ -307,6 +345,41 @@ export function OnboardingFlow({
       !nextSpecs.some((s) => s.program_id === specializationProgramId)
     ) {
       setSpecializationProgramId(null);
+    }
+  }
+
+  function handleSelectPlanYear(nextProgramId: string) {
+    const nextDegree =
+      degreeProgramsById.get(nextProgramId) ??
+      programsById.get(nextProgramId) ??
+      null;
+    if (!nextDegree) return;
+    setDegreeProgramId(nextDegree.program_id);
+
+    const nextCatYear = nextDegree.catalog_year;
+    if (selectedSpecialization) {
+      const nextSpecs = getSpecializationsForBaseProgram(
+        nextDegree,
+        programs,
+        nextCatYear,
+      );
+      const remappedSpec = findProgramInCatalogYear(
+        nextSpecs,
+        selectedSpecialization,
+        nextCatYear,
+      );
+      setSpecializationProgramId(remappedSpec ? remappedSpec.program_id : null);
+    }
+
+    if (selectedMinor && selectedMinor.catalog_year !== nextCatYear) {
+      const matchedMinor = findProgramInCatalogYear(
+        allMinorPrograms,
+        selectedMinor,
+        nextCatYear,
+      );
+      if (matchedMinor) {
+        setMinorProgramId(matchedMinor.program_id);
+      }
     }
   }
 
@@ -573,14 +646,57 @@ export function OnboardingFlow({
                       disabled={submitting}
                     />
                   </div>
+
+                  {availableDegreePlans.length > 1 && (
+                    <div className="mt-3.5 flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        Plan year
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="Course map plan year"
+                        className="flex flex-wrap gap-1.5"
+                      >
+                        {availableDegreePlans.map((plan) => {
+                          const isSelectedPlan =
+                            plan.program_id === selectedDegree?.program_id;
+                          return (
+                            <button
+                              key={plan.program_id}
+                              type="button"
+                              disabled={submitting}
+                              aria-pressed={isSelectedPlan}
+                              onClick={() =>
+                                handleSelectPlanYear(plan.program_id)
+                              }
+                              className={`rounded-lg border px-2.5 py-1 font-mono text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-[#003C71]/40 focus-visible:outline-none disabled:opacity-50 ${
+                                isSelectedPlan
+                                  ? "border-[#003C71] bg-[#EBF3FC] text-[#003C71] dark:border-sky-400 dark:bg-sky-950/60 dark:text-sky-200"
+                                  : "border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-400 dark:hover:border-slate-600 dark:hover:text-slate-200"
+                              }`}
+                            >
+                              {plan.catalog_year}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
               {currentStep === "specialization" && (
                 <div>
-                  <h1 className="text-xl font-semibold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
-                    What specialization are you taking?
-                  </h1>
+                  <div className="flex items-baseline justify-between gap-3">
+                    <h1 className="text-xl font-semibold tracking-tight text-slate-900 sm:text-2xl dark:text-white">
+                      What specialization are you taking?
+                    </h1>
+                    {selectedDegree && (
+                      <span className="shrink-0 font-mono text-xs text-slate-400 dark:text-slate-500">
+                        {selectedDegree.catalog_year}
+                      </span>
+                    )}
+                  </div>
 
                   <div className="mt-6">
                     <ProgramCombobox
