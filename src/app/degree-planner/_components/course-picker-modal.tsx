@@ -23,6 +23,7 @@ import {
   normalizeCode,
   offeredIn,
   offeringOf,
+  RECOMMENDED_EASY_ELECTIVE_CODES,
   seasonsOf,
   termCalendarYear,
 } from "@/lib/degree-planner";
@@ -31,6 +32,7 @@ import type {
   CustomCourse,
   DegreeProgramDetail,
   DegreeSubject,
+  ElectiveMatch,
   OfferingContext,
   OfferingEntry,
   PickerState,
@@ -91,6 +93,27 @@ function coopVariantKey(course: Pick<CatalogCourse, "code" | "title">): string |
   const titleKey = course.title.trim().toLowerCase();
   if (!titleKey || titleKey === course.code.trim().toLowerCase()) return null;
   return `${m[1].toUpperCase()}:${m[2]}:${titleKey}`;
+}
+
+interface CategoryFilterOption {
+  key: string;
+  label: string;
+  bucketMatch?: { label: string; credits: number; match: ElectiveMatch };
+  matches: (course: CatalogCourse) => boolean;
+}
+
+function isGenericAnyBucketMatch(
+  match: ElectiveMatch | null | undefined,
+): boolean {
+  if (!match) return true;
+  return (
+    !(match.subjects ?? []).length &&
+    !(match.exclude_subjects ?? []).length &&
+    !(match.faculties ?? []).length &&
+    !(match.exclude_faculties ?? []).length &&
+    !match.min_level &&
+    !match.max_level
+  );
 }
 
 const RECOMMENDATION_BADGE_STYLES: Record<CourseRecommendationKind, string> = {
@@ -238,8 +261,8 @@ export function CoursePickerModal({
   const [filterTerm, setFilterTerm] = useState(() => !picker.bucketKey);
   const [filterOffered, setFilterOffered] = useState(true);
   const [filterPrereq, setFilterPrereq] = useState(true);
-  const [filterBucket, setFilterBucket] = useState(() =>
-    Boolean(picker.bucketKey),
+  const [selectedCategoryKey, setSelectedCategoryKey] = useState<string | null>(
+    () => (picker.bucketKey ? `bucket:${picker.bucketKey}` : null),
   );
 
   const [customOpen, setCustomOpen] = useState(false);
@@ -434,6 +457,104 @@ export function CoursePickerModal({
         ? catalogCourses.filter((c) => !isGraduateCourse(c))
         : catalogCourses,
     [catalogCourses, isUndergradProgram],
+  );
+
+  const categoryOptions = useMemo<CategoryFilterOption[]>(() => {
+    const opts: CategoryFilterOption[] = [];
+    const seenLabels = new Set<string>();
+    const addOpt = (opt: CategoryFilterOption) => {
+      const labelKey = opt.label.trim().toLowerCase();
+      if (!labelKey || seenLabels.has(labelKey)) return;
+      seenLabels.add(labelKey);
+      opts.push(opt);
+    };
+
+    if (model && model.required.length > 0) {
+      const requiredSet = new Set<string>();
+      for (const r of model.required) {
+        requiredSet.add(r.code);
+        for (const eq of equivMap?.get(r.code) ?? []) {
+          requiredSet.add(eq);
+        }
+      }
+      addOpt({
+        key: "cat:required",
+        label: "Required",
+        matches: (c) => requiredSet.has(c.code),
+      });
+    }
+
+    if (model && model.chooseGroups.length > 0) {
+      const chooseSet = new Set<string>();
+      const chooseMatches: ElectiveMatch[] = [];
+      for (const g of model.chooseGroups) {
+        for (const optCode of g.options) {
+          chooseSet.add(optCode);
+          for (const eq of equivMap?.get(optCode) ?? []) {
+            chooseSet.add(eq);
+          }
+        }
+        if (g.elective?.match) {
+          chooseMatches.push(g.elective.match);
+        }
+      }
+      addOpt({
+        key: "cat:choose",
+        label: "One of / Choose",
+        matches: (c) =>
+          chooseSet.has(c.code) ||
+          chooseMatches.some((m) => matchesBucket(c, m)),
+      });
+    }
+
+    if (model) {
+      for (const pool of [model.buckets, model.breadth]) {
+        for (const item of pool) {
+          if (
+            !isGenericAnyBucketMatch(item.match) ||
+            item.key === picker.bucketKey
+          ) {
+            addOpt({
+              key: `bucket:${item.key}`,
+              label: item.label,
+              bucketMatch: item,
+              matches: (c) => matchesBucket(c, item.match),
+            });
+          }
+          for (const sub of item.subs) {
+            if (
+              !isGenericAnyBucketMatch(sub.match) ||
+              sub.key === picker.bucketKey
+            ) {
+              addOpt({
+                key: `bucket:${sub.key}`,
+                label: sub.label,
+                bucketMatch: sub,
+                matches: (c) => matchesBucket(c, sub.match),
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (
+      isUndergradProgram &&
+      visibleCatalogCourses.some((c) => RECOMMENDED_EASY_ELECTIVE_CODES.has(c.code))
+    ) {
+      addOpt({
+        key: "cat:easy",
+        label: "Easy elective",
+        matches: (c) => RECOMMENDED_EASY_ELECTIVE_CODES.has(c.code),
+      });
+    }
+
+    return opts;
+  }, [model, equivMap, picker.bucketKey, isUndergradProgram, visibleCatalogCourses]);
+
+  const selectedCategory = useMemo(
+    () => categoryOptions.find((opt) => opt.key === selectedCategoryKey) ?? null,
+    [categoryOptions, selectedCategoryKey],
   );
 
   // Unlinked co-op/work-term code transitions (e.g. SCCO 0999U -> SCCO 0999C)
@@ -636,8 +757,8 @@ export function CoursePickerModal({
         }),
       );
     }
-    if (filterBucket && bucket) {
-      rows = rows.filter((c) => matchesBucket(c, bucket.match));
+    if (selectedCategory) {
+      rows = rows.filter((c) => selectedCategory.matches(c));
     }
     if (query.trim()) {
       rows = rows.filter((c) =>
@@ -709,8 +830,7 @@ export function CoursePickerModal({
     placed,
     filterOffered,
     filterTerm,
-    filterBucket,
-    bucket,
+    selectedCategory,
     query,
     filterPrereq,
     offeringsMap,
@@ -762,7 +882,7 @@ export function CoursePickerModal({
         catalogMap,
         customs,
         equivMap,
-        activeBucket: filterBucket ? bucket : null,
+        activeBucket: selectedCategory?.bucketMatch ?? null,
       }),
     [
       programDetail,
@@ -772,8 +892,7 @@ export function CoursePickerModal({
       catalogMap,
       customs,
       equivMap,
-      filterBucket,
-      bucket,
+      selectedCategory,
     ],
   );
 
@@ -1644,20 +1763,6 @@ export function CoursePickerModal({
                   {chip.label}
                 </button>
               ))}
-              {bucket && (
-                <button
-                  type="button"
-                  aria-pressed={filterBucket}
-                  onClick={() => setFilterBucket((v) => !v)}
-                  className={`rounded-md border px-2 py-1 text-[11px] transition-colors sm:px-2.5 sm:text-xs ${
-                    filterBucket
-                      ? "border-accent-line bg-accent-soft font-medium text-accent-ink"
-                      : "border-line bg-surface text-ink-secondary hover:border-line-strong hover:text-ink"
-                  }`}
-                >
-                  Fits requirement
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => openCustomForm(query)}
@@ -1667,6 +1772,36 @@ export function CoursePickerModal({
                 + Custom course
               </button>
             </div>
+
+            {categoryOptions.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-medium text-ink-muted">
+                  Category:
+                </span>
+                {categoryOptions.map((cat) => {
+                  const active = selectedCategoryKey === cat.key;
+                  return (
+                    <button
+                      key={cat.key}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() =>
+                        setSelectedCategoryKey((prev) =>
+                          prev === cat.key ? null : cat.key,
+                        )
+                      }
+                      className={`rounded-md border px-2 py-1 text-[11px] transition-colors sm:px-2.5 sm:text-xs ${
+                        active
+                          ? "border-accent-line bg-accent-soft font-medium text-accent-ink"
+                          : "border-line bg-surface text-ink-secondary hover:border-line-strong hover:text-ink"
+                      }`}
+                    >
+                      {cat.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Dedicated Subject / Department Filter Box */}
             <div className="flex flex-col gap-1.5 rounded-xl border border-slate-200/80 bg-slate-50/75 px-2.5 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2 sm:px-3 dark:border-slate-800 dark:bg-slate-950/60">
@@ -2233,6 +2368,15 @@ export function CoursePickerModal({
                           Show all terms
                         </button>
                       )}
+                      {selectedCategory && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCategoryKey(null)}
+                          className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                        >
+                          Show all categories
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => openCustomForm(query)}
@@ -2246,8 +2390,8 @@ export function CoursePickerModal({
                   <>
                     <div className="flex items-center justify-between gap-2 px-2 pt-1.5 pb-1 sm:px-2.5">
                       <span className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
-                        {filterBucket && bucket
-                          ? `Recommended for ${bucket.label}`
+                        {selectedCategory
+                          ? `Recommended for ${selectedCategory.label}`
                           : `Recommended for Year ${term.year} ${term.season}`}
                       </span>
                       <span className="text-[10.5px] text-ink-muted tabular-nums">
