@@ -4,9 +4,19 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   completedBefore,
+  completedBeforeOrDuring,
+  type CourseRecommendation,
+  type CourseRecommendationKind,
+  createCourseRecommender,
+  creditsOf,
   earnedCodes,
+  evalBannerRestrictions,
   evalPrereq,
+  evaluateDegreeRules,
   findBucket,
+  findEquivalentInSet,
+  futureOfferingCaveat,
+  lastOfferedInSeason,
   matchesBucket,
   matchingBuckets,
   MAX_SLOTS_PER_TERM,
@@ -83,7 +93,51 @@ function coopVariantKey(course: Pick<CatalogCourse, "code" | "title">): string |
   return `${m[1].toUpperCase()}:${m[2]}:${titleKey}`;
 }
 
-function matchesCourseQuery(course: CatalogCourse, rawQuery: string): boolean {
+const RECOMMENDATION_BADGE_STYLES: Record<CourseRecommendationKind, string> = {
+  required:
+    "border-sky-200/90 bg-sky-50 text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/50 dark:text-sky-300",
+  choose:
+    "border-indigo-200/90 bg-indigo-50 text-indigo-700 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-300",
+  pool:
+    "border-emerald-200/90 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300",
+  bucket:
+    "border-amber-200/90 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300",
+  easy:
+    "border-teal-200/90 bg-teal-50 text-teal-700 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-300",
+};
+
+const CHOOSE_GROUP_PALETTE = [
+  {
+    pill: "border-indigo-200/90 bg-indigo-50 text-indigo-700 dark:border-indigo-800/70 dark:bg-indigo-950/55 dark:text-indigo-300",
+    row: "border-l-[3px] border-l-indigo-400 bg-indigo-50/35 hover:bg-indigo-50/70 dark:border-l-indigo-500 dark:bg-indigo-950/20 dark:hover:bg-indigo-950/35",
+  },
+  {
+    pill: "border-violet-200/90 bg-violet-50 text-violet-700 dark:border-violet-800/70 dark:bg-violet-950/55 dark:text-violet-300",
+    row: "border-l-[3px] border-l-violet-400 bg-violet-50/35 hover:bg-violet-50/70 dark:border-l-violet-500 dark:bg-violet-950/20 dark:hover:bg-violet-950/35",
+  },
+  {
+    pill: "border-cyan-200/90 bg-cyan-50 text-cyan-800 dark:border-cyan-800/70 dark:bg-cyan-950/55 dark:text-cyan-300",
+    row: "border-l-[3px] border-l-cyan-400 bg-cyan-50/35 hover:bg-cyan-50/70 dark:border-l-cyan-500 dark:bg-cyan-950/20 dark:hover:bg-cyan-950/35",
+  },
+  {
+    pill: "border-rose-200/90 bg-rose-50 text-rose-700 dark:border-rose-800/70 dark:bg-rose-950/55 dark:text-rose-300",
+    row: "border-l-[3px] border-l-rose-400 bg-rose-50/35 hover:bg-rose-50/70 dark:border-l-rose-500 dark:bg-rose-950/20 dark:hover:bg-rose-950/35",
+  },
+  {
+    pill: "border-emerald-200/90 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/55 dark:text-emerald-300",
+    row: "border-l-[3px] border-l-emerald-400 bg-emerald-50/35 hover:bg-emerald-50/70 dark:border-l-emerald-500 dark:bg-emerald-950/20 dark:hover:bg-emerald-950/35",
+  },
+  {
+    pill: "border-amber-200/90 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/55 dark:text-amber-300",
+    row: "border-l-[3px] border-l-amber-400 bg-amber-50/35 hover:bg-amber-50/70 dark:border-l-amber-500 dark:bg-amber-950/20 dark:hover:bg-amber-950/35",
+  },
+];
+
+function matchesCourseQuery(
+  course: CatalogCourse,
+  rawQuery: string,
+  equivCodes?: Set<string>,
+): boolean {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return true;
   if (
@@ -93,13 +147,27 @@ function matchesCourseQuery(course: CatalogCourse, rawQuery: string): boolean {
     return true;
   }
   const qCompact = q.replace(/\s+/g, "");
-  return course.code.toLowerCase().replace(/\s+/g, "").includes(qCompact);
+  if (course.code.toLowerCase().replace(/\s+/g, "").includes(qCompact)) {
+    return true;
+  }
+  if (equivCodes) {
+    for (const eq of equivCodes) {
+      if (
+        eq.toLowerCase().includes(q) ||
+        eq.toLowerCase().replace(/\s+/g, "").includes(qCompact)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 type CoursePickerModalProps = {
   picker: PickerState;
   initialTransferMode: boolean;
   program?: ProgramSummary | DegreeProgramDetail | null;
+  minorProgram?: ProgramSummary | DegreeProgramDetail | null;
   terms: PlannerTerm[];
   model: RequirementModel | null;
   catalogCourses: CatalogCourse[];
@@ -118,7 +186,9 @@ type CoursePickerModalProps = {
   onSaveCustom: (
     course: CustomCourse,
     target: { termIndex: number; slotIndex: number } | null,
+    options?: { keepOpen?: boolean },
   ) => void;
+  onRemoveTransfer?: (code: string) => void;
   onToast: (message: string) => void;
   sidebarSlot?: React.ReactNode;
   suppressEscape?: boolean;
@@ -129,6 +199,7 @@ export function CoursePickerModal({
   picker,
   initialTransferMode,
   program,
+  minorProgram,
   terms,
   model,
   catalogCourses,
@@ -145,6 +216,7 @@ export function CoursePickerModal({
   onPlaceCourse,
   onClearSlot,
   onSaveCustom,
+  onRemoveTransfer,
   onToast,
   sidebarSlot,
   suppressEscape = false,
@@ -190,6 +262,9 @@ export function CoursePickerModal({
   const sidebarContainerRef = useRef<HTMLDivElement>(null);
   const [mobilePane, setMobilePane] = useState<"picker" | "requirements">(
     "picker",
+  );
+  const [expandedCourseCode, setExpandedCourseCode] = useState<string | null>(
+    null,
   );
 
   const bucket = useMemo(
@@ -512,6 +587,31 @@ export function CoursePickerModal({
     () => completedBefore(terms, selectedTermIndex, equivMap, customs),
     [terms, selectedTermIndex, equivMap, customs],
   );
+  const completedOrCurrent = useMemo(
+    () => completedBeforeOrDuring(terms, selectedTermIndex, equivMap, customs),
+    [terms, selectedTermIndex, equivMap, customs],
+  );
+  const priorCredits = useMemo(() => {
+    let total = 0;
+    for (const c of customs.values()) {
+      if (c.transfer) total += Number(c.credit_hours) || 0;
+    }
+    for (let i = 0; i < selectedTermIndex && i < terms.length; i++) {
+      for (const code of terms[i].slots) {
+        if (code) total += creditsOf(code, catalogMap, customs);
+      }
+    }
+    return total;
+  }, [terms, selectedTermIndex, catalogMap, customs]);
+  const evalCtx = useMemo(
+    () => ({
+      termYear: term?.year,
+      priorCredits,
+      program,
+      minorProgram,
+    }),
+    [term?.year, priorCredits, program, minorProgram],
+  );
 
   const baseRows = useMemo(() => {
     if (!term) return [];
@@ -540,14 +640,52 @@ export function CoursePickerModal({
       rows = rows.filter((c) => matchesBucket(c, bucket.match));
     }
     if (query.trim()) {
-      rows = rows.filter((c) => matchesCourseQuery(c, query));
+      rows = rows.filter((c) =>
+        matchesCourseQuery(c, query, equivMap?.get(c.code)),
+      );
     }
     if (filterPrereq) {
-      rows = rows.filter(
-        (c) =>
-          evalPrereq(c.prerequisite_ast, completed, { termYear: term.year }) !==
-          false,
-      );
+      rows = rows.filter((c) => {
+        const concSet = new Set([
+          ...(c.prerequisite_concurrency_codes ?? []),
+          ...(c.corequisite_codes ?? []),
+        ]);
+        const effCompleted =
+          concSet.size > 0
+            ? (() => {
+                const s = new Set(completed);
+                for (const cc of concSet) {
+                  if (completedOrCurrent.has(cc)) s.add(cc);
+                }
+                return s;
+              })()
+            : completed;
+        if (evalPrereq(c.prerequisite_ast, effCompleted, evalCtx) === false) {
+          return false;
+        }
+        if (
+          c.corequisite_ast &&
+          evalPrereq(c.corequisite_ast, completedOrCurrent, evalCtx) === false
+        ) {
+          return false;
+        }
+        const conflictCodes = [
+          ...(c.credit_restriction_codes ?? []),
+          ...(c.mutual_exclusion_codes ?? []),
+        ];
+        if (conflictCodes.length > 0) {
+          const hasConflict = conflictCodes.some((rc) => {
+            if (rc === c.code) return false;
+            const matched = findEquivalentInSet(rc, placed, equivMap);
+            return Boolean(matched && matched !== c.code);
+          });
+          if (hasConflict) return false;
+        }
+        if (evalBannerRestrictions(c.banner_restrictions, evalCtx).status === "blocked") {
+          return false;
+        }
+        return true;
+      });
     }
 
     const rowCodes = new Set(rows.map((r) => r.code));
@@ -581,6 +719,9 @@ export function CoursePickerModal({
     academicBaseYear,
     customs,
     completed,
+    completedOrCurrent,
+    evalCtx,
+    equivMap,
   ]);
 
   const subjectOptions = useMemo(() => {
@@ -606,14 +747,64 @@ export function CoursePickerModal({
       });
   }, [baseRows, subjects, subjectFilter, subjectNameMap]);
 
-  const { filteredRows, totalMatchingCount } = useMemo(() => {
-    if (!term) return { filteredRows: [] as CatalogCourse[], totalMatchingCount: 0 };
+  const programDetail = useMemo<DegreeProgramDetail | null>(
+    () => (program && "sections" in program ? program : null),
+    [program],
+  );
+
+  const recommender = useMemo(
+    () =>
+      createCourseRecommender({
+        program: programDetail,
+        model,
+        terms,
+        selectedTermIndex,
+        catalogMap,
+        customs,
+        equivMap,
+        activeBucket: filterBucket ? bucket : null,
+      }),
+    [
+      programDetail,
+      model,
+      terms,
+      selectedTermIndex,
+      catalogMap,
+      customs,
+      equivMap,
+      filterBucket,
+      bucket,
+    ],
+  );
+
+  const {
+    recommendedRows,
+    otherRows,
+    filteredRows,
+    recommendationMap,
+    totalMatchingCount,
+  } = useMemo(() => {
+    if (!term) {
+      return {
+        recommendedRows: [] as CatalogCourse[],
+        otherRows: [] as CatalogCourse[],
+        filteredRows: [] as CatalogCourse[],
+        recommendationMap: new Map<string, CourseRecommendation>(),
+        totalMatchingCount: 0,
+      };
+    }
 
     const matching = subjectFilter
       ? baseRows.filter((c) => c.subject === subjectFilter)
       : baseRows;
 
-    const targetLevel = term.year * 1000;
+    const recMap = new Map<string, CourseRecommendation>();
+    for (const c of matching) {
+      const rec = recommender.recommend(c);
+      if (rec) recMap.set(c.code, rec);
+    }
+
+    const targetLevel = recommender.targetLevel;
     const sorted = matching.slice().sort((a, b) => {
       const usedA = placed.has(a.code) ? 1 : 0;
       const usedB = placed.has(b.code) ? 1 : 0;
@@ -631,17 +822,85 @@ export function CoursePickerModal({
         ? 0
         : 1;
       if (seasonA !== seasonB) return seasonA - seasonB;
+
+      const recA = recMap.get(a.code);
+      const recB = recMap.get(b.code);
+      const tierA = recA ? recA.tier : 999;
+      const tierB = recB ? recB.tier : 999;
+      if (tierA !== tierB) return tierA - tierB;
+      if (recA && recB && recA.subRank !== recB.subRank) {
+        return recA.subRank - recB.subRank;
+      }
+
+      if (tierA >= 40 && tierA < 999) {
+        const secA =
+          offeringOf(a.code, offeringsMap)?.sections ??
+          a.sections_in_offerings ??
+          0;
+        const secB =
+          offeringOf(b.code, offeringsMap)?.sections ??
+          b.sections_in_offerings ??
+          0;
+        if (secA !== secB) return secB - secA;
+      }
+
       const gapA = Math.abs((a.level || 0) - targetLevel);
       const gapB = Math.abs((b.level || 0) - targetLevel);
       if (gapA !== gapB) return gapA - gapB;
       return a.code.localeCompare(b.code);
     });
 
-    const visible =
-      subjectFilter || query.trim() ? sorted : sorted.slice(0, 80);
+    const isBrowsing = !subjectFilter && !query.trim();
+    if (!isBrowsing) {
+      return {
+        recommendedRows: [] as CatalogCourse[],
+        otherRows: sorted,
+        filteredRows: sorted,
+        recommendationMap: recMap,
+        totalMatchingCount: matching.length,
+      };
+    }
+
+    const recommended: CatalogCourse[] = [];
+    const rest: CatalogCourse[] = [];
+    const groupCounts = new Map<string, number>();
+    const MAX_PER_BROAD_GROUP = 6;
+    const MAX_BROAD_RECOMMENDED = 12;
+    let broadCount = 0;
+
+    for (const c of sorted) {
+      const rec = recMap.get(c.code);
+      if (!rec || !rec.featured || placed.has(c.code)) {
+        rest.push(c);
+        continue;
+      }
+      // Always include core plan courses (required, choose-group, pool electives, year-specific electives)
+      if (rec.tier <= 38) {
+        recommended.push(c);
+        continue;
+      }
+      const gKey = rec.groupKey ?? `tier:${rec.tier}`;
+      const usedInGroup = groupCounts.get(gKey) ?? 0;
+      if (
+        usedInGroup < MAX_PER_BROAD_GROUP &&
+        broadCount < MAX_BROAD_RECOMMENDED
+      ) {
+        groupCounts.set(gKey, usedInGroup + 1);
+        broadCount += 1;
+        recommended.push(c);
+      } else {
+        rest.push(c);
+      }
+    }
+
+    const maxRest = Math.max(0, 80 - recommended.length);
+    const visibleRest = rest.slice(0, maxRest);
 
     return {
-      filteredRows: visible,
+      recommendedRows: recommended,
+      otherRows: visibleRest,
+      filteredRows: [...recommended, ...visibleRest],
+      recommendationMap: recMap,
       totalMatchingCount: matching.length,
     };
   }, [
@@ -649,12 +908,51 @@ export function CoursePickerModal({
     baseRows,
     subjectFilter,
     query,
+    recommender,
     offeringsMap,
     offeringContext,
     calYear,
     customs,
     placed,
   ]);
+
+  const creditProgress = useMemo(() => {
+    let total = 0;
+    for (const code of placed) {
+      total += creditsOf(code, catalogMap, customs);
+    }
+    const target = program?.total_credit_hours ?? 120;
+    const pct = Math.min(100, Math.round((total / Math.max(1, target)) * 100));
+    const rulesEval = programDetail
+      ? evaluateDegreeRules(programDetail, placed, catalogMap, customs)
+      : null;
+    return {
+      total,
+      target,
+      pct,
+      firstYearCredits: rulesEval?.firstYearCredits ?? 0,
+      maxFirstYearCredits: rulesEval?.rules.maxFirstYearCredits ?? null,
+    };
+  }, [placed, catalogMap, customs, program?.total_credit_hours, programDetail]);
+
+  const chooseGroupCount = model?.chooseGroups.length ?? 0;
+
+  const addedTransfers = useMemo(
+    () => [...customs.values()].filter((c) => c.transfer),
+    [customs],
+  );
+  const addedTransferCodeSet = useMemo(
+    () => new Set(addedTransfers.map((c) => c.code)),
+    [addedTransfers],
+  );
+  const addedTransferCredits = useMemo(
+    () =>
+      addedTransfers.reduce(
+        (sum, c) => sum + (Number(c.credit_hours) || 0),
+        0,
+      ),
+    [addedTransfers],
+  );
 
   if (!term) return null;
 
@@ -704,17 +1002,468 @@ export function CoursePickerModal({
       onToast("How many credits is it worth?");
       return;
     }
-    onSaveCustom(transferDraft, null);
+    onSaveCustom(transferDraft, null, { keepOpen: true });
+    if (transferKind === "equivalent") {
+      setTxEquivCourse(null);
+      setTxEquivQuery("");
+      setTxCredits("3");
+      setTxLevel("1000");
+      setTimeout(() => txEquivInputRef.current?.focus(), 20);
+    } else {
+      setTxNote("");
+    }
+  };
+
+  const handleQuickAddEquivalent = (course: CatalogCourse) => {
+    const level =
+      course.level >= 1000 && course.level <= 4000 ? course.level : 1000;
+    const draft: CustomCourse = {
+      code: course.code,
+      title: course.title,
+      credit_hours: course.credit_hours || 3,
+      subject: course.subject || null,
+      level,
+      faculty: course.faculty ?? null,
+      custom: true,
+      transfer: true,
+      transfer_kind: "equivalent",
+      equivalent_code: course.code,
+    };
+    onSaveCustom(draft, null, { keepOpen: true });
+    setTxEquivQuery("");
+    setTimeout(() => txEquivInputRef.current?.focus(), 20);
+  };
+
+  const renderCourseRow = (course: CatalogCourse) => {
+    const concSet = new Set([
+      ...(course.prerequisite_concurrency_codes ?? []),
+      ...(course.corequisite_codes ?? []),
+    ]);
+    const effCompleted =
+      concSet.size > 0
+        ? (() => {
+            const s = new Set(completed);
+            for (const cc of concSet) {
+              if (completedOrCurrent.has(cc)) s.add(cc);
+            }
+            return s;
+          })()
+        : completed;
+    const check = evalPrereq(course.prerequisite_ast, effCompleted, evalCtx);
+    const coreqCheck = course.corequisite_ast
+      ? evalPrereq(course.corequisite_ast, completedOrCurrent, evalCtx)
+      : true;
+    const conflictCodes = [
+      ...new Set([
+        ...(course.credit_restriction_codes ?? []),
+        ...(course.mutual_exclusion_codes ?? []),
+      ]),
+    ];
+    const restrictionConflicts = conflictCodes.filter((rc) => {
+      if (rc === course.code) return false;
+      const matched = findEquivalentInSet(rc, placed, equivMap);
+      return Boolean(matched && matched !== course.code);
+    });
+    const bannerRestr = evalBannerRestrictions(course.banner_restrictions, evalCtx);
+    const used = placed.has(course.code);
+    const rec = !used ? recommendationMap.get(course.code) : undefined;
+    const isExpanded = expandedCourseCode === course.code;
+
+    const chooseOrdinal =
+      rec?.kind === "choose" ? rec.chooseGroupIndex : undefined;
+    const choosePalette =
+      chooseOrdinal !== undefined
+        ? CHOOSE_GROUP_PALETTE[chooseOrdinal % CHOOSE_GROUP_PALETTE.length]
+        : null;
+    const chooseLetter =
+      chooseOrdinal !== undefined
+        ? String.fromCharCode(65 + (chooseOrdinal % 26))
+        : null;
+    const badgeLabel =
+      rec &&
+      rec.kind === "choose" &&
+      chooseLetter &&
+      chooseGroupCount > 1
+        ? rec.label.replace(
+            /^((?:One|Two|Three|Four)\s+of|Choose\s+\d+)/,
+            `$1 (${chooseLetter})`,
+          )
+        : rec?.label;
+    const badgeClass = choosePalette
+      ? choosePalette.pill
+      : rec
+        ? RECOMMENDATION_BADGE_STYLES[rec.kind]
+        : "";
+
+    const isOfferedThisTerm = offeredIn(
+      course.code,
+      term.season,
+      offeringsMap,
+      customs,
+      { calendarYear: calYear, context: offeringContext },
+    );
+    const yearTerms = isOfferedThisTerm
+      ? []
+      : seasonsOf(course.code, offeringsMap, customs, {
+          academicBaseYear,
+          context: offeringContext,
+        });
+    const lastSeasonLabel = isOfferedThisTerm
+      ? lastOfferedInSeason(
+          course.code,
+          term.season,
+          calYear,
+          offeringsMap,
+          customs,
+          offeringContext,
+        )
+      : null;
+    const offered = isOfferedThisTerm
+      ? lastSeasonLabel
+        ? `Last offered in ${lastSeasonLabel}`
+        : `Offered in ${term.season} ${calYear}`
+      : yearTerms.length > 0
+        ? `Offered in ${yearTerms.join(" · ")}`
+        : `Not offered in ${academicBaseYear}–${academicBaseYear + 1}`;
+    const futureCaveat = isOfferedThisTerm
+      ? futureOfferingCaveat(
+          course.code,
+          term.season,
+          calYear,
+          offeringsMap,
+          customs,
+          offeringContext,
+        )
+      : null;
+
+    let missingText = "";
+    if (check === false) {
+      const missing = course.prerequisite_codes.filter(
+        (c) => !effCompleted.has(c),
+      );
+      if (missing.length > 0) {
+        missingText = `needs ${missing.join(" / ")}`;
+      } else if (course.prerequisite_text) {
+        const raw = course.prerequisite_text.trim();
+        missingText = `requires ${raw.length > 60 ? `${raw.slice(0, 57)}…` : raw}`;
+      } else {
+        missingText = "needs a prerequisite";
+      }
+    } else if (coreqCheck === false) {
+      const missingCoreqs = (course.corequisite_codes ?? []).filter(
+        (c) => !completedOrCurrent.has(c),
+      );
+      missingText = `needs coreq ${missingCoreqs.join(" / ") || "required"}`;
+    } else if (restrictionConflicts.length > 0) {
+      missingText = `mutual exclusion / credit restriction with ${restrictionConflicts.join(" / ")}`;
+    } else if (bannerRestr.status === "blocked") {
+      missingText = bannerRestr.reason ?? "restricted";
+    }
+    const hasUnmetGate =
+      check === false ||
+      coreqCheck === false ||
+      restrictionConflicts.length > 0 ||
+      bannerRestr.status === "blocked";
+    const hasUnknownGate =
+      !hasUnmetGate &&
+      (check === null || coreqCheck === null || bannerRestr.status === "approval");
+
+    const { title: displayTitle, isFallback: isTitleFallback } =
+      getCourseDisplayTitle(course);
+
+    const detailOfferings = isExpanded
+      ? seasonsOf(course.code, offeringsMap, customs, {
+          academicBaseYear,
+          context: offeringContext,
+        })
+      : [];
+    const detailBuckets = isExpanded ? matchingBuckets(course, model) : [];
+
+    return (
+      <div
+        key={course.code}
+        className={`rounded-lg transition-colors ${
+          choosePalette
+            ? `my-0.5 ${choosePalette.row}`
+            : "hover:bg-zinc-50 dark:hover:bg-zinc-800/60"
+        } ${used ? "opacity-55" : ""}`}
+      >
+        <div className="flex items-center gap-2 px-2 py-1.5 sm:gap-2.5 sm:px-2.5 sm:py-2">
+          <button
+            type="button"
+            onClick={() =>
+              setExpandedCourseCode((prev) =>
+                prev === course.code ? null : course.code,
+              )
+            }
+            className="w-20 shrink-0 text-left font-mono text-xs text-blue-800 hover:underline sm:w-24 dark:text-blue-300"
+            title="Click for course & prerequisite details"
+          >
+            {course.code}
+          </button>
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setExpandedCourseCode((prev) =>
+                    prev === course.code ? null : course.code,
+                  )
+                }
+                aria-expanded={isExpanded}
+                title="Click for course & prerequisite details"
+                className={`min-w-0 truncate text-left text-[13px] hover:underline ${
+                  isTitleFallback
+                    ? "italic text-zinc-500 dark:text-zinc-400"
+                    : "text-zinc-900 dark:text-zinc-100"
+                }`}
+              >
+                {displayTitle}
+              </button>
+              {rec && badgeLabel && (
+                <span
+                  className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] leading-none font-medium ${badgeClass}`}
+                >
+                  {badgeLabel}
+                </span>
+              )}
+            </div>
+            <div className="text-[11px] text-zinc-500 sm:text-[11.5px] dark:text-zinc-400">
+              {course.credit_hours} cr · {offered}{" "}
+              {hasUnmetGate && (
+                <span className="text-amber-700 dark:text-amber-400">
+                  · {missingText}
+                </span>
+              )}
+              {!hasUnmetGate && futureCaveat && (
+                <span
+                  title={futureCaveat}
+                  className="text-amber-700/90 dark:text-amber-400/90"
+                >
+                  · not in latest {term.season}, may not run in {term.season} {calYear}
+                </span>
+              )}
+              {hasUnknownGate && (
+                <span className="text-zinc-400">
+                  · {bannerRestr.status === "approval" ? bannerRestr.reason : "conditions"}
+                </span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => handleAddCourse(course.code)}
+            className="shrink-0 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-700 hover:border-blue-500 hover:text-blue-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+          >
+            {used ? "move here" : "add"}
+          </button>
+        </div>
+
+        {isExpanded && (
+          <div className="mx-2 mb-2 rounded-xl border border-line-subtle bg-surface-subtle/80 px-3 py-2.5 text-xs text-ink-secondary sm:mx-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-ink-muted">
+                {[
+                  course.subject_name || course.subject,
+                  course.faculty,
+                  course.level ? `${course.level}-level` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </div>
+              {course.calendar_url && (
+                <a
+                  href={course.calendar_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-[11px] font-medium text-accent-ink hover:underline"
+                >
+                  Academic Calendar ↗
+                </a>
+              )}
+            </div>
+
+            {course.description && (
+              <p className="mt-1.5 text-[11.5px] leading-relaxed text-ink-secondary">
+                {course.description}
+              </p>
+            )}
+
+            {(() => {
+              const supersededBy = offeringOf(course.code, offeringsMap)?.supersededBy;
+              if (supersededBy) {
+                return (
+                  <p className="mt-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                    Replaced by:{" "}
+                    <span className="font-mono font-semibold">
+                      {supersededBy}
+                    </span>
+                  </p>
+                );
+              }
+              if ((equivMap?.get(course.code)?.size ?? 0) > 0) {
+                return (
+                  <p className="mt-1.5 text-[11px] text-ink-secondary">
+                    <span className="font-medium text-ink">
+                      Equivalent / Formerly:{" "}
+                    </span>
+                    <span className="font-mono font-medium text-ink">
+                      {[...(equivMap?.get(course.code) ?? [])].sort().join(", ")}
+                    </span>
+                  </p>
+                );
+              }
+              return null;
+            })()}
+
+            <div className="mt-2 space-y-1.5 border-t border-line-subtle/80 pt-2 text-[11.5px]">
+              <div>
+                <span className="font-medium text-ink">Prerequisites: </span>
+                {course.prerequisite_text ? (
+                  <span>{course.prerequisite_text}</span>
+                ) : course.prerequisite_codes.length > 0 ? (
+                  <span>{course.prerequisite_codes.join(", ")}</span>
+                ) : (
+                  <span className="text-ink-muted">None</span>
+                )}
+              </div>
+              {(() => {
+                const coreqSet = new Set(course.corequisite_codes ?? []);
+                const prereqPills = course.prerequisite_codes.filter(
+                  (dep) => !coreqSet.has(dep),
+                );
+                if (prereqPills.length === 0) return null;
+                return (
+                  <div className="flex flex-wrap gap-1">
+                    {prereqPills.map((dep) => {
+                      const met = effCompleted.has(dep);
+                      return (
+                        <span
+                          key={dep}
+                          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] ${
+                            met
+                              ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
+                              : "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300"
+                          }`}
+                        >
+                          <span>{met ? "✓" : "⚠"}</span>
+                          <span>{dep}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+              {(course.corequisite_text ||
+                (course.corequisite_codes ?? []).length > 0) && (
+                <>
+                  <div>
+                    <span className="font-medium text-ink">
+                      Corequisites (same or earlier term):{" "}
+                    </span>
+                    <span>
+                      {course.corequisite_text ||
+                        (course.corequisite_codes ?? []).join(", ")}
+                    </span>
+                  </div>
+                  {(course.corequisite_codes ?? []).length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {(course.corequisite_codes ?? []).map((dep) => {
+                        const met = completedOrCurrent.has(dep);
+                        return (
+                          <span
+                            key={`coreq:${dep}`}
+                            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10.5px] ${
+                              met
+                                ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300"
+                                : "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300"
+                            }`}
+                          >
+                            <span>{met ? "✓" : "⚠"}</span>
+                            <span>{dep}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              )}
+              {(course.credit_restriction_text ||
+                (course.credit_restriction_codes ?? []).length > 0) && (
+                <div>
+                  <span className="font-medium text-ink">
+                    Credit restrictions:{" "}
+                  </span>
+                  <span>
+                    {course.credit_restriction_text ||
+                      (course.credit_restriction_codes ?? []).join(", ")}
+                  </span>
+                </div>
+              )}
+              {(course.mutual_exclusion_text ||
+                (course.mutual_exclusion_codes ?? []).length > 0) && (
+                <div>
+                  <span className="font-medium text-ink">
+                    Mutual exclusions:{" "}
+                  </span>
+                  <span>
+                    {course.mutual_exclusion_text ||
+                      (course.mutual_exclusion_codes ?? []).join(", ")}
+                  </span>
+                </div>
+              )}
+              {course.banner_restrictions_text && (
+                <div>
+                  <span className="font-medium text-ink">
+                    Enrollment restrictions:{" "}
+                  </span>
+                  <span
+                    className={
+                      bannerRestr.status === "blocked"
+                        ? "text-amber-700 dark:text-amber-400"
+                        : undefined
+                    }
+                  >
+                    {course.banner_restrictions_text}
+                  </span>
+                </div>
+              )}
+              <div>
+                <span className="font-medium text-ink">
+                  Offerings ({academicBaseYear}–{academicBaseYear + 1}):{" "}
+                </span>
+                <span>
+                  {detailOfferings.length > 0
+                    ? detailOfferings.join(" · ")
+                    : "None recorded for this year"}
+                </span>
+                {futureCaveat && (
+                  <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                    ℹ {futureCaveat}
+                  </div>
+                )}
+              </div>
+              {detailBuckets.length > 0 && (
+                <div>
+                  <span className="font-medium text-ink">Counts toward: </span>
+                  <span>{detailBuckets.join(", ")}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    );
   };
 
   const titleText = initialTransferMode
-    ? "Add a transfer credit"
+    ? "Add transfer credits"
     : bucket
       ? `Add a course for “${bucket.label}”`
       : `Add a course — Year ${term.year} ${term.season}`;
 
   const subText = initialTransferMode
-    ? "Credit earned elsewhere — counts toward your degree without taking a slot on the term map."
+    ? "Add as many transfer credits as you need — they count toward your degree without taking a term slot."
     : bucket
       ? `${bucket.credits} credits needed · choosing from the whole catalogue`
       : "Defaults to courses offered in this term whose prerequisites you already meet.";
@@ -725,9 +1474,43 @@ export function CoursePickerModal({
         <div className="flex shrink-0 flex-col gap-2 border-b border-line-subtle bg-surface-subtle/60 px-3.5 py-2.5 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-3 sm:px-5 sm:py-3.5">
           <div className="flex items-start justify-between gap-2 sm:min-w-0 sm:flex-1">
             <div className="min-w-0 flex-1">
-              <h3 className="text-sm font-semibold text-ink sm:text-[15px]">
-                {titleText}
-              </h3>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-ink sm:text-[15px]">
+                  {titleText}
+                </h3>
+                <div
+                  className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink-secondary tabular-nums"
+                  title={`Total planned + transfer credits: ${creditProgress.total} of ${creditProgress.target} credits`}
+                >
+                  <span className="h-1.5 w-10 overflow-hidden rounded-full bg-surface-subtle">
+                    <span
+                      className={`block h-full rounded-full transition-all ${
+                        creditProgress.total >= creditProgress.target
+                          ? "bg-emerald-500"
+                          : "bg-accent"
+                      }`}
+                      style={{ width: `${creditProgress.pct}%` }}
+                    />
+                  </span>
+                  <span>
+                    {creditProgress.total}/{creditProgress.target} cr
+                  </span>
+                  {creditProgress.maxFirstYearCredits !== null && (
+                    <span
+                      className={`border-l border-line pl-1.5 text-[10.5px] ${
+                        creditProgress.firstYearCredits >=
+                        creditProgress.maxFirstYearCredits
+                          ? "text-amber-700 dark:text-amber-400"
+                          : "text-ink-muted"
+                      }`}
+                      title="1000-level credits used vs program limit"
+                    >
+                      1000-lvl: {creditProgress.firstYearCredits}/
+                      {creditProgress.maxFirstYearCredits}
+                    </span>
+                  )}
+                </div>
+              </div>
               <p className="mt-0.5 text-[11px] leading-snug text-ink-muted sm:text-xs">
                 {subText}
               </p>
@@ -1071,35 +1854,53 @@ export function CoursePickerModal({
                         equivCandidates.map((c) => {
                           const { title: rowTitle, isFallback: isRowFallback } =
                             getCourseDisplayTitle(c);
+                          const alreadyAdded = addedTransferCodeSet.has(c.code);
                           return (
-                          <button
-                            key={c.code}
-                            type="button"
-                            onClick={() => {
-                              setTxEquivCourse(c);
-                              setTxCredits(String(c.credit_hours || 3));
-                              if (c.level >= 1000 && c.level <= 4000) {
-                                setTxLevel(String(c.level));
-                              }
-                            }}
-                            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left hover:bg-white dark:hover:bg-zinc-800/70"
-                          >
-                            <span className="w-24 shrink-0 font-mono text-xs font-medium text-indigo-700 dark:text-indigo-300">
-                              {c.code}
-                            </span>
-                            <span
-                              className={`min-w-0 flex-1 truncate text-[12.5px] ${
-                                isRowFallback
-                                  ? "italic text-zinc-500 dark:text-zinc-400"
-                                  : "text-zinc-800 dark:text-zinc-200"
-                              }`}
+                            <div
+                              key={c.code}
+                              className="flex w-full items-center gap-2 rounded-lg px-2 py-1 hover:bg-white dark:hover:bg-zinc-800/70"
                             >
-                              {rowTitle}
-                            </span>
-                            <span className="shrink-0 text-[11px] text-zinc-400">
-                              {c.credit_hours} cr · {c.level}
-                            </span>
-                          </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTxEquivCourse(c);
+                                  setTxCredits(String(c.credit_hours || 3));
+                                  if (c.level >= 1000 && c.level <= 4000) {
+                                    setTxLevel(String(c.level));
+                                  }
+                                }}
+                                className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                              >
+                                <span className="w-24 shrink-0 font-mono text-xs font-medium text-indigo-700 dark:text-indigo-300">
+                                  {c.code}
+                                </span>
+                                <span
+                                  className={`min-w-0 flex-1 truncate text-[12.5px] ${
+                                    isRowFallback
+                                      ? "italic text-zinc-500 dark:text-zinc-400"
+                                      : "text-zinc-800 dark:text-zinc-200"
+                                  }`}
+                                >
+                                  {rowTitle}
+                                </span>
+                                <span className="shrink-0 text-[11px] text-zinc-400">
+                                  {c.credit_hours} cr · {c.level}
+                                </span>
+                              </button>
+                              {alreadyAdded ? (
+                                <span className="shrink-0 rounded-md bg-emerald-50 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
+                                  Added
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => handleQuickAddEquivalent(c)}
+                                  className="shrink-0 rounded-md border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition-colors hover:border-indigo-400 hover:bg-indigo-100 dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:hover:bg-indigo-950"
+                                >
+                                  + Add
+                                </button>
+                              )}
+                            </div>
                           );
                         })
                       )}
@@ -1167,16 +1968,59 @@ export function CoursePickerModal({
                 onClick={handleSaveTransfer}
                 className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-medium text-white transition-colors hover:bg-indigo-700"
               >
-                Add transfer credit
+                + Add transfer credit
               </button>
               <button
                 type="button"
                 onClick={onClose}
-                className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-600 hover:border-zinc-300 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300"
+                className="rounded-lg border border-zinc-200 bg-white px-3.5 py-1.5 text-xs font-medium text-zinc-700 hover:border-zinc-300 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
               >
-                Cancel
+                Done
               </button>
             </div>
+
+            {addedTransfers.length > 0 && (
+              <div className="mt-4 border-t border-zinc-200/80 pt-3 dark:border-zinc-800">
+                <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold tracking-wider text-zinc-500 uppercase dark:text-zinc-400">
+                  <span>Transfer credits in your plan</span>
+                  <span className="tabular-nums">
+                    {addedTransfers.length}{" "}
+                    {addedTransfers.length === 1 ? "credit" : "credits"} ·{" "}
+                    {addedTransferCredits} cr
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {addedTransfers.map((tx) => (
+                    <div
+                      key={tx.code}
+                      className="flex items-center gap-2 rounded-lg border border-indigo-200/70 bg-indigo-50/40 px-2.5 py-1.5 text-xs dark:border-indigo-900/50 dark:bg-indigo-950/25"
+                    >
+                      <span className="shrink-0 font-mono text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
+                        {tx.transfer_kind === "equivalent"
+                          ? tx.code
+                          : `${tx.level}-lvl`}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-zinc-800 dark:text-zinc-200">
+                        {tx.title}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-zinc-500 tabular-nums dark:text-zinc-400">
+                        {tx.credit_hours} cr
+                      </span>
+                      {onRemoveTransfer && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveTransfer(tx.code)}
+                          title="Remove transfer credit"
+                          className="shrink-0 rounded px-1 text-sm leading-none text-zinc-400 transition-colors hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1398,85 +2242,33 @@ export function CoursePickerModal({
                       </button>
                     </div>
                   </div>
-                ) : (
-                  filteredRows.map((course) => {
-                    const check = evalPrereq(course.prerequisite_ast, completed, {
-                      termYear: term.year,
-                    });
-                    const used = placed.has(course.code);
-                    const academicBaseYear = startYear + (term.year - 1);
-                    const isOfferedThisTerm = offeredIn(
-                      course.code,
-                      term.season,
-                      offeringsMap,
-                      customs,
-                      { calendarYear: calYear, context: offeringContext },
-                    );
-                    const yearTerms = isOfferedThisTerm
-                      ? []
-                      : seasonsOf(course.code, offeringsMap, customs, {
-                          academicBaseYear,
-                          context: offeringContext,
-                        });
-                    const offered = isOfferedThisTerm
-                      ? `Offered in ${term.season} ${calYear}`
-                      : yearTerms.length > 0
-                        ? `Offered in ${yearTerms.join(" · ")}`
-                        : `Not offered in ${academicBaseYear}–${academicBaseYear + 1}`;
-
-                    let missingText = "";
-                    if (check === false) {
-                      const missing = course.prerequisite_codes.filter(
-                        (c) => !completed.has(c),
-                      );
-                      missingText = `needs ${missing.join(" / ") || "a prerequisite"}`;
-                    }
-
-                    const { title: displayTitle, isFallback: isTitleFallback } =
-                      getCourseDisplayTitle(course);
-
-                    return (
-                      <div
-                        key={course.code}
-                        className={`flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-zinc-50 sm:gap-2.5 sm:px-2.5 sm:py-2 dark:hover:bg-zinc-800/60 ${
-                          used ? "opacity-55" : ""
-                        }`}
-                      >
-                        <span className="w-20 shrink-0 font-mono text-xs text-blue-800 sm:w-24 dark:text-blue-300">
-                          {course.code}
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div
-                            className={`truncate text-[13px] ${
-                              isTitleFallback
-                                ? "italic text-zinc-500 dark:text-zinc-400"
-                                : "text-zinc-900 dark:text-zinc-100"
-                            }`}
-                          >
-                            {displayTitle}
-                          </div>
-                          <div className="text-[11px] text-zinc-500 sm:text-[11.5px] dark:text-zinc-400">
-                            {course.credit_hours} cr · {offered}{" "}
-                            {check === false && (
-                              <span className="text-amber-700 dark:text-amber-400">
-                                · {missingText}
-                              </span>
-                            )}
-                            {check === null && (
-                              <span className="text-zinc-400">· conditions</span>
-                            )}
-                          </div>
+                ) : recommendedRows.length > 0 ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2 px-2 pt-1.5 pb-1 sm:px-2.5">
+                      <span className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                        {filterBucket && bucket
+                          ? `Recommended for ${bucket.label}`
+                          : `Recommended for Year ${term.year} ${term.season}`}
+                      </span>
+                      <span className="text-[10.5px] text-ink-muted tabular-nums">
+                        {recommendedRows.length}{" "}
+                        {recommendedRows.length === 1 ? "course" : "courses"}
+                      </span>
+                    </div>
+                    {recommendedRows.map(renderCourseRow)}
+                    {otherRows.length > 0 && (
+                      <>
+                        <div className="mt-2 flex items-center justify-between gap-2 border-t border-line-subtle px-2 pt-2.5 pb-1 sm:px-2.5">
+                          <span className="text-[11px] font-semibold tracking-wider text-ink-muted uppercase">
+                            All matching courses
+                          </span>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => handleAddCourse(course.code)}
-                          className="shrink-0 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-xs text-zinc-700 hover:border-blue-500 hover:text-blue-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-                        >
-                          {used ? "move here" : "add"}
-                        </button>
-                      </div>
-                    );
-                  })
+                        {otherRows.map(renderCourseRow)}
+                      </>
+                    )}
+                  </>
+                ) : (
+                  filteredRows.map(renderCourseRow)
                 )}
 
                 <div className="mt-1 flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-zinc-50 sm:gap-2.5 sm:px-2.5 sm:py-2 dark:hover:bg-zinc-800/60">

@@ -14,6 +14,7 @@ export interface DegreePlanRecord {
   start_year: number | null;
   catalog_year: string | null;
   program_id: string;
+  specialization_program_id: string | null;
   minor_program_id: string | null;
   terms: PlannerTerm[];
   customs: CustomCourse[];
@@ -80,6 +81,7 @@ export async function upsertDegreePlan(
     startYear: number;
     catalogYear?: string | null;
     programId: string;
+    specializationProgramId?: string | null;
     minorProgramId?: string | null;
     terms: PlannerTerm[];
     customs: CustomCourse[];
@@ -95,6 +97,7 @@ export async function upsertDegreePlan(
         start_year: params.startYear,
         catalog_year: params.catalogYear ?? null,
         program_id: params.programId,
+        specialization_program_id: params.specializationProgramId ?? null,
         minor_program_id: params.minorProgramId ?? null,
         terms: params.terms,
         customs: params.customs,
@@ -126,6 +129,7 @@ export async function updateDegreePlanProgram(
     degreeName: string;
     startYear: number;
     catalogYear?: string | null;
+    specializationProgramId?: string | null;
     minorProgramId?: string | null;
     terms: PlannerTerm[];
     customs: CustomCourse[];
@@ -139,6 +143,7 @@ export async function updateDegreePlanProgram(
       degree_name: params.degreeName,
       start_year: params.startYear,
       catalog_year: params.catalogYear ?? null,
+      specialization_program_id: params.specializationProgramId ?? null,
       minor_program_id: params.minorProgramId ?? null,
       terms: params.terms,
       customs: params.customs,
@@ -158,6 +163,7 @@ export async function updateDegreePlanProgram(
     startYear: params.startYear,
     catalogYear: params.catalogYear,
     programId: params.newProgramId,
+    specializationProgramId: params.specializationProgramId,
     minorProgramId: params.minorProgramId,
     terms: params.terms,
     customs: params.customs,

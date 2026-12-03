@@ -141,6 +141,9 @@ interface ProgramComboboxProps {
   emptyMessage?: string;
   showCredential?: boolean;
   preferredCatalogYear?: string;
+  getOptionLabel?: (program: ProgramSummary) => string;
+  getOptionBadge?: (program: ProgramSummary) => string | null;
+  formatSelectedLabel?: (program: ProgramSummary) => string;
   disabled?: boolean;
   inputRef?: React.RefObject<HTMLInputElement | null>;
 }
@@ -155,6 +158,9 @@ export function ProgramCombobox({
   emptyMessage = "No matching programs found.",
   showCredential = true,
   preferredCatalogYear,
+  getOptionLabel = (program) => program.name,
+  getOptionBadge,
+  formatSelectedLabel,
   disabled = false,
   inputRef,
 }: ProgramComboboxProps) {
@@ -179,14 +185,20 @@ export function ProgramCombobox({
     return options
       .filter((p) => matchesProgramSearch(p, query))
       .sort((a, b) => {
-        const aStarts = a.name.toLowerCase().startsWith(q) ? 0 : 1;
-        const bStarts = b.name.toLowerCase().startsWith(q) ? 0 : 1;
+        const aStarts = getOptionLabel(a).toLowerCase().startsWith(q) ? 0 : 1;
+        const bStarts = getOptionLabel(b).toLowerCase().startsWith(q) ? 0 : 1;
         if (aStarts !== bStarts) return aStarts - bStarts;
         return 0;
       });
-  }, [options, isSearching, query]);
+  }, [options, isSearching, query, getOptionLabel]);
 
-  const displayValue = isSearching ? query : (resolvedSelected?.name ?? "");
+  const displayValue = isSearching
+    ? query
+    : resolvedSelected
+      ? formatSelectedLabel
+        ? formatSelectedLabel(resolvedSelected)
+        : getOptionLabel(resolvedSelected)
+      : "";
 
   function setMergedInputRef(node: HTMLInputElement | null) {
     internalInputRef.current = node;
@@ -438,15 +450,37 @@ export function ProgramCombobox({
                         : "text-ink-secondary hover:bg-surface-subtle"
                   }`}
                 >
-                  <span className="min-w-0 truncate">{prog.name}</span>
+                  <span className="min-w-0 truncate">{getOptionLabel(prog)}</span>
 
                   <span className="flex shrink-0 items-center gap-2">
-                    {preferredCatalogYear &&
+                    {getOptionBadge ? (
+                      (() => {
+                        const badge = getOptionBadge(prog);
+                        if (!badge) return null;
+                        const isLaterYear = Boolean(
+                          preferredCatalogYear &&
+                            prog.catalog_year > preferredCatalogYear,
+                        );
+                        return (
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                              isLaterYear
+                                ? "bg-accent-soft text-accent-ink"
+                                : "bg-surface-subtle text-ink-muted"
+                            }`}
+                          >
+                            {badge}
+                          </span>
+                        );
+                      })()
+                    ) : (
+                      preferredCatalogYear &&
                       prog.catalog_year !== preferredCatalogYear && (
                         <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[10px] font-medium text-ink-muted">
                           {prog.catalog_year}
                         </span>
-                      )}
+                      )
+                    )}
                     {showCredential && prog.credential && (
                       <span
                         className={`text-xs ${

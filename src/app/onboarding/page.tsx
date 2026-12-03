@@ -18,7 +18,7 @@ import { OnboardingFlow } from "./_components/onboarding-flow";
 export const metadata: Metadata = {
   title: "Get Started | Better OTU",
   description:
-    "Select your year of study, degree program, and optional minor to prefill your Degree Planner.",
+    "Select your year of study, degree program, optional specialization, and optional minor to prefill your Degree Planner.",
 };
 
 export default function OnboardingPage({
@@ -67,7 +67,7 @@ async function OnboardingContent({
     supabase.from("profiles").select("*").eq("id", user.id).maybeSingle(),
     supabase
       .from("degree_plans")
-      .select("program_id, minor_program_id, terms, updated_at")
+      .select("program_id, specialization_program_id, minor_program_id, terms, updated_at")
       .eq("user_email", email)
       .order("updated_at", { ascending: false }),
   ]);
@@ -75,10 +75,14 @@ async function OnboardingContent({
   const initialProfile = (profileResult.data as StudentProfile | null) ?? null;
   const savedPlans = ((plansResult.data ?? []) as Array<{
     program_id: string;
+    specialization_program_id: string | null;
     minor_program_id: string | null;
     terms: unknown;
   }>).map((row) => ({
     program_id: String(row.program_id),
+    specialization_program_id: row.specialization_program_id
+      ? String(row.specialization_program_id)
+      : null,
     minor_program_id: row.minor_program_id ? String(row.minor_program_id) : null,
     hasTerms: Array.isArray(row.terms) && row.terms.length > 0,
   }));

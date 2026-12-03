@@ -31,6 +31,13 @@ import {
 } from "@/lib/student-courses";
 import { useAuth } from "@/components/auth-provider";
 import { createClient } from "@/lib/supabase/client";
+import {
+  computeSpecializationDelta,
+  filterBaseDegreePrograms,
+  getBaseDegreeDisplayName,
+  getSpecializationsForBaseProgram,
+  getSpecializationShortName,
+} from "@/lib/program-specializations";
 
 import {
   allocateBuckets,
@@ -39,11 +46,13 @@ import {
   buildEquivalenceMap,
   buildModel,
   buildOfferingContext,
+  isOffered,
+  offeredIn,
   buildOfferingsMap,
   catalogYearToStartYear,
   courseOf,
+  creditCapForProgram,
   creditsOf,
-  CREDIT_CAP,
   DEFAULT_START_YEAR,
   earnedCodes,
   evaluatePlanRequirements,
@@ -51,6 +60,7 @@ import {
   findEquivalentInSet,
   findProgramInCatalogYear,
   firstFreeSlot,
+  futureOfferingCaveat,
   matchesBucket,
   MAX_SLOTS_PER_TERM,
   MAX_START_YEAR,
@@ -61,10 +71,12 @@ import {
   placedTermIndex,
   prereqFlag,
   resolveCatalogYearForStartYear,
+  sanitizeMergedCoursePrerequisites,
   seasonsOf,
   SLOTS_PER_TERM,
   startYearToCatalogYear,
   STORE_PREFIX,
+  symmetrizeCreditRestrictions,
   termCalendarYear,
   termCredits,
   transferCodes,
@@ -99,6 +111,7 @@ type SavedPlan = {
   startYear?: number;
   gapYears?: number[];
   planName?: string;
+  specializationProgramId?: string | null;
   minorProgramId?: string | null;
 };
 
@@ -122,6 +135,7 @@ function persistPlan(
   gapYears: number[] = [],
   planName?: string,
   minorProgramId?: string | null,
+  specializationProgramId?: string | null,
 ) {
   if (typeof window === "undefined") return;
   window.localStorage.setItem(
@@ -133,6 +147,7 @@ function persistPlan(
       gapYears,
       ...(planName ? { planName } : {}),
       ...(minorProgramId ? { minorProgramId } : {}),
+      ...(specializationProgramId ? { specializationProgramId } : {}),
     }),
   );
 }
@@ -162,11 +177,11 @@ function filterAndSortPrograms(
   preferredCatalogYear: string,
   query: string,
 ): ProgramSummary[] {
-  const eligible = programs.filter(
+  const baseOnly = filterBaseDegreePrograms(programs);
+  const eligible = baseOnly.filter(
     (p) =>
-      p.credential !== "Minor" &&
-      (p.catalog_year >= MIN_PLAN_CATALOG_YEAR ||
-        p.catalog_year === preferredCatalogYear),
+      p.catalog_year >= MIN_PLAN_CATALOG_YEAR ||
+      p.catalog_year === preferredCatalogYear,
   );
   const merged = mergeProgramsPreferringCatalogYear(
     eligible,
@@ -192,25 +207,33 @@ export function DegreePlannerClient({
   bootstrap,
   initialProgram,
 }: DegreePlannerClientProps) {
-  const catalogMap = useMemo(() => {
-    const map = new Map<string, CatalogCourse>();
-    for (const c of bootstrap.courses) map.set(c.code, c);
-    return map;
-  }, [bootstrap.courses]);
-
-  const equivMap = useMemo(
-    () => buildEquivalenceMap(bootstrap.courses),
+  const catalogCourses = useMemo(
+    () =>
+      sanitizeMergedCoursePrerequisites(
+        symmetrizeCreditRestrictions(bootstrap.courses),
+      ),
     [bootstrap.courses],
   );
 
+  const catalogMap = useMemo(() => {
+    const map = new Map<string, CatalogCourse>();
+    for (const c of catalogCourses) map.set(c.code, c);
+    return map;
+  }, [catalogCourses]);
+
+  const equivMap = useMemo(
+    () => buildEquivalenceMap(catalogCourses),
+    [catalogCourses],
+  );
+
   const offeringsMap = useMemo(
-    () => buildOfferingsMap(bootstrap.offerings, bootstrap.courses),
-    [bootstrap.offerings, bootstrap.courses],
+    () => buildOfferingsMap(bootstrap.offerings, catalogCourses),
+    [bootstrap.offerings, catalogCourses],
   );
 
   const offeringContext = useMemo(
-    () => buildOfferingContext(bootstrap.offerings, bootstrap.courses),
-    [bootstrap.offerings, bootstrap.courses],
+    () => buildOfferingContext(bootstrap.offerings, catalogCourses),
+    [bootstrap.offerings, catalogCourses],
   );
 
   const startYearOptions = useMemo(() => {
@@ -226,7 +249,7 @@ export function DegreePlannerClient({
     for (const s of bootstrap.subjects) {
       seen.set(s.code, s.faculty ?? null);
     }
-    for (const c of bootstrap.courses) {
+    for (const c of catalogCourses) {
       if (!c.subject) continue;
       if (!seen.has(c.subject) || (!seen.get(c.subject) && c.faculty)) {
         seen.set(c.subject, c.faculty ?? null);
@@ -236,7 +259,7 @@ export function DegreePlannerClient({
       subjects: [...seen.keys()].sort(),
       subjectFaculty: seen,
     };
-  }, [bootstrap.subjects, bootstrap.courses]);
+  }, [bootstrap.subjects, catalogCourses]);
 
   const programCacheRef = useRef<Map<string, DegreeProgramDetail>>(
     new Map(initialProgram ? [[initialProgram.program_id, initialProgram]] : []),
@@ -296,6 +319,8 @@ export function DegreePlannerClient({
     null,
   );
   const [newPlanName, setNewPlanName] = useState("");
+  const [newPlanSpecializationId, setNewPlanSpecializationId] = useState("");
+  const [newPlanMinorId, setNewPlanMinorId] = useState("");
   const [newPlanStartYear, setNewPlanStartYear] = useState<number>(
     DEFAULT_START_YEAR,
   );
@@ -361,8 +386,13 @@ export function DegreePlannerClient({
     return () => window.removeEventListener("keydown", onKey);
   }, [pendingRemoveCourse]);
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarTab, setSidebarTab] = useState<"major" | "minor">("major");
+  const [sidebarTab, setSidebarTab] = useState<"major" | "spec" | "minor">(
+    "major",
+  );
   const [mobileTab, setMobileTab] = useState<"plan" | "requirements">("plan");
+  const [specializationProgram, setSpecializationProgram] =
+    useState<DegreeProgramDetail | null>(null);
+  const [loadingSpecialization, setLoadingSpecialization] = useState(false);
   const [minorProgram, setMinorProgram] =
     useState<DegreeProgramDetail | null>(null);
   const [loadingMinor, setLoadingMinor] = useState(false);
@@ -376,6 +406,10 @@ export function DegreePlannerClient({
     slotIndex: number;
   } | null>(null);
   const [dragTargetKey, setDragTargetKey] = useState<string | null>(null);
+  const [draggingCourse, setDraggingCourse] = useState<{
+    code: string;
+    fromTermIndex: number;
+  } | null>(null);
   const [overloadTooltip, setOverloadTooltip] = useState<{
     termIndex: number;
     creds: number;
@@ -414,17 +448,25 @@ export function DegreePlannerClient({
   const [deleteCountdown, setDeleteCountdown] = useState(0);
   const [deletingPlan, setDeletingPlan] = useState(false);
   const [carryPreviewOnAdd, setCarryPreviewOnAdd] = useState(false);
+  const [exitingPreview, setExitingPreview] = useState(false);
 
   const userRef = useRef<User | null>(null);
   const programRef = useRef<DegreeProgramDetail | null>(initialProgram);
+  const specializationRef = useRef<DegreeProgramDetail | null>(null);
   const minorRef = useRef<DegreeProgramDetail | null>(null);
   const savedPlansRef = useRef<DegreePlanRecord[]>([]);
+  const lastSavedProgramIdRef = useRef<string | null>(null);
 
   const menuContainerRef = useRef<HTMLDivElement>(null);
   const plansMenuContainerRef = useRef<HTMLDivElement>(null);
+  const [planSettingsOpen, setPlanSettingsOpen] = useState(false);
+  const planSettingsRef = useRef<HTMLDivElement>(null);
   const degreeEditContainerRef = useRef<HTMLDivElement>(null);
   const headerRef = useRef<HTMLElement>(null);
   const activePickerTermRef = useRef<number | null>(null);
+  const [activePickerTermIndex, setActivePickerTermIndex] = useState<
+    number | null
+  >(null);
   const [headerHeight, setHeaderHeight] = useState(152);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -488,12 +530,23 @@ export function DegreePlannerClient({
   }, [program]);
 
   useEffect(() => {
+    specializationRef.current = specializationProgram;
+  }, [specializationProgram]);
+
+  useEffect(() => {
     minorRef.current = minorProgram;
   }, [minorProgram]);
 
   useEffect(() => {
     savedPlansRef.current = savedPlans;
   }, [savedPlans]);
+
+  const effectiveProgram = specializationProgram ?? program;
+
+  const activeCreditCap = useMemo(
+    () => creditCapForProgram(effectiveProgram),
+    [effectiveProgram],
+  );
 
   const isCurrentProgramSaved = useMemo(
     () =>
@@ -502,6 +555,12 @@ export function DegreePlannerClient({
       ),
     [program, savedPlans],
   );
+
+  useEffect(() => {
+    if (program && isCurrentProgramSaved) {
+      lastSavedProgramIdRef.current = program.program_id;
+    }
+  }, [program, isCurrentProgramSaved]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -634,6 +693,30 @@ export function DegreePlannerClient({
     [loadProgramDetail],
   );
 
+  const loadSpecializationDetail = useCallback(
+    async (specId: string | null | undefined) => {
+      if (!specId) {
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+        return null;
+      }
+      setLoadingSpecialization(true);
+      try {
+        const detail = await loadProgramDetail(specId);
+        specializationRef.current = detail;
+        setSpecializationProgram(detail);
+        return detail;
+      } catch {
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+        return null;
+      } finally {
+        setLoadingSpecialization(false);
+      }
+    },
+    [loadProgramDetail],
+  );
+
   const activateProgram = useCallback(
     async (
       prog: DegreeProgramDetail,
@@ -645,6 +728,12 @@ export function DegreePlannerClient({
       );
       const localSaved = knownSaved ? loadSavedPlan(prog.program_id) : {};
       applyProgramWithSaved(prog, localSaved, startYearOverride);
+      if (knownSaved && localSaved.specializationProgramId) {
+        void loadSpecializationDetail(localSaved.specializationProgramId);
+      } else {
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+      }
       if (knownSaved && localSaved.minorProgramId) {
         void loadMinorDetail(localSaved.minorProgramId);
       } else {
@@ -666,7 +755,8 @@ export function DegreePlannerClient({
           (remote.terms.length > 0 ||
             remote.customs.length > 0 ||
             remote.start_year != null ||
-            remote.minor_program_id != null)
+            remote.minor_program_id != null ||
+            remote.specialization_program_id != null)
         ) {
           const nextCustoms = new Map(
             remote.customs.map((c) => [c.code, c]),
@@ -675,14 +765,46 @@ export function DegreePlannerClient({
             startYearOverride ?? remote.start_year ?? undefined;
           const nextPlanName = remote.degree_name?.trim() || prog.name;
           const inferredGapYears = inferGapYearsFromTerms(remote.terms);
-          applyProgramWithSaved(prog, {
-            terms: remote.terms,
-            customs: remote.customs,
-            startYear: nextStartYear,
-            gapYears: inferredGapYears,
-            planName: nextPlanName,
-            minorProgramId: remote.minor_program_id,
-          });
+          const loadedSpec = remote.specialization_program_id
+            ? await loadSpecializationDetail(remote.specialization_program_id)
+            : null;
+          if (!remote.specialization_program_id) {
+            specializationRef.current = null;
+            setSpecializationProgram(null);
+          }
+          if (remote.terms.length === 0 && loadedSpec) {
+            const built = buildDefaultPlan(
+              loadedSpec,
+              catalogMap,
+              offeringsMap,
+              nextCustoms,
+              {
+                startYear: nextStartYear ?? startYear,
+                gapYears: inferredGapYears,
+                context: offeringContext,
+              },
+            );
+            applyProgramWithSaved(prog, {
+              terms: built.terms,
+              customs: remote.customs,
+              startYear: nextStartYear,
+              gapYears: inferredGapYears,
+              planName: nextPlanName,
+              specializationProgramId: remote.specialization_program_id,
+              minorProgramId: remote.minor_program_id,
+            });
+            setUnscheduled(built.unscheduled);
+          } else {
+            applyProgramWithSaved(prog, {
+              terms: remote.terms,
+              customs: remote.customs,
+              startYear: nextStartYear,
+              gapYears: inferredGapYears,
+              planName: nextPlanName,
+              specializationProgramId: remote.specialization_program_id,
+              minorProgramId: remote.minor_program_id,
+            });
+          }
           persistPlan(
             prog.program_id,
             remote.terms,
@@ -691,18 +813,30 @@ export function DegreePlannerClient({
             inferredGapYears,
             nextPlanName,
             remote.minor_program_id,
+            remote.specialization_program_id,
           );
           void loadMinorDetail(remote.minor_program_id);
         } else if (knownSaved) {
           // Ensure preview stays clean if remote record was removed elsewhere.
           applyProgramWithSaved(prog, {}, startYearOverride);
+          specializationRef.current = null;
+          setSpecializationProgram(null);
           setMinorProgram(null);
         }
       } catch {
         // Keep local state if remote fetch fails.
       }
     },
-    [applyProgramWithSaved, loadMinorDetail, supabase],
+    [
+      applyProgramWithSaved,
+      catalogMap,
+      loadMinorDetail,
+      loadSpecializationDetail,
+      offeringContext,
+      offeringsMap,
+      startYear,
+      supabase,
+    ],
   );
 
   // Cache SSR-preloaded program on mount (saved state is hydrated from Supabase below)
@@ -755,17 +889,26 @@ export function DegreePlannerClient({
             (remote.terms.length > 0 ||
               remote.customs.length > 0 ||
               remote.start_year != null ||
-              remote.minor_program_id != null)
+              remote.minor_program_id != null ||
+              remote.specialization_program_id != null)
           ) {
             const nextCustoms = new Map(
               remote.customs.map((c) => [c.code, c]),
             );
             const effectiveStartYear = remote.start_year ?? derivedStartYear;
             const nextPlanName = remote.degree_name?.trim() || currentProg.name;
+            const specDetail = remote.specialization_program_id
+              ? await loadSpecializationDetail(remote.specialization_program_id)
+              : null;
+            if (!active) return;
+            if (!remote.specialization_program_id) {
+              specializationRef.current = null;
+              setSpecializationProgram(null);
+            }
 
             if (remote.terms.length === 0) {
               const built = buildDefaultPlan(
-                currentProg,
+                specDetail ?? currentProg,
                 catalogMap,
                 offeringsMap,
                 nextCustoms,
@@ -781,6 +924,7 @@ export function DegreePlannerClient({
                 startYear: effectiveStartYear,
                 gapYears: [],
                 planName: nextPlanName,
+                specializationProgramId: remote.specialization_program_id,
                 minorProgramId: remote.minor_program_id,
               });
               setUnscheduled(built.unscheduled);
@@ -792,6 +936,7 @@ export function DegreePlannerClient({
                 [],
                 nextPlanName,
                 remote.minor_program_id,
+                remote.specialization_program_id,
               );
               void loadMinorDetail(remote.minor_program_id);
               void upsertDegreePlan(supabase, {
@@ -801,6 +946,7 @@ export function DegreePlannerClient({
                 startYear: effectiveStartYear,
                 catalogYear: currentProg.catalog_year,
                 programId: currentProg.program_id,
+                specializationProgramId: remote.specialization_program_id,
                 minorProgramId: remote.minor_program_id,
                 terms: built.terms,
                 customs: remote.customs,
@@ -829,6 +975,7 @@ export function DegreePlannerClient({
                 startYear: effectiveStartYear,
                 gapYears: inferredGapYears,
                 planName: nextPlanName,
+                specializationProgramId: remote.specialization_program_id,
                 minorProgramId: remote.minor_program_id,
               });
               persistPlan(
@@ -839,6 +986,7 @@ export function DegreePlannerClient({
                 inferredGapYears,
                 nextPlanName,
                 remote.minor_program_id,
+                remote.specialization_program_id,
               );
               void loadMinorDetail(remote.minor_program_id);
             }
@@ -865,6 +1013,19 @@ export function DegreePlannerClient({
           const detail = await loadProgramDetail(profile.degree_program_id);
           if (!active) return;
 
+          const specId =
+            profile.has_specialization !== false
+              ? (profile.specialization_program_id ?? null)
+              : null;
+          const specDetail = specId
+            ? await loadSpecializationDetail(specId)
+            : null;
+          if (!active) return;
+          if (!specId) {
+            specializationRef.current = null;
+            setSpecializationProgram(null);
+          }
+
           if (typeof window !== "undefined") {
             const url = new URL(window.location.href);
             url.searchParams.set("program", detail.program_id);
@@ -873,7 +1034,7 @@ export function DegreePlannerClient({
 
           const emptyCustoms = new Map<string, CustomCourse>();
           const built = buildDefaultPlan(
-            detail,
+            specDetail ?? detail,
             catalogMap,
             offeringsMap,
             emptyCustoms,
@@ -894,6 +1055,7 @@ export function DegreePlannerClient({
             startYear: derivedStartYear,
             gapYears: [],
             planName: detail.name,
+            specializationProgramId: specId,
             minorProgramId: minorId,
           });
           setUnscheduled(built.unscheduled);
@@ -905,6 +1067,7 @@ export function DegreePlannerClient({
             [],
             detail.name,
             minorId,
+            specId,
           );
           void loadMinorDetail(minorId);
 
@@ -916,6 +1079,7 @@ export function DegreePlannerClient({
               startYear: derivedStartYear,
               catalogYear: detail.catalog_year,
               programId: detail.program_id,
+              specializationProgramId: specId,
               minorProgramId: minorId,
               terms: built.terms,
               customs: [],
@@ -934,6 +1098,16 @@ export function DegreePlannerClient({
         const detail = await loadProgramDetail(latest.program_id);
         if (!active) return;
 
+        const latestSpecId = latest.specialization_program_id ?? null;
+        const specDetail = latestSpecId
+          ? await loadSpecializationDetail(latestSpecId)
+          : null;
+        if (!active) return;
+        if (!latestSpecId) {
+          specializationRef.current = null;
+          setSpecializationProgram(null);
+        }
+
         if (typeof window !== "undefined") {
           const url = new URL(window.location.href);
           url.searchParams.set("program", detail.program_id);
@@ -946,7 +1120,7 @@ export function DegreePlannerClient({
 
         if (latest.terms.length === 0) {
           const built = buildDefaultPlan(
-            detail,
+            specDetail ?? detail,
             catalogMap,
             offeringsMap,
             nextCustoms,
@@ -962,6 +1136,7 @@ export function DegreePlannerClient({
             startYear: effectiveStartYear,
             gapYears: [],
             planName: nextPlanName,
+            specializationProgramId: latestSpecId,
             minorProgramId: latest.minor_program_id,
           });
           setUnscheduled(built.unscheduled);
@@ -973,6 +1148,7 @@ export function DegreePlannerClient({
             [],
             nextPlanName,
             latest.minor_program_id,
+            latestSpecId,
           );
           void loadMinorDetail(latest.minor_program_id);
           void upsertDegreePlan(supabase, {
@@ -982,6 +1158,7 @@ export function DegreePlannerClient({
             startYear: effectiveStartYear,
             catalogYear: detail.catalog_year,
             programId: detail.program_id,
+            specializationProgramId: latestSpecId,
             minorProgramId: latest.minor_program_id,
             terms: built.terms,
             customs: latest.customs,
@@ -1010,6 +1187,7 @@ export function DegreePlannerClient({
             startYear: effectiveStartYear,
             gapYears: latestGapYears,
             planName: nextPlanName,
+            specializationProgramId: latestSpecId,
             minorProgramId: latest.minor_program_id,
           });
           persistPlan(
@@ -1020,6 +1198,7 @@ export function DegreePlannerClient({
             latestGapYears,
             nextPlanName,
             latest.minor_program_id,
+            latestSpecId,
           );
           void loadMinorDetail(latest.minor_program_id);
         }
@@ -1048,6 +1227,7 @@ export function DegreePlannerClient({
     catalogMap,
     loadMinorDetail,
     loadProgramDetail,
+    loadSpecializationDetail,
     offeringContext,
     offeringsMap,
     showToast,
@@ -1071,6 +1251,12 @@ export function DegreePlannerClient({
         setPlansMenuOpen(false);
       }
       if (
+        planSettingsRef.current &&
+        !planSettingsRef.current.contains(target)
+      ) {
+        setPlanSettingsOpen(false);
+      }
+      if (
         degreeEditContainerRef.current &&
         !degreeEditContainerRef.current.contains(target)
       ) {
@@ -1090,9 +1276,15 @@ export function DegreePlannerClient({
     return () => window.clearInterval(timer);
   }, [planToDelete, deleteCountdown]);
 
+  const latestCatalogYear =
+    availableCatalogYears[0] ?? startYearToCatalogYear(DEFAULT_START_YEAR);
+  const latestStartYear =
+    catalogYearToStartYear(latestCatalogYear) ?? DEFAULT_START_YEAR;
+
   const filteredPrograms = useMemo(
-    () => filterAndSortPrograms(bootstrap.programs, catalogYear, programQuery),
-    [bootstrap.programs, catalogYear, programQuery],
+    () =>
+      filterAndSortPrograms(bootstrap.programs, latestCatalogYear, programQuery),
+    [bootstrap.programs, latestCatalogYear, programQuery],
   );
 
   const filteredDegreeEditPrograms = useMemo(
@@ -1116,39 +1308,61 @@ export function DegreePlannerClient({
       setProgramQuery("");
       await flushPendingSave();
 
-      if (summary.program_id !== programRef.current?.program_id) {
+      const isSavedTarget = savedPlansRef.current.some(
+        (p) => p.program_id === summary.program_id,
+      );
+      const targetSummary = isSavedTarget
+        ? summary
+        : (findProgramInCatalogYear(
+            bootstrap.programs,
+            summary,
+            latestCatalogYear,
+          ) ?? summary);
+      const previewStartYear = isSavedTarget
+        ? undefined
+        : (catalogYearToStartYear(targetSummary.catalog_year) ??
+          latestStartYear);
+
+      if (targetSummary.program_id !== programRef.current?.program_id) {
         setPreviousPlan(null);
         setResetConfirmOpen(false);
       }
 
       if (typeof window !== "undefined") {
         const url = new URL(window.location.href);
-        url.searchParams.set("program", summary.program_id);
+        url.searchParams.set("program", targetSummary.program_id);
         window.history.replaceState(null, "", url.toString());
       }
 
-      const cached = programCacheRef.current.get(summary.program_id);
+      const cached = programCacheRef.current.get(targetSummary.program_id);
       if (cached) {
-        activateProgram(cached);
+        activateProgram(cached, undefined, previewStartYear);
         return;
       }
 
       setLoadingProgram(true);
       try {
         const res = await fetch(
-          `/api/degree-planner/programs/${encodeURIComponent(summary.program_id)}`,
+          `/api/degree-planner/programs/${encodeURIComponent(targetSummary.program_id)}`,
         );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const detail = (await res.json()) as DegreeProgramDetail;
         programCacheRef.current.set(detail.program_id, detail);
-        activateProgram(detail);
+        activateProgram(detail, undefined, previewStartYear);
       } catch {
         showToast("Could not load program requirements");
       } finally {
         setLoadingProgram(false);
       }
     },
-    [activateProgram, flushPendingSave, showToast],
+    [
+      activateProgram,
+      bootstrap.programs,
+      flushPendingSave,
+      latestCatalogYear,
+      latestStartYear,
+      showToast,
+    ],
   );
 
   const selectSavedPlan = useCallback(
@@ -1181,6 +1395,7 @@ export function DegreePlannerClient({
           startYear: nextStartYear,
           gapYears: inferredGapYears,
           planName: nextPlanName,
+          specializationProgramId: plan.specialization_program_id,
           minorProgramId: plan.minor_program_id,
         });
         persistPlan(
@@ -1191,7 +1406,9 @@ export function DegreePlannerClient({
           inferredGapYears,
           nextPlanName,
           plan.minor_program_id,
+          plan.specialization_program_id,
         );
+        void loadSpecializationDetail(plan.specialization_program_id);
         void loadMinorDetail(plan.minor_program_id);
       } catch {
         showToast("Could not load saved plan");
@@ -1204,6 +1421,7 @@ export function DegreePlannerClient({
       flushPendingSave,
       loadMinorDetail,
       loadProgramDetail,
+      loadSpecializationDetail,
       showToast,
     ],
   );
@@ -1244,6 +1462,8 @@ export function DegreePlannerClient({
 
       if (programRef.current?.program_id === planToDelete.program_id) {
         setProgram(null);
+        specializationRef.current = null;
+        setSpecializationProgram(null);
         setMinorProgram(null);
         setSidebarTab("major");
         setProgramQuery("");
@@ -1279,10 +1499,37 @@ export function DegreePlannerClient({
     showToast,
   ]);
 
-  const model = useMemo(
+  const baseModel = useMemo(
     () => (program ? buildModel(program) : null),
     [program],
   );
+
+  const model = useMemo(
+    () => (effectiveProgram ? buildModel(effectiveProgram) : null),
+    [effectiveProgram],
+  );
+
+  const specDelta = useMemo(
+    () =>
+      baseModel && specializationProgram && model
+        ? computeSpecializationDelta(baseModel, model, equivMap)
+        : null,
+    [baseModel, specializationProgram, model, equivMap],
+  );
+
+  const specCourseSet = useMemo(
+    () => specDelta?.specCourseSet ?? new Set<string>(),
+    [specDelta],
+  );
+
+  const specializationOptions = useMemo(() => {
+    const activeCatYear = program?.catalog_year ?? catalogYear;
+    return getSpecializationsForBaseProgram(
+      program,
+      bootstrap.programs,
+      activeCatYear,
+    );
+  }, [program, bootstrap.programs, catalogYear]);
 
   const minorModel = useMemo(
     () => (minorProgram ? buildModel(minorProgram) : null),
@@ -1308,15 +1555,15 @@ export function DegreePlannerClient({
   }, [minorModel, equivMap]);
 
   const totalTarget = useMemo(() => {
-    if (!program || !model) return 0;
+    if (!effectiveProgram || !model) return 0;
     return (
-      program.total_credit_hours ||
+      effectiveProgram.total_credit_hours ||
       model.required.reduce(
         (sum, r) => sum + creditsOf(r.code, catalogMap, customs),
         0,
       ) + model.buckets.reduce((sum, b) => sum + b.credits, 0)
     );
-  }, [program, model, catalogMap, customs]);
+  }, [effectiveProgram, model, catalogMap, customs]);
 
   const creditBreakdown = useMemo(() => {
     const earned = earnedCodes(terms, customs);
@@ -1346,6 +1593,8 @@ export function DegreePlannerClient({
       nextPlanName = planName,
       nextMinorProgramId: string | null | undefined = minorRef.current
         ?.program_id ?? null,
+      nextSpecializationProgramId: string | null | undefined = specializationRef
+        .current?.program_id ?? null,
     ) => {
       const normalizedTerms = nextTerms.map((t) => ({
         ...t,
@@ -1372,6 +1621,7 @@ export function DegreePlannerClient({
         nextGapYears,
         effectiveName,
         nextMinorProgramId,
+        nextSpecializationProgramId,
       );
 
       if (user?.email) {
@@ -1382,6 +1632,7 @@ export function DegreePlannerClient({
           startYear: nextStartYear,
           catalogYear: program.catalog_year,
           programId: program.program_id,
+          specializationProgramId: nextSpecializationProgramId,
           minorProgramId: nextMinorProgramId,
           terms: normalizedTerms,
           customs: [...nextCustoms.values()],
@@ -1396,6 +1647,59 @@ export function DegreePlannerClient({
     },
     [program, flushPendingSave, user, startYear, gapYears, planName],
   );
+
+  const handleSelectSpecialization = useCallback(
+    async (summary: ProgramSummary) => {
+      setLoadingSpecialization(true);
+      try {
+        const detail = await loadProgramDetail(summary.program_id);
+        specializationRef.current = detail;
+        setSpecializationProgram(detail);
+        setSidebarTab("spec");
+        commitPlan(
+          terms,
+          customs,
+          startYear,
+          gapYears,
+          planName,
+          minorRef.current?.program_id ?? null,
+          detail.program_id,
+        );
+        showToast(
+          `Attached specialization: ${getSpecializationShortName(detail)}`,
+        );
+      } catch {
+        showToast("Could not load specialization requirements");
+      } finally {
+        setLoadingSpecialization(false);
+      }
+    },
+    [
+      loadProgramDetail,
+      commitPlan,
+      terms,
+      customs,
+      startYear,
+      gapYears,
+      planName,
+      showToast,
+    ],
+  );
+
+  const handleRemoveSpecialization = useCallback(() => {
+    specializationRef.current = null;
+    setSpecializationProgram(null);
+    commitPlan(
+      terms,
+      customs,
+      startYear,
+      gapYears,
+      planName,
+      minorRef.current?.program_id ?? null,
+      null,
+    );
+    showToast("Removed specialization from plan");
+  }, [commitPlan, terms, customs, startYear, gapYears, planName, showToast]);
 
   const handleSelectMinor = useCallback(
     async (summary: ProgramSummary) => {
@@ -1489,7 +1793,7 @@ export function DegreePlannerClient({
         const carriedCustoms = new Map(customs);
         const carriedGapYears = [...gapYears];
 
-        const prevModel = buildModel(currentProg);
+        const prevModel = buildModel(specializationRef.current ?? currentProg);
         const nextModel = buildModel(detail);
         const prevFixed = new Set(prevModel.required.map((r) => r.code));
         for (const g of prevModel.chooseGroups) {
@@ -1531,6 +1835,7 @@ export function DegreePlannerClient({
           carriedGapYears,
           nextPlanName,
           activeMinorId,
+          null,
         );
 
         if (user?.email) {
@@ -1542,6 +1847,7 @@ export function DegreePlannerClient({
             degreeName: nextPlanName,
             startYear,
             catalogYear: detail.catalog_year,
+            specializationProgramId: null,
             minorProgramId: activeMinorId,
             terms: carriedTerms,
             customs: [...carriedCustoms.values()],
@@ -1563,6 +1869,9 @@ export function DegreePlannerClient({
         setPreviousPlan(null);
         setResetConfirmOpen(false);
         setProgram(detail);
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+        setSidebarTab((prev) => (prev === "spec" ? "major" : prev));
         setCatalogYear(detail.catalog_year);
         setPlanName(nextPlanName);
         setPlanMismatches(nextMismatches);
@@ -1612,6 +1921,8 @@ export function DegreePlannerClient({
     setNewPlanQuery("");
     setNewPlanProgram(null);
     setNewPlanName("");
+    setNewPlanSpecializationId("");
+    setNewPlanMinorId("");
     setNewPlanStartYear(defaultStart);
     setNewPlanCatalogYear(defaultCatalog);
     setNewPlanCatalogManuallySet(false);
@@ -1623,12 +1934,16 @@ export function DegreePlannerClient({
     setPlansMenuOpen(false);
     setMenuOpen(false);
     setCarryPreviewOnAdd(true);
+    const baseDisplay = getBaseDegreeDisplayName(program);
     const matchingSummary =
-      bootstrap.programs.find((p) => p.program_id === program.program_id) ?? {
+      filterBaseDegreePrograms(bootstrap.programs).find(
+        (p) => p.program_id === program.program_id,
+      ) ?? {
         program_id: program.program_id,
         catalog_year: program.catalog_year,
-        name: program.name,
-        credential: program.credential,
+        name: baseDisplay,
+        credential:
+          program.credential === "Specialization" ? "Major" : program.credential,
         degree: program.degree,
         degree_abbrev: program.degree_abbrev,
         faculty: program.faculty,
@@ -1640,14 +1955,71 @@ export function DegreePlannerClient({
       startYear,
       availableCatalogYears,
     );
-    setNewPlanQuery(program.name);
+    setNewPlanQuery(baseDisplay);
     setNewPlanProgram(matchingSummary);
-    setNewPlanName(program.name);
+    setNewPlanName(baseDisplay);
+    setNewPlanSpecializationId(specializationProgram?.program_id ?? "");
+    setNewPlanMinorId(minorProgram?.program_id ?? "");
     setNewPlanStartYear(startYear);
     setNewPlanCatalogYear(nextCatalog);
     setNewPlanCatalogManuallySet(nextCatalog !== matchedDefault);
     setAddPlanModalOpen(true);
-  }, [program, bootstrap.programs, startYear, catalogYear, availableCatalogYears]);
+  }, [
+    program,
+    specializationProgram,
+    minorProgram,
+    bootstrap.programs,
+    startYear,
+    catalogYear,
+    availableCatalogYears,
+  ]);
+
+  const handleExitPreview = useCallback(async () => {
+    if (exitingPreview || savedPlans.length === 0) return;
+    const targetId =
+      lastSavedProgramIdRef.current &&
+      savedPlans.some((p) => p.program_id === lastSavedProgramIdRef.current)
+        ? lastSavedProgramIdRef.current
+        : savedPlans[0]?.program_id;
+    if (!targetId) return;
+
+    setExitingPreview(true);
+    try {
+      const detail = await loadProgramDetail(targetId);
+      if (typeof window !== "undefined") {
+        const url = new URL(window.location.href);
+        url.searchParams.set("program", detail.program_id);
+        window.history.replaceState(null, "", url.toString());
+      }
+      await activateProgram(detail);
+      const savedRecord = savedPlans.find(
+        (p) => p.program_id === detail.program_id,
+      );
+      showToast(`Returned to "${savedRecord?.degree_name || detail.name}"`);
+    } catch {
+      showToast("Could not return to your saved plan");
+    } finally {
+      setExitingPreview(false);
+    }
+  }, [exitingPreview, savedPlans, loadProgramDetail, activateProgram, showToast]);
+
+  const modalMinorOptions = useMemo(() => {
+    return bootstrap.programs
+      .filter(
+        (p) => p.catalog_year === newPlanCatalogYear && p.credential === "Minor",
+      )
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [bootstrap.programs, newPlanCatalogYear]);
+
+  const modalSpecializationOptions = useMemo(
+    () =>
+      getSpecializationsForBaseProgram(
+        newPlanProgram,
+        bootstrap.programs,
+        newPlanCatalogYear,
+      ),
+    [newPlanProgram, bootstrap.programs, newPlanCatalogYear],
+  );
 
   const filteredNewPlanPrograms = useMemo(
     () =>
@@ -1695,11 +2067,20 @@ export function DegreePlannerClient({
           ? new Map(customs)
           : new Map<string, CustomCourse>();
       const nextGapYears = shouldUsePreview ? [...gapYears] : [];
+      const nextSpecializationId = existingSaved
+        ? existingSaved.specialization_program_id
+        : newPlanSpecializationId || null;
       const nextMinorId = existingSaved
         ? existingSaved.minor_program_id
-        : shouldUsePreview
-          ? (minorRef.current?.program_id ?? null)
-          : null;
+        : newPlanMinorId || null;
+
+      let loadedSpecForPlan: DegreeProgramDetail | null = null;
+      if (nextSpecializationId) {
+        loadedSpecForPlan = await loadSpecializationDetail(nextSpecializationId);
+      } else {
+        specializationRef.current = null;
+        setSpecializationProgram(null);
+      }
 
       let nextTerms: PlannerTerm[];
       if (existingSaved && existingSaved.terms.length > 0) {
@@ -1714,7 +2095,7 @@ export function DegreePlannerClient({
         }));
       } else {
         const built = buildDefaultPlan(
-          detail,
+          loadedSpecForPlan ?? detail,
           catalogMap,
           offeringsMap,
           nextCustoms,
@@ -1744,7 +2125,7 @@ export function DegreePlannerClient({
       setCustoms(nextCustoms);
       setTerms(nextTerms);
       setCarryPreviewOnAdd(false);
-      if (!shouldUsePreview) {
+      if (nextMinorId !== (minorRef.current?.program_id ?? null)) {
         void loadMinorDetail(nextMinorId);
         if (!nextMinorId) setSidebarTab("major");
       }
@@ -1757,6 +2138,7 @@ export function DegreePlannerClient({
         nextGapYears,
         effectiveName,
         nextMinorId,
+        nextSpecializationId,
       );
 
       if (user?.email) {
@@ -1768,6 +2150,7 @@ export function DegreePlannerClient({
             startYear: newPlanStartYear,
             catalogYear: detail.catalog_year,
             programId: detail.program_id,
+            specializationProgramId: nextSpecializationId,
             minorProgramId: nextMinorId,
             terms: nextTerms,
             customs: [...nextCustoms.values()],
@@ -1802,7 +2185,10 @@ export function DegreePlannerClient({
     creatingPlan,
     loadProgramDetail,
     loadMinorDetail,
+    loadSpecializationDetail,
     newPlanName,
+    newPlanSpecializationId,
+    newPlanMinorId,
     savedPlans,
     carryPreviewOnAdd,
     terms,
@@ -1833,6 +2219,22 @@ export function DegreePlannerClient({
       const targetTerm = nextTerms[termIndex];
       if (!targetTerm) return;
 
+      if (
+        isOffered(code, offeringsMap, nextCustoms) &&
+        !offeredIn(code, targetTerm.season, offeringsMap, nextCustoms, {
+          calendarYear: termCalendarYear(
+            startYear,
+            targetTerm.year,
+            targetTerm.season,
+          ),
+          context: offeringContext,
+        })
+      ) {
+        showToast(`${code} is not offered in ${targetTerm.season}`);
+        if (!options?.keepOpen) setPicker(null);
+        return;
+      }
+
       if (slotIndex >= MAX_SLOTS_PER_TERM) {
         showToast(`Maximum of ${MAX_SLOTS_PER_TERM} courses per term`);
         if (!options?.keepOpen) setPicker(null);
@@ -1859,7 +2261,7 @@ export function DegreePlannerClient({
       commitPlan(nextTerms, nextCustoms);
       if (!options?.keepOpen) setPicker(null);
     },
-    [terms, customs, commitPlan, showToast],
+    [terms, customs, commitPlan, showToast, startYear, offeringsMap, offeringContext],
   );
 
   const clearSlot = useCallback(
@@ -1906,15 +2308,32 @@ export function DegreePlannerClient({
       });
 
       const requiredFor: string[] = [];
+      const specReqSet = new Set(
+        specDelta?.addedRequired.map((r) => r.code) ?? [],
+      );
       if (
         model?.required.some(
           (r) =>
+            !specReqSet.has(r.code) &&
             Boolean(findEquivalentInSet(r.code, beforeSet, equivMap)) &&
             !findEquivalentInSet(r.code, afterSet, equivMap),
         )
       ) {
         requiredFor.push(
           program?.name ? `${program.name} (major)` : "your major",
+        );
+      }
+      if (
+        specDelta?.addedRequired.some(
+          (r) =>
+            Boolean(findEquivalentInSet(r.code, beforeSet, equivMap)) &&
+            !findEquivalentInSet(r.code, afterSet, equivMap),
+        )
+      ) {
+        requiredFor.push(
+          specializationProgram
+            ? `${getSpecializationShortName(specializationProgram)} (specialization)`
+            : "your specialization",
         );
       }
       if (
@@ -1948,7 +2367,9 @@ export function DegreePlannerClient({
       customs,
       model,
       minorModel,
+      specDelta,
       program,
+      specializationProgram,
       minorProgram,
       equivMap,
       clearSlot,
@@ -2019,7 +2440,7 @@ export function DegreePlannerClient({
     }
     const emptyCustoms = new Map<string, CustomCourse>();
     const built = buildDefaultPlan(
-      program,
+      effectiveProgram ?? program,
       catalogMap,
       offeringsMap,
       emptyCustoms,
@@ -2031,6 +2452,7 @@ export function DegreePlannerClient({
     setPlanMismatches(new Map());
     showToast(`Plan reset for ${startYear}–${startYear + 1}+`);
   }, [
+    effectiveProgram,
     program,
     terms,
     customs,
@@ -2130,7 +2552,7 @@ export function DegreePlannerClient({
         // Flag courses carried over that were required in the previous year's
         // program (or already mismatched) and are not part of the new plan's
         // required/choose courses.
-        const prevModel = buildModel(currentProg);
+        const prevModel = buildModel(specializationRef.current ?? currentProg);
         const nextModel = buildModel(detail);
         const prevFixed = new Set(prevModel.required.map((r) => r.code));
         for (const g of prevModel.chooseGroups) {
@@ -2171,6 +2593,27 @@ export function DegreePlannerClient({
           }
         }
 
+        const currentSpec = specializationRef.current;
+        if (currentSpec) {
+          const candidateSpecs = getSpecializationsForBaseProgram(
+            detail,
+            bootstrap.programs,
+            detail.catalog_year,
+          );
+          const matchedSpec = findProgramInCatalogYear(
+            candidateSpecs,
+            currentSpec,
+            detail.catalog_year,
+          );
+          if (matchedSpec) {
+            void loadSpecializationDetail(matchedSpec.program_id);
+          } else {
+            specializationRef.current = null;
+            setSpecializationProgram(null);
+            setSidebarTab((prev) => (prev === "spec" ? "major" : prev));
+          }
+        }
+
         setStartYear(effectiveStartYear);
         setCatalogYear(detail.catalog_year);
         setGapYears(carriedGapYears);
@@ -2207,6 +2650,7 @@ export function DegreePlannerClient({
       gapYears,
       loadMinorDetail,
       loadProgramDetail,
+      loadSpecializationDetail,
       planMismatches,
       planName,
       showToast,
@@ -2359,6 +2803,7 @@ export function DegreePlannerClient({
     (
       draft: CustomCourse,
       target: { termIndex: number; slotIndex: number } | null,
+      options?: { keepOpen?: boolean },
     ) => {
       const nextCustoms = new Map(customs);
       nextCustoms.set(draft.code, draft);
@@ -2380,8 +2825,10 @@ export function DegreePlannerClient({
         }
         commitPlan(nextTerms, nextCustoms);
       }
-      setPickerTransferMode(false);
-      setPicker(null);
+      if (!options?.keepOpen) {
+        setPickerTransferMode(false);
+        setPicker(null);
+      }
       showToast(
         draft.transfer
           ? removedFromMap
@@ -2535,7 +2982,8 @@ export function DegreePlannerClient({
 
     return (
       <RequirementsSidebar
-        program={program}
+        baseProgram={program}
+        program={effectiveProgram ?? program}
         model={model}
         terms={terms}
         catalogMap={catalogMap}
@@ -2574,6 +3022,14 @@ export function DegreePlannerClient({
         onRemoveTransfer={handleRemoveTransfer}
         activeTab={sidebarTab}
         onTabChange={setSidebarTab}
+        specializationProgram={specializationProgram}
+        specDelta={specDelta}
+        specializationOptions={specializationOptions}
+        loadingSpecialization={loadingSpecialization}
+        onSelectSpecialization={(summary) =>
+          void handleSelectSpecialization(summary)
+        }
+        onRemoveSpecialization={handleRemoveSpecialization}
         minorProgram={minorProgram}
         minorModel={minorModel}
         minorOptions={minorOptions}
@@ -2604,6 +3060,11 @@ export function DegreePlannerClient({
             initialQuery,
           });
         }}
+        activeTermIndex={
+          inModal && picker
+            ? (activePickerTermIndex ?? picker.termIndex)
+            : undefined
+        }
         inModal={inModal}
       />
     );
@@ -2619,388 +3080,410 @@ export function DegreePlannerClient({
       {/* Sticky Top Header */}
       <header
         ref={headerRef}
-        className="relative z-40 border-b border-line-subtle bg-surface px-4 py-3 phone-landscape:relative! phone-landscape:top-auto! md:sticky md:top-[var(--site-nav-height,2.75rem)] md:bg-surface/95 md:backdrop-blur-sm"
+        className="relative z-40 border-b border-line-subtle bg-surface phone-landscape:relative! phone-landscape:top-auto! md:sticky md:top-[var(--site-nav-height,2.75rem)] md:bg-surface/95 md:backdrop-blur-sm"
       >
-        <div className="mx-auto flex max-w-[1440px] flex-col gap-3 md:flex-row md:flex-wrap md:items-start md:justify-between lg:flex-nowrap">
-          {/* Left Side: Plans + (+); Plan name; Start year */}
-          <div className="flex flex-col items-start gap-2 md:order-1 md:max-w-[58%] lg:max-w-none">
-            {/* Saved Plans Dropdown + Add Plan (+) */}
-            <div
-              ref={plansMenuContainerRef}
-              className="relative flex items-center gap-1.5"
+        <div className="mx-auto flex max-w-[1440px] flex-col gap-2.5 px-4 py-2 md:flex-row md:flex-wrap md:items-center md:justify-between lg:flex-nowrap">
+          {/* Left Side: Quiet Plan Title & Popover */}
+          <div ref={planSettingsRef} className="relative md:order-1">
+            <button
+              type="button"
+              onClick={() => {
+                setMenuOpen(false);
+                setPlanSettingsOpen((open) => !open);
+              }}
+              aria-expanded={planSettingsOpen}
+              title="Plan settings &amp; saved plans"
+              className={`inline-flex h-8 max-w-[260px] items-center gap-2 rounded-xl border px-2.5 text-xs font-medium text-ink transition-colors ${
+                planSettingsOpen
+                  ? "border-line-strong bg-surface-subtle"
+                  : "border-transparent hover:border-line hover:bg-surface-subtle"
+              }`}
             >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenuOpen(false);
-                    setPlansMenuOpen((open) => !open);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
-                >
-                  <span>Plans</span>
-                  <span className="rounded-md bg-accent-soft px-1.5 py-0.5 font-mono text-[10.5px] font-medium tabular-nums text-accent-ink">
-                    {savedPlans.length}
-                  </span>
-                </button>
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  isCurrentProgramSaved ? "bg-accent" : "bg-warning"
+                }`}
+              />
+              <span className="truncate font-semibold">
+                {program
+                  ? isCurrentProgramSaved
+                    ? planName || getBaseDegreeDisplayName(program)
+                    : getBaseDegreeDisplayName(program)
+                  : "Select plan"}
+              </span>
+              {catalogYear && (
+                <span className="shrink-0 text-[11px] font-normal text-ink-muted tabular-nums">
+                  {String(catalogYear).replace(/^20/, "")}
+                </span>
+              )}
+              <svg
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                aria-hidden="true"
+                className={`h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform ${
+                  planSettingsOpen ? "rotate-180" : ""
+                }`}
+              >
+                <path
+                  d="m6 8 4 4 4-4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
 
-                <button
-                  type="button"
-                  onClick={openAddPlanModal}
-                  title="Add another degree plan"
-                  aria-label="Add another degree plan"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-accent-line bg-accent-soft text-sm font-medium text-accent-ink transition-colors hover:bg-accent hover:text-accent-fg"
-                >
-                  +
-                </button>
+            {planSettingsOpen && (
+              <div className="absolute top-full left-0 z-50 mt-2 flex w-[min(360px,calc(100vw-2rem))] flex-col gap-3 rounded-2xl border border-line bg-surface p-3.5 shadow-xl">
+                {/* 1. Start Year & Course Map Year */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <label className="flex flex-col gap-1 text-[11px] font-medium text-ink-muted">
+                    <span>Start</span>
+                    <select
+                      value={startYear}
+                      onChange={(e) =>
+                        void handleChangeStartYear(Number(e.target.value))
+                      }
+                      aria-label="Degree start year"
+                      className="rounded-lg border border-line bg-surface-subtle px-2 py-1.5 text-xs font-medium text-ink focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
+                    >
+                      {startYearOptions.map((y) => (
+                        <option key={y} value={y}>
+                          {y}–{String(y + 1).slice(-2)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
 
-                {plansMenuOpen && (
-                  <div className="absolute top-9 left-0 z-50 max-h-[60vh] w-[min(360px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)]">
-                    <div className="flex items-center justify-between border-b border-line-subtle px-3.5 py-2.5">
-                      <span className="text-xs font-medium text-ink-muted">
-                        Saved plans ({savedPlans.length}/{MAX_DEGREE_PLANS})
+                  <label className="flex flex-col gap-1 text-[11px] font-medium text-ink-muted">
+                    <span
+                      title="Which year's Ontario Tech course map is used to check your degree requirements."
+                      className="cursor-help underline decoration-dotted decoration-line-strong underline-offset-2"
+                    >
+                      Course map
+                    </span>
+                    <select
+                      value={catalogYear}
+                      onChange={(e) =>
+                        void handleChangeCatalogYear(e.target.value)
+                      }
+                      aria-label="University course map year"
+                      className="rounded-lg border border-line bg-surface-subtle px-2 py-1.5 text-xs font-medium text-ink focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
+                    >
+                      {availableCatalogYears.map((cy) => (
+                        <option key={cy} value={cy}>
+                          {cy}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
+                {/* 2. Plan Name / Degree Actions */}
+                {program &&
+                  (isCurrentProgramSaved ? (
+                    editingPlanName ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleRenamePlan(planNameDraft);
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          value={planNameDraft}
+                          onChange={(e) => setPlanNameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              setEditingPlanName(false);
+                            }
+                          }}
+                          placeholder={program.name}
+                          className="min-w-0 flex-1 rounded-lg border border-accent bg-surface px-2.5 py-1 text-xs font-medium text-ink focus:ring-2 focus:ring-focus focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="rounded-lg bg-brand px-2.5 py-1 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingPlanName(false)}
+                          className="rounded-lg border border-line px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
+                        >
+                          Cancel
+                        </button>
+                      </form>
+                    ) : editingPlanDegree ? (
+                      <div
+                        ref={degreeEditContainerRef}
+                        className="relative flex items-center gap-1.5"
+                      >
+                        <input
+                          type="text"
+                          autoFocus
+                          disabled={changingPlanDegree}
+                          value={planDegreeQuery}
+                          onChange={(e) => setPlanDegreeQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              setEditingPlanDegree(false);
+                              setPlanDegreeQuery("");
+                            }
+                          }}
+                          placeholder={`Change degree (${program.name})…`}
+                          aria-label="Search new degree for this plan"
+                          autoComplete="off"
+                          className="min-w-0 flex-1 rounded-lg border border-accent bg-surface px-2.5 py-1 text-xs font-medium text-ink placeholder:text-ink-muted focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-60"
+                        />
+                        <button
+                          type="button"
+                          disabled={changingPlanDegree}
+                          onClick={() => {
+                            setEditingPlanDegree(false);
+                            setPlanDegreeQuery("");
+                          }}
+                          className="rounded-lg border border-line px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+
+                        <div className="absolute top-9 left-0 z-50 max-h-60 w-[min(340px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)]">
+                          {filteredDegreeEditPrograms.length === 0 ? (
+                            <div className="p-4 text-center text-xs text-ink-muted">
+                              No matching degrees found
+                            </div>
+                          ) : (
+                            filteredDegreeEditPrograms.map((p) => {
+                              const isCurrent = p.program_id === program.program_id;
+                              const usedByOtherPlan =
+                                !isCurrent &&
+                                savedPlans.some(
+                                  (s) => s.program_id === p.program_id,
+                                );
+                              return (
+                                <button
+                                  key={p.program_id}
+                                  type="button"
+                                  disabled={usedByOtherPlan || changingPlanDegree}
+                                  title={p.name}
+                                  onClick={() => void handleChangePlanDegree(p)}
+                                  className={`flex w-full items-center justify-between gap-2 border-b border-line-subtle px-3 py-2 text-left transition-colors last:border-b-0 ${
+                                    isCurrent
+                                      ? "bg-accent-soft text-accent-ink"
+                                      : usedByOtherPlan
+                                        ? "cursor-not-allowed opacity-50"
+                                        : "hover:bg-surface-subtle"
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <span className="block truncate text-xs font-medium text-ink">
+                                      {p.name}
+                                    </span>
+                                    <span className="text-[11px] text-ink-muted">
+                                      {[
+                                        p.credential,
+                                        p.degree_abbrev,
+                                        p.catalog_year !== catalogYear
+                                          ? p.catalog_year
+                                          : null,
+                                        p.total_credit_hours
+                                          ? `${p.total_credit_hours} cr`
+                                          : null,
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" · ")}
+                                    </span>
+                                  </div>
+                                  {isCurrent ? (
+                                    <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
+                                      Current
+                                    </span>
+                                  ) : usedByOtherPlan ? (
+                                    <span className="shrink-0 rounded-md bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
+                                      In Plans
+                                    </span>
+                                  ) : null}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPlanDegree(false);
+                            setPlanNameDraft(planName || program.name);
+                            setEditingPlanName(true);
+                          }}
+                          className="rounded-lg border border-line bg-surface-subtle/70 px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
+                        >
+                          Rename
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPlanName(false);
+                            setPlanDegreeQuery("");
+                            setEditingPlanDegree(true);
+                          }}
+                          className="rounded-lg border border-line bg-surface-subtle/70 px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
+                        >
+                          Change degree
+                        </button>
+                      </div>
+                    )
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-warning-line/70 bg-warning-soft/50 px-2.5 py-1.5 text-xs">
+                      <span className="truncate font-medium text-warning">
+                        Previewing {program.name}
                       </span>
                       <button
                         type="button"
-                        disabled={savedPlans.length >= MAX_DEGREE_PLANS}
-                        title={
-                          savedPlans.length >= MAX_DEGREE_PLANS
-                            ? MAX_DEGREE_PLANS_MESSAGE
-                            : "Create a new degree plan"
-                        }
-                        onClick={openAddPlanModal}
-                        className="rounded-md bg-accent-soft px-2.5 py-1 text-xs font-medium text-accent-ink transition-colors hover:bg-accent hover:text-accent-fg disabled:cursor-not-allowed disabled:opacity-50"
+                        onClick={openSavePreviewAsPlanModal}
+                        className="shrink-0 rounded-md bg-accent px-2 py-0.5 text-[11px] font-medium text-accent-fg hover:opacity-90"
                       >
-                        + New plan
+                        Save plan
                       </button>
                     </div>
+                  ))}
 
-                    {savedPlans.length === 0 ? (
-                      <div className="p-5 text-center text-xs text-ink-muted">
-                        No saved plans yet. Click + to add a degree plan.
-                      </div>
-                    ) : (
-                      savedPlans.map((saved) => {
-                        const isActive = saved.program_id === program?.program_id;
-                        const courseCount = saved.terms.reduce(
-                          (sum, t) => sum + t.slots.filter(Boolean).length,
-                          0,
-                        );
-                        return (
-                          <div
-                            key={saved.program_id}
-                            className={`flex items-center gap-2 border-b border-line-subtle px-3.5 py-2.5 transition-colors last:border-b-0 ${
-                              isActive
-                                ? "bg-accent-soft"
-                                : "hover:bg-surface-subtle"
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => void selectSavedPlan(saved)}
-                              className="min-w-0 flex-1 text-left"
-                            >
-                              <div className="flex items-center gap-1.5">
-                                <span className="truncate text-sm font-medium text-ink">
-                                  {saved.degree_name || saved.program_id}
-                                </span>
-                                {isActive && (
-                                  <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
-                                    Active
-                                  </span>
-                                )}
-                              </div>
-                              <span className="mt-0.5 block text-[11px] text-ink-muted">
-                                {saved.catalog_year
-                                  ? `${saved.catalog_year} plan · `
-                                  : ""}
-                                {saved.start_year
-                                  ? `Start ${saved.start_year}`
-                                  : "Default start"}{" "}
-                                · {courseCount} {courseCount === 1 ? "course" : "courses"}
-                              </span>
-                            </button>
-
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPlansMenuOpen(false);
-                                setPlanToDelete(saved);
-                                setDeleteCountdown(2);
-                              }}
-                              title="Delete saved plan"
-                              aria-label={`Delete ${saved.degree_name || saved.program_id}`}
-                              className="shrink-0 rounded-md px-1.5 py-1 text-sm leading-none text-ink-muted transition-colors hover:bg-danger-soft hover:text-danger"
-                            >
-                              ×
-                            </button>
-                          </div>
-                        );
-                      })
-                    )}
-                  </div>
-                )}
-            </div>
-
-            {/* Active Plan Name (saved) or Preview Label (searched) */}
-            {program &&
-              (isCurrentProgramSaved ? (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs font-medium text-ink-muted">
-                    Plan:
-                  </span>
-                  {editingPlanName ? (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        handleRenamePlan(planNameDraft);
+                {/* 3. Quiet Saved Plans Footer + New Plan */}
+                <div
+                  ref={plansMenuContainerRef}
+                  className="relative border-t border-line-subtle pt-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        setPlansMenuOpen((open) => !open);
                       }}
-                      className="flex items-center gap-1.5"
+                      className="inline-flex items-center gap-1 text-ink-muted transition-colors hover:text-ink"
                     >
-                      <input
-                        type="text"
-                        autoFocus
-                        value={planNameDraft}
-                        onChange={(e) => setPlanNameDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            setEditingPlanName(false);
-                          }
-                        }}
-                        placeholder={program.name}
-                        className="w-56 rounded-lg border border-accent bg-surface px-2.5 py-1 text-sm font-medium text-ink focus:ring-2 focus:ring-focus focus:outline-none sm:w-72"
-                      />
-                      <button
-                        type="submit"
-                        className="rounded-lg bg-brand px-2.5 py-1 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover"
+                      <span>
+                        {savedPlans.length}{" "}
+                        {savedPlans.length === 1 ? "saved plan" : "saved plans"}
+                      </span>
+                      <svg
+                        viewBox="0 0 20 20"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.8"
+                        aria-hidden="true"
+                        className={`h-3 w-3 transition-transform ${
+                          plansMenuOpen ? "rotate-180" : ""
+                        }`}
                       >
-                        Save
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingPlanName(false)}
-                        className="rounded-lg border border-line px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
-                      >
-                        Cancel
-                      </button>
-                    </form>
-                  ) : editingPlanDegree ? (
-                    <div
-                      ref={degreeEditContainerRef}
-                      className="relative flex flex-wrap items-center gap-1.5"
-                    >
-                      <input
-                        type="text"
-                        autoFocus
-                        disabled={changingPlanDegree}
-                        value={planDegreeQuery}
-                        onChange={(e) => setPlanDegreeQuery(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Escape") {
-                            setEditingPlanDegree(false);
-                            setPlanDegreeQuery("");
-                          }
-                        }}
-                        placeholder={`Change degree (${program.name})…`}
-                        aria-label="Search new degree for this plan"
-                        autoComplete="off"
-                        className="w-60 rounded-lg border border-accent bg-surface px-2.5 py-1 text-sm font-medium text-ink placeholder:text-ink-muted focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-60 sm:w-80"
-                      />
-                      <button
-                        type="button"
-                        disabled={changingPlanDegree}
-                        onClick={() => {
-                          setEditingPlanDegree(false);
-                          setPlanDegreeQuery("");
-                        }}
-                        className="rounded-lg border border-line px-2 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
-                      >
-                        Cancel
-                      </button>
+                        <path
+                          d="m6 8 4 4 4-4"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    </button>
 
-                      <div className="absolute top-9 left-0 z-50 max-h-64 w-[min(420px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)]">
-                        {filteredDegreeEditPrograms.length === 0 ? (
-                          <div className="p-4 text-center text-xs text-ink-muted">
-                            No matching degrees found
-                          </div>
-                        ) : (
-                          filteredDegreeEditPrograms.map((p) => {
-                            const isCurrent = p.program_id === program.program_id;
-                            const usedByOtherPlan =
-                              !isCurrent &&
-                              savedPlans.some(
-                                (s) => s.program_id === p.program_id,
-                              );
-                            return (
-                              <button
-                                key={p.program_id}
-                                type="button"
-                                disabled={usedByOtherPlan || changingPlanDegree}
-                                title={p.name}
-                                onClick={() => void handleChangePlanDegree(p)}
-                                className={`flex w-full items-center justify-between gap-2 border-b border-line-subtle px-3.5 py-2 text-left transition-colors last:border-b-0 ${
-                                  isCurrent
-                                    ? "bg-accent-soft text-accent-ink"
-                                    : usedByOtherPlan
-                                      ? "cursor-not-allowed opacity-50"
-                                      : "hover:bg-surface-subtle"
-                                }`}
-                              >
-                                <div className="min-w-0">
-                                  <span className="block truncate text-sm font-medium text-ink">
-                                    {p.name}
-                                  </span>
-                                  <span className="text-xs text-ink-muted">
-                                    {[
-                                      p.credential,
-                                      p.degree_abbrev,
-                                      p.catalog_year !== catalogYear
-                                        ? p.catalog_year
-                                        : null,
-                                      p.total_credit_hours
-                                        ? `${p.total_credit_hours} cr`
-                                        : null,
-                                    ]
-                                      .filter(Boolean)
-                                      .join(" · ")}
-                                  </span>
-                                </div>
-                                {isCurrent ? (
-                                  <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
-                                    Current
-                                  </span>
-                                ) : usedByOtherPlan ? (
-                                  <span className="shrink-0 rounded-md bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted">
-                                    In Plans
-                                  </span>
-                                ) : null}
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingPlanDegree(false);
-                          setPlanNameDraft(planName || program.name);
-                          setEditingPlanName(true);
-                        }}
-                        title="Click to rename plan"
-                        className="group inline-flex items-center gap-1.5 rounded-lg px-2 py-0.5 text-left transition-colors hover:bg-surface-subtle"
-                      >
-                        <span className="text-sm font-semibold text-ink">
-                          {planName || program.name}
-                        </span>
-                        <span className="text-xs text-ink-muted transition-colors group-hover:text-accent-ink">
-                          ✎
-                        </span>
-                      </button>
-                      {planName && planName !== program.name ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingPlanName(false);
-                            setPlanDegreeQuery("");
-                            setEditingPlanDegree(true);
-                          }}
-                          title="Click to change the degree for this plan"
-                          className="group inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-left text-xs text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink"
-                        >
-                          <span>({program.name})</span>
-                          <span className="text-xs text-ink-muted transition-colors group-hover:text-accent-ink">
-                            ✎
-                          </span>
-                        </button>
+                    <button
+                      type="button"
+                      disabled={savedPlans.length >= MAX_DEGREE_PLANS}
+                      title={
+                        savedPlans.length >= MAX_DEGREE_PLANS
+                          ? MAX_DEGREE_PLANS_MESSAGE
+                          : "Create a new degree plan"
+                      }
+                      onClick={openAddPlanModal}
+                      className="font-medium text-accent-ink transition-colors hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      + New plan
+                    </button>
+                  </div>
+
+                  {plansMenuOpen && (
+                    <div className="mt-2 max-h-[45vh] overflow-auto rounded-xl border border-line bg-surface-subtle/50">
+                      {savedPlans.length === 0 ? (
+                        <div className="p-4 text-center text-xs text-ink-muted">
+                          No saved plans yet.
+                        </div>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingPlanName(false);
-                            setPlanDegreeQuery("");
-                            setEditingPlanDegree(true);
-                          }}
-                          title="Change the degree for this saved plan"
-                          className="group inline-flex items-center gap-1 rounded-lg border border-line bg-surface-subtle/70 px-2 py-0.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
-                        >
-                          <span>Change degree</span>
-                          <span className="text-[11px] text-ink-muted transition-colors group-hover:text-accent-ink">
-                            ✎
-                          </span>
-                        </button>
+                        savedPlans.map((saved) => {
+                          const isActive =
+                            saved.program_id === program?.program_id;
+                          const courseCount = saved.terms.reduce(
+                            (sum, t) => sum + t.slots.filter(Boolean).length,
+                            0,
+                          );
+                          return (
+                            <div
+                              key={saved.program_id}
+                              className={`flex items-center gap-2 border-b border-line-subtle px-3 py-2 transition-colors last:border-b-0 ${
+                                isActive
+                                  ? "bg-accent-soft"
+                                  : "hover:bg-surface-subtle"
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => void selectSavedPlan(saved)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate text-xs font-medium text-ink">
+                                    {saved.degree_name || saved.program_id}
+                                  </span>
+                                  {isActive && (
+                                    <span className="shrink-0 rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-ink ring-1 ring-inset ring-accent-line">
+                                      Active
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="mt-0.5 block text-[11px] text-ink-muted">
+                                  {saved.catalog_year
+                                    ? `${saved.catalog_year} · `
+                                    : ""}
+                                  {saved.start_year
+                                    ? `Start ${saved.start_year}`
+                                    : "Default start"}{" "}
+                                  · {courseCount}{" "}
+                                  {courseCount === 1 ? "course" : "courses"}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPlansMenuOpen(false);
+                                  setPlanToDelete(saved);
+                                  setDeleteCountdown(2);
+                                }}
+                                title="Delete saved plan"
+                                aria-label={`Delete ${saved.degree_name || saved.program_id}`}
+                                className="shrink-0 rounded-md px-1.5 py-1 text-sm leading-none text-ink-muted transition-colors hover:bg-danger-soft hover:text-danger"
+                              >
+                                ×
+                              </button>
+                            </div>
+                          );
+                        })
                       )}
                     </div>
                   )}
                 </div>
-              ) : (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded-md border border-warning-line bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning">
-                    Preview
-                  </span>
-                  <span className="text-sm font-semibold text-ink">
-                    {program.name}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={openSavePreviewAsPlanModal}
-                    className="rounded-md border border-accent-line bg-accent-soft px-2.5 py-0.5 text-xs font-medium text-accent-ink transition-colors hover:bg-accent hover:text-accent-fg"
-                  >
-                    + Add to Plans
-                  </button>
-                </div>
-              ))}
-
-            {/* Start Year & Catalog Year directly below Plan name */}
-            <div className="flex flex-wrap items-center gap-2">
-              <label className="flex items-center gap-1.5 text-xs text-ink-muted">
-                <span>Start:</span>
-                <select
-                  value={startYear}
-                  onChange={(e) =>
-                    void handleChangeStartYear(Number(e.target.value))
-                  }
-                  aria-label="Degree start year"
-                  className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none"
-                >
-                  {startYearOptions.map((y) => (
-                    <option key={y} value={y}>
-                      {y} ({y}–{String(y + 1).slice(-2)})
-                    </option>
-                  ))}
-                </select>
-              </label>
-
-              <label className="flex items-center gap-1.5 text-xs text-ink-muted">
-                <span
-                  title="Which year's Ontario Tech course map is used to check your degree requirements."
-                  className="cursor-help underline decoration-dotted decoration-line-strong underline-offset-2"
-                >
-                  Course map:
-                </span>
-                <select
-                  value={catalogYear}
-                  onChange={(e) =>
-                    void handleChangeCatalogYear(e.target.value)
-                  }
-                  aria-label="University course map year"
-                  className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none"
-                >
-                  {availableCatalogYears.map((cy) => (
-                    <option key={cy} value={cy}>
-                      {cy}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+              </div>
+            )}
           </div>
 
           {/* Middle: Centered Program Search */}
           <div className="flex w-full flex-col items-start md:order-3 lg:order-2 lg:w-auto lg:flex-1 lg:items-center lg:px-4">
-            <div ref={menuContainerRef} className="relative w-full max-w-[300px] md:max-w-sm lg:max-w-[300px] lg:-translate-x-8">
+            <div ref={menuContainerRef} className="relative w-full max-w-[300px] md:max-w-sm lg:max-w-[300px]">
               <svg
                 aria-hidden="true"
                 viewBox="0 0 20 20"
@@ -3020,10 +3503,10 @@ export function DegreePlannerClient({
                   setProgramQuery(e.target.value);
                   setMenuOpen(true);
                 }}
-                placeholder="Search programs"
-                aria-label="Search programs"
+                placeholder="Preview programs…"
+                aria-label="Preview programs"
                 autoComplete="off"
-                className="w-full rounded-lg border border-line bg-surface-subtle py-1.5 pr-3 pl-8 text-sm text-ink transition-colors placeholder:text-ink-muted focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
+                className="h-8 w-full rounded-xl border border-line bg-surface-subtle pr-3 pl-8 text-xs text-ink transition-colors placeholder:text-ink-muted focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
               />
               {menuOpen && (
                 <div className="absolute top-10 left-0 z-50 max-h-[60vh] w-[min(430px,calc(100vw-2rem))] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)] lg:left-1/2 lg:-translate-x-1/2">
@@ -3064,61 +3547,109 @@ export function DegreePlannerClient({
             </div>
           </div>
 
-          {/* Right Side: Credits on top; Reset controls directly below */}
-          <div className="flex flex-col items-start gap-1.5 md:order-2 md:items-end lg:order-3">
-            {/* Credit Progress Hero */}
-            <div className="flex flex-col items-start gap-0.5 rounded-xl border border-slate-200/80 bg-white/85 px-2.5 py-1 shadow-[0_1px_4px_rgba(15,23,42,0.03)] md:items-end dark:border-slate-800 dark:bg-slate-800/60">
-              <div className="flex items-center gap-1.5">
-                <strong className="text-sm leading-none font-semibold tracking-tight tabular-nums text-emerald-600 dark:text-emerald-400">
+          {/* Right Side: Slim Credits Bar + Compact Reset Icon */}
+          <div className="flex items-center gap-2 md:order-2 lg:order-3">
+            <div
+              title={
+                program
+                  ? creditBreakdown.transfer > 0
+                    ? `${creditBreakdown.planned} cr planned + ${creditBreakdown.transfer} cr transfer = ${creditBreakdown.total} cr`
+                    : `${creditBreakdown.planned} cr planned`
+                  : undefined
+              }
+              className="flex h-8 items-center gap-2 rounded-xl border border-slate-200/80 bg-white/85 px-2.5 shadow-[0_1px_4px_rgba(15,23,42,0.03)] dark:border-slate-800 dark:bg-slate-800/60"
+            >
+              <span className="text-xs leading-none tabular-nums">
+                <strong className="font-semibold text-emerald-600 dark:text-emerald-400">
                   {totalPlacedCredits}
                 </strong>
-                <span className="text-[11px] leading-none text-slate-500 tabular-nums dark:text-slate-400">
-                  / {totalTarget} cr
+                <span className="text-slate-500 dark:text-slate-400">
+                  /{totalTarget}
                 </span>
+              </span>
+              <div
+                className="h-1.5 w-14 overflow-hidden rounded-full bg-slate-200/85 ring-1 ring-inset ring-slate-300/40 sm:w-16 dark:bg-slate-900 dark:ring-slate-700/60"
+                title={`${totalPlacedCredits} completed · ${Math.max(0, totalTarget - totalPlacedCredits)} remaining`}
+              >
                 <div
-                  className="h-2 w-20 overflow-hidden rounded-full bg-slate-200/85 ring-1 ring-inset ring-slate-300/40 sm:w-24 dark:bg-slate-900 dark:ring-slate-700/60"
-                  title={`${totalPlacedCredits} completed · ${Math.max(0, totalTarget - totalPlacedCredits)} remaining`}
-                >
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-sky-400 via-teal-400 to-emerald-400 transition-[width] duration-300"
-                    style={{ width: `${heroPct}%` }}
-                  />
-                </div>
-                <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] leading-none font-semibold tabular-nums text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                  {Math.round(heroPct)}%
-                </span>
+                  className="h-full rounded-full bg-gradient-to-r from-sky-400 via-teal-400 to-emerald-400 transition-[width] duration-300"
+                  style={{ width: `${heroPct}%` }}
+                />
               </div>
-              {program && (
-                <div className="text-[10px] leading-tight text-slate-500 tabular-nums dark:text-slate-400">
-                  {creditBreakdown.transfer > 0
-                    ? `${creditBreakdown.planned} cr planned + ${creditBreakdown.transfer} cr transfer = ${creditBreakdown.total} cr`
-                    : `${creditBreakdown.planned} cr planned`}
-                </div>
-              )}
+              <span className="rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10px] leading-none font-semibold tabular-nums text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                {Math.round(heroPct)}%
+              </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 md:justify-end">
-              {previousPlan && (
-                <button
-                  type="button"
-                  onClick={handleRestorePrevious}
-                  className="rounded-lg border border-positive-line bg-positive-soft px-2.5 py-1 text-xs font-medium text-positive transition-colors hover:opacity-90"
-                >
-                  Undo reset
-                </button>
-              )}
-
+            {previousPlan && (
               <button
                 type="button"
-                disabled={!program}
-                onClick={() => setResetConfirmOpen(true)}
-                className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                onClick={handleRestorePrevious}
+                className="h-8 rounded-xl border border-positive-line bg-positive-soft px-2.5 text-xs font-medium text-positive transition-colors hover:opacity-90"
               >
-                Reset to defaults
+                Undo reset
               </button>
-            </div>
+            )}
+
+            <button
+              type="button"
+              disabled={!program}
+              onClick={() => setResetConfirmOpen(true)}
+              title="Reset to defaults"
+              aria-label="Reset to defaults"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-line bg-surface text-ink-muted transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+            >
+              <svg
+                viewBox="0 0 20 20"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                aria-hidden="true"
+                className="h-3.5 w-3.5"
+              >
+                <path
+                  d="M4 9a6 6 0 1 1 1.5 4M4 5v4h4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
           </div>
         </div>
+
+        {program && !isCurrentProgramSaved && (
+          <div className="border-t border-line-subtle bg-surface-subtle/60">
+            <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 py-1.5">
+              <div className="flex min-w-0 items-center gap-2 text-xs">
+                <span className="shrink-0 rounded-md border border-warning-line bg-warning-soft px-1.5 py-0.5 text-[11px] font-medium text-warning">
+                  Preview
+                </span>
+                <span className="truncate font-medium text-ink">
+                  {getBaseDegreeDisplayName(program)}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={openSavePreviewAsPlanModal}
+                  className="rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg shadow-2xs transition-colors hover:opacity-90"
+                >
+                  Save plan
+                </button>
+                {savedPlans.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={exitingPreview}
+                    onClick={() => void handleExitPreview()}
+                    className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+                  >
+                    {exitingPreview ? "Exiting…" : "Exit"}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Reset Confirmation Modal */}
@@ -3261,20 +3792,27 @@ export function DegreePlannerClient({
         </div>
       )}
 
-      {/* Add New Plan Modal */}
+      {/* Add New Plan / Set Up Preview Plan Modal */}
       {addPlanModalOpen && (
         <div
           className="fixed inset-0 z-[1300] flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-sm"
           onClick={() => !creatingPlan && setAddPlanModalOpen(false)}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-200/90 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            className="w-full max-w-lg rounded-2xl border border-slate-200/90 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                Add degree plan
-              </h2>
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
+                  {carryPreviewOnAdd ? "Set up your plan" : "Add degree plan"}
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  {carryPreviewOnAdd
+                    ? "Save this previewed degree to your personal plans."
+                    : "Choose a program and configure your plan settings."}
+                </p>
+              </div>
               <button
                 type="button"
                 disabled={creatingPlan}
@@ -3286,91 +3824,139 @@ export function DegreePlannerClient({
             </div>
 
             <div className="space-y-4">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                  1. Choose program
-                </label>
-                <input
-                  type="text"
-                  autoFocus
-                  value={newPlanQuery}
-                  onChange={(e) => {
-                    setNewPlanQuery(e.target.value);
-                    if (newPlanProgram && e.target.value !== newPlanProgram.name) {
-                      setNewPlanProgram(null);
-                    }
-                  }}
-                  placeholder="Search programs (e.g. Computer Science)…"
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                />
-                <div className="mt-1.5 max-h-44 overflow-auto rounded-xl border border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/50">
-                  {filteredNewPlanPrograms.length === 0 ? (
-                    <div className="p-4 text-center text-xs text-slate-500">
-                      No programs match.
+              {carryPreviewOnAdd && newPlanProgram ? (
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-400">
+                    <span>Degree</span>
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                      Locked from preview
+                    </span>
+                  </div>
+                  <div className="rounded-xl border border-slate-200/90 bg-slate-50/80 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-950/70">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {newPlanProgram.name}
                     </div>
-                  ) : (
-                    filteredNewPlanPrograms.map((p) => {
-                      const isSelected = newPlanProgram?.program_id === p.program_id;
-                      const alreadySaved = savedPlans.some(
-                        (s) => s.program_id === p.program_id,
-                      );
-                      return (
-                        <button
-                          key={p.program_id}
-                          type="button"
-                          onClick={() => {
-                            setNewPlanProgram(p);
-                            setNewPlanQuery(p.name);
-                            if (p.catalog_year !== newPlanCatalogYear) {
-                              setNewPlanCatalogYear(p.catalog_year);
-                            }
-                            setNewPlanName((prev) =>
-                              !prev.trim() ||
-                              (newPlanProgram && prev === newPlanProgram.name)
-                                ? p.name
-                                : prev,
-                            );
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 text-left text-xs transition-colors last:border-b-0 dark:border-slate-800 ${
-                            isSelected
-                              ? "bg-sky-50 text-sky-900 dark:bg-sky-950/50 dark:text-sky-100"
-                              : "hover:bg-white dark:hover:bg-slate-800/60"
-                          }`}
-                        >
-                          <div className="min-w-0">
-                            <span className="block truncate font-medium">
-                              {p.name}
-                            </span>
-                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                              {[
-                                p.credential,
-                                p.degree_abbrev,
-                                p.catalog_year !== newPlanCatalogYear
-                                  ? p.catalog_year
-                                  : null,
-                              ]
-                                .filter(Boolean)
-                                .join(" · ")}
-                            </span>
-                          </div>
-                          {alreadySaved && (
-                            <span className="shrink-0 rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
-                              Saved
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })
-                  )}
+                    {(newPlanProgram.credential ||
+                      newPlanProgram.degree_abbrev ||
+                      newPlanProgram.faculty) && (
+                      <div className="mt-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">
+                        {[
+                          newPlanProgram.credential,
+                          newPlanProgram.degree_abbrev,
+                          newPlanProgram.faculty,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    1. Choose program
+                  </label>
+                  <input
+                    type="text"
+                    autoFocus
+                    value={newPlanQuery}
+                    onChange={(e) => {
+                      setNewPlanQuery(e.target.value);
+                      if (
+                        newPlanProgram &&
+                        e.target.value !== newPlanProgram.name
+                      ) {
+                        setNewPlanProgram(null);
+                      }
+                    }}
+                    placeholder="Search programs (e.g. Computer Science)…"
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <div className="mt-1.5 max-h-44 overflow-auto rounded-xl border border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-950/50">
+                    {filteredNewPlanPrograms.length === 0 ? (
+                      <div className="p-4 text-center text-xs text-slate-500">
+                        No programs match.
+                      </div>
+                    ) : (
+                      filteredNewPlanPrograms.map((p) => {
+                        const isSelected =
+                          newPlanProgram?.program_id === p.program_id;
+                        const alreadySaved = savedPlans.some(
+                          (s) => s.program_id === p.program_id,
+                        );
+                        return (
+                          <button
+                            key={p.program_id}
+                            type="button"
+                            onClick={() => {
+                              setNewPlanProgram(p);
+                              setNewPlanQuery(p.name);
+                              const nextCatYear = p.catalog_year;
+                              if (nextCatYear !== newPlanCatalogYear) {
+                                setNewPlanCatalogYear(nextCatYear);
+                              }
+                              const validSpecs = getSpecializationsForBaseProgram(
+                                p,
+                                bootstrap.programs,
+                                nextCatYear,
+                              );
+                              if (
+                                newPlanSpecializationId &&
+                                !validSpecs.some(
+                                  (s) => s.program_id === newPlanSpecializationId,
+                                )
+                              ) {
+                                setNewPlanSpecializationId("");
+                              }
+                              setNewPlanName((prev) =>
+                                !prev.trim() ||
+                                (newPlanProgram && prev === newPlanProgram.name)
+                                  ? p.name
+                                  : prev,
+                              );
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 border-b border-slate-100 px-3 py-2 text-left text-xs transition-colors last:border-b-0 dark:border-slate-800 ${
+                              isSelected
+                                ? "bg-sky-50 text-sky-900 dark:bg-sky-950/50 dark:text-sky-100"
+                                : "hover:bg-white dark:hover:bg-slate-800/60"
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <span className="block truncate font-medium">
+                                {p.name}
+                              </span>
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {[
+                                  p.credential,
+                                  p.degree_abbrev,
+                                  p.catalog_year !== newPlanCatalogYear
+                                    ? p.catalog_year
+                                    : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                            </div>
+                            {alreadySaved && (
+                              <span className="shrink-0 rounded-full bg-slate-200/80 px-2 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                Saved
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                  2. Plan name
+                  {carryPreviewOnAdd ? "Plan name" : "2. Plan name"}
                 </label>
                 <input
                   type="text"
+                  autoFocus={carryPreviewOnAdd}
                   value={newPlanName}
                   onChange={(e) => setNewPlanName(e.target.value)}
                   placeholder={
@@ -3380,10 +3966,54 @@ export function DegreePlannerClient({
                 />
               </div>
 
+              {modalSpecializationOptions.length > 0 && (
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    {carryPreviewOnAdd
+                      ? "Specialization (optional)"
+                      : "3. Specialization (optional)"}
+                  </label>
+                  <select
+                    value={newPlanSpecializationId}
+                    onChange={(e) => setNewPlanSpecializationId(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    <option value="">No specialization</option>
+                    {modalSpecializationOptions.map((s) => (
+                      <option key={s.program_id} value={s.program_id}>
+                        {getSpecializationShortName(s)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {carryPreviewOnAdd
+                    ? "Minor (optional)"
+                    : `${modalSpecializationOptions.length > 0 ? 4 : 3}. Minor (optional)`}
+                </label>
+                <select
+                  value={newPlanMinorId}
+                  onChange={(e) => setNewPlanMinorId(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="">No minor</option>
+                  {modalMinorOptions.map((m) => (
+                    <option key={m.program_id} value={m.program_id}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
-                    3. Start year
+                    {carryPreviewOnAdd
+                      ? "Start year"
+                      : `${modalSpecializationOptions.length > 0 ? 5 : 4}. Start year`}
                   </label>
                   <select
                     value={newPlanStartYear}
@@ -3396,6 +4026,7 @@ export function DegreePlannerClient({
                           availableCatalogYears,
                         );
                         setNewPlanCatalogYear(nextMapYear);
+                        let resolvedDeg = newPlanProgram;
                         if (
                           newPlanProgram &&
                           newPlanProgram.catalog_year !== nextMapYear
@@ -3405,7 +4036,30 @@ export function DegreePlannerClient({
                             newPlanProgram,
                             nextMapYear,
                           );
-                          if (matched) setNewPlanProgram(matched);
+                          if (matched) {
+                            setNewPlanProgram(matched);
+                            resolvedDeg = matched;
+                          }
+                        }
+                        if (newPlanSpecializationId && resolvedDeg) {
+                          const prevSpec = bootstrap.programs.find(
+                            (p) => p.program_id === newPlanSpecializationId,
+                          );
+                          const candidateSpecs = getSpecializationsForBaseProgram(
+                            resolvedDeg,
+                            bootstrap.programs,
+                            nextMapYear,
+                          );
+                          const matchedSpec = prevSpec
+                            ? findProgramInCatalogYear(
+                                candidateSpecs,
+                                prevSpec,
+                                nextMapYear,
+                              )
+                            : null;
+                          setNewPlanSpecializationId(
+                            matchedSpec ? matchedSpec.program_id : "",
+                          );
                         }
                       }
                     }}
@@ -3421,7 +4075,11 @@ export function DegreePlannerClient({
 
                 <div>
                   <label className="mb-1 flex items-center justify-between text-xs font-medium text-slate-600 dark:text-slate-400">
-                    <span>4. Course map year</span>
+                    <span>
+                      {carryPreviewOnAdd
+                        ? "Course map year"
+                        : `${modalSpecializationOptions.length > 0 ? 6 : 5}. Course map year`}
+                    </span>
                     <span
                       className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
                         newPlanCatalogManuallySet
@@ -3438,6 +4096,7 @@ export function DegreePlannerClient({
                       const nextMapYear = e.target.value;
                       setNewPlanCatalogYear(nextMapYear);
                       setNewPlanCatalogManuallySet(true);
+                      let resolvedDeg = newPlanProgram;
                       if (
                         newPlanProgram &&
                         newPlanProgram.catalog_year !== nextMapYear
@@ -3447,7 +4106,30 @@ export function DegreePlannerClient({
                           newPlanProgram,
                           nextMapYear,
                         );
-                        if (matched) setNewPlanProgram(matched);
+                        if (matched) {
+                          setNewPlanProgram(matched);
+                          resolvedDeg = matched;
+                        }
+                      }
+                      if (newPlanSpecializationId && resolvedDeg) {
+                        const prevSpec = bootstrap.programs.find(
+                          (p) => p.program_id === newPlanSpecializationId,
+                        );
+                        const candidateSpecs = getSpecializationsForBaseProgram(
+                          resolvedDeg,
+                          bootstrap.programs,
+                          nextMapYear,
+                        );
+                        const matchedSpec = prevSpec
+                          ? findProgramInCatalogYear(
+                              candidateSpecs,
+                              prevSpec,
+                              nextMapYear,
+                            )
+                          : null;
+                        setNewPlanSpecializationId(
+                          matchedSpec ? matchedSpec.program_id : "",
+                        );
                       }
                     }}
                     className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
@@ -3488,6 +4170,7 @@ export function DegreePlannerClient({
                         );
                         setNewPlanCatalogManuallySet(false);
                         setNewPlanCatalogYear(matchedMapYear);
+                        let resolvedDeg = newPlanProgram;
                         if (
                           newPlanProgram &&
                           newPlanProgram.catalog_year !== matchedMapYear
@@ -3497,7 +4180,30 @@ export function DegreePlannerClient({
                             newPlanProgram,
                             matchedMapYear,
                           );
-                          if (matched) setNewPlanProgram(matched);
+                          if (matched) {
+                            setNewPlanProgram(matched);
+                            resolvedDeg = matched;
+                          }
+                        }
+                        if (newPlanSpecializationId && resolvedDeg) {
+                          const prevSpec = bootstrap.programs.find(
+                            (p) => p.program_id === newPlanSpecializationId,
+                          );
+                          const candidateSpecs = getSpecializationsForBaseProgram(
+                            resolvedDeg,
+                            bootstrap.programs,
+                            matchedMapYear,
+                          );
+                          const matchedSpec = prevSpec
+                            ? findProgramInCatalogYear(
+                                candidateSpecs,
+                                prevSpec,
+                                matchedMapYear,
+                              )
+                            : null;
+                          setNewPlanSpecializationId(
+                            matchedSpec ? matchedSpec.program_id : "",
+                          );
                         }
                       }}
                       className="font-medium text-sky-600 hover:underline dark:text-sky-400"
@@ -3523,7 +4229,13 @@ export function DegreePlannerClient({
                 onClick={() => void handleCreateNewPlan()}
                 className="rounded-xl bg-sky-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition-colors hover:bg-sky-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {creatingPlan ? "Creating…" : "Create plan"}
+                {creatingPlan
+                  ? carryPreviewOnAdd
+                    ? "Saving…"
+                    : "Creating…"
+                  : carryPreviewOnAdd
+                    ? "Add to my plans"
+                    : "Create plan"}
               </button>
             </div>
           </div>
@@ -3531,7 +4243,7 @@ export function DegreePlannerClient({
       )}
 
       {/* Main Layout */}
-      <main className="mx-auto max-w-[1440px] p-4">
+      <main className="mx-auto max-w-[1440px] px-4 pt-2 pb-4">
         {program && model && (
           <div className="sticky top-[var(--site-nav-height,2.75rem)] z-20 -mx-4 -mt-2 mb-3 border-b border-line-subtle bg-canvas px-4 py-2 md:hidden">
             <div className="grid grid-cols-2 rounded-xl border border-line bg-surface p-1 text-xs font-medium shadow-[var(--shadow-sm)]">
@@ -3791,18 +4503,48 @@ export function DegreePlannerClient({
                       <div className="flex flex-wrap gap-3">
                         {yearTerms.map(({ term, index: termIndex }) => {
                           const creds = termCredits(term, catalogMap, customs);
-                          const over = creds > CREDIT_CAP;
+                          const over = creds > activeCreditCap;
                           const calYear = termCalendarYear(
                             startYear,
                             term.year,
                             term.season,
                           );
                           const canAddCourse = term.slots.length < MAX_SLOTS_PER_TERM;
+                          const usedCount = term.slots.filter(Boolean).length;
                           const firstEmpty = term.slots.indexOf(null);
                           const targetSlot =
                             firstEmpty >= 0 ? firstEmpty : term.slots.length;
-                          const appendKey = `${termIndex}:${targetSlot}`;
-                          const isAppendDragOver = dragTargetKey === appendKey;
+                          const appendKey = `${termIndex}:append`;
+                          const isAppendDragOver =
+                            firstEmpty === -1 && dragTargetKey === appendKey;
+                          const isOfferedForDrag = Boolean(
+                            draggingCourse &&
+                              termIndex !== draggingCourse.fromTermIndex &&
+                              usedCount < MAX_SLOTS_PER_TERM &&
+                              offeredIn(
+                                draggingCourse.code,
+                                term.season,
+                                offeringsMap,
+                                customs,
+                                {
+                                  calendarYear: calYear,
+                                  context: offeringContext,
+                                },
+                              ),
+                          );
+                          const dragOfferedCaveat =
+                            isOfferedForDrag && draggingCourse
+                              ? futureOfferingCaveat(
+                                  draggingCourse.code,
+                                  term.season,
+                                  calYear,
+                                  offeringsMap,
+                                  customs,
+                                  offeringContext,
+                                )
+                              : null;
+                          const isAppendOfferedHint =
+                            isOfferedForDrag && firstEmpty === -1;
 
                           const isFall = term.season === "Fall";
                           const isSummerTerm =
@@ -3899,7 +4641,7 @@ export function DegreePlannerClient({
                                         );
                                       }
                                     }}
-                                    title={`Above standard ${CREDIT_CAP}-credit load (allowed if required by your program or approved for overload).`}
+                                    title={`Above standard ${activeCreditCap}-credit load (allowed if required by your program or approved for overload).`}
                                     className={`ml-auto cursor-help rounded-full px-2 py-0.5 text-[11px] tabular-nums focus:outline-none ${seasonCreditClass}`}
                                   >
                                     {creds} cr ⚠
@@ -3927,8 +4669,24 @@ export function DegreePlannerClient({
                                 {term.slots.map((code, slotIndex) => {
                                   const slotKey = `${termIndex}:${slotIndex}`;
                                   const isDragOver = dragTargetKey === slotKey;
+                                  const isSlotOfferedHint =
+                                    isOfferedForDrag &&
+                                    firstEmpty >= 0 &&
+                                    slotIndex === firstEmpty;
 
                                   if (!code) {
+                                    const effectiveDragKey =
+                                      draggingCourse &&
+                                      termIndex !== draggingCourse.fromTermIndex &&
+                                      firstEmpty >= 0
+                                        ? `${termIndex}:${firstEmpty}`
+                                        : slotKey;
+                                    const effectiveDropSlot =
+                                      draggingCourse &&
+                                      termIndex !== draggingCourse.fromTermIndex &&
+                                      firstEmpty >= 0
+                                        ? firstEmpty
+                                        : slotIndex;
                                     return (
                                       <button
                                         key={slotKey}
@@ -3943,12 +4701,13 @@ export function DegreePlannerClient({
                                         }}
                                         onDragOver={(e) => {
                                           e.preventDefault();
-                                          setDragTargetKey(slotKey);
+                                          setDragTargetKey(effectiveDragKey);
                                         }}
                                         onDragLeave={() => setDragTargetKey(null)}
                                         onDrop={(e) => {
                                           e.preventDefault();
                                           setDragTargetKey(null);
+                                          setDraggingCourse(null);
                                           const raw =
                                             e.dataTransfer.getData("text/plain");
                                           if (!raw) return;
@@ -3959,16 +4718,29 @@ export function DegreePlannerClient({
                                             ft,
                                             fs,
                                             termIndex,
-                                            slotIndex,
+                                            effectiveDropSlot,
                                           );
                                         }}
+                                        title={
+                                          isSlotOfferedHint && dragOfferedCaveat
+                                            ? dragOfferedCaveat
+                                            : undefined
+                                        }
                                         className={`flex min-h-[38px] w-full items-center justify-center rounded-xl border border-dashed px-2 text-[12px] font-medium whitespace-nowrap transition-colors ${
                                           isDragOver
-                                            ? "border-sky-400 bg-sky-50 text-sky-600 dark:bg-sky-950/40"
-                                            : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
+                                            ? "border-sky-400 bg-sky-50 text-sky-600 ring-2 ring-sky-400/35 dark:bg-sky-950/40"
+                                            : isSlotOfferedHint
+                                              ? dragOfferedCaveat
+                                                ? "border-amber-400 bg-amber-50/55 text-amber-800 ring-1 ring-amber-400/45 dark:border-amber-500/80 dark:bg-amber-950/35 dark:text-amber-300"
+                                                : "border-emerald-400 bg-emerald-50/45 text-emerald-700 ring-1 ring-emerald-400/40 dark:border-emerald-500/80 dark:bg-emerald-950/30 dark:text-emerald-300"
+                                              : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
                                         }`}
                                       >
-                                        + Add course
+                                        {isSlotOfferedHint
+                                          ? dragOfferedCaveat
+                                            ? `May not run ${term.season} · Drop here`
+                                            : `Offered ${term.season} · Drop here`
+                                          : "+ Add course"}
                                       </button>
                                     );
                                   }
@@ -3983,6 +4755,7 @@ export function DegreePlannerClient({
                                   const isTransfer = Boolean(
                                     isCustom && customs.get(code)?.transfer,
                                   );
+                                  const isSpecCourse = specCourseSet.has(code);
                                   const isMinorCourse = minorCourseSet.has(code);
                                   const isMajorCore = majorFixedSet.has(code);
                                   const baseFlag = prereqFlag(
@@ -3992,7 +4765,13 @@ export function DegreePlannerClient({
                                     catalogMap,
                                     offeringsMap,
                                     customs,
-                                    { startYear, context: offeringContext, equivMap },
+                                    {
+                                      startYear,
+                                      context: offeringContext,
+                                      equivMap,
+                                      program: effectiveProgram,
+                                      minorProgram,
+                                    },
                                   );
                                   const mismatchReason = planMismatches.get(code);
                                   const flag = mismatchReason
@@ -4018,9 +4797,11 @@ export function DegreePlannerClient({
                                           ? "border-dashed border-indigo-300/90 border-l-indigo-400 bg-indigo-50/45 hover:border-indigo-400 dark:border-indigo-800/80 dark:border-l-indigo-400 dark:bg-indigo-950/25"
                                           : isMinorCourse
                                             ? "border-violet-200/85 border-l-violet-400 bg-violet-50/45 hover:border-violet-300 hover:bg-violet-50/80 dark:border-violet-900/55 dark:border-l-violet-400 dark:bg-violet-950/20 dark:hover:bg-violet-950/35"
-                                            : isMajorCore
-                                              ? "border-slate-200/85 border-l-sky-400 bg-white hover:border-sky-300/90 hover:bg-sky-50/30 dark:border-slate-800 dark:border-l-sky-400 dark:bg-slate-900/85 dark:hover:border-sky-700/75"
-                                              : "border-emerald-200/75 border-l-emerald-400 bg-emerald-50/35 hover:border-emerald-300 hover:bg-emerald-50/65 dark:border-emerald-900/50 dark:border-l-emerald-400 dark:bg-emerald-950/15 dark:hover:border-emerald-800/80";
+                                            : isSpecCourse
+                                              ? "border-teal-200/85 border-l-teal-400 bg-teal-50/45 hover:border-teal-300 hover:bg-teal-50/80 dark:border-teal-900/55 dark:border-l-teal-400 dark:bg-teal-950/20 dark:hover:bg-teal-950/35"
+                                              : isMajorCore
+                                                ? "border-slate-200/85 border-l-sky-400 bg-white hover:border-sky-300/90 hover:bg-sky-50/30 dark:border-slate-800 dark:border-l-sky-400 dark:bg-slate-900/85 dark:hover:border-sky-700/75"
+                                                : "border-emerald-200/75 border-l-emerald-400 bg-emerald-50/35 hover:border-emerald-300 hover:bg-emerald-50/65 dark:border-emerald-900/50 dark:border-l-emerald-400 dark:bg-emerald-950/15 dark:hover:border-emerald-800/80";
 
                                   const codeTextClass = mismatchReason
                                     ? "text-rose-700 dark:text-rose-300"
@@ -4028,9 +4809,11 @@ export function DegreePlannerClient({
                                       ? "text-indigo-700 dark:text-indigo-300"
                                       : isMinorCourse
                                         ? "text-violet-700 dark:text-violet-300"
-                                        : isMajorCore
-                                          ? "text-sky-800 dark:text-sky-300"
-                                          : "text-emerald-800 dark:text-emerald-300";
+                                        : isSpecCourse
+                                          ? "text-teal-700 dark:text-teal-300"
+                                          : isMajorCore
+                                            ? "text-sky-800 dark:text-sky-300"
+                                            : "text-emerald-800 dark:text-emerald-300";
 
                                   return (
                                     <div
@@ -4049,6 +4832,14 @@ export function DegreePlannerClient({
                                           slotKey,
                                         );
                                         e.dataTransfer.effectAllowed = "move";
+                                        setDraggingCourse({
+                                          code,
+                                          fromTermIndex: termIndex,
+                                        });
+                                      }}
+                                      onDragEnd={() => {
+                                        setDraggingCourse(null);
+                                        setDragTargetKey(null);
                                       }}
                                       onDragOver={(e) => {
                                         e.preventDefault();
@@ -4058,6 +4849,7 @@ export function DegreePlannerClient({
                                       onDrop={(e) => {
                                         e.preventDefault();
                                         setDragTargetKey(null);
+                                        setDraggingCourse(null);
                                         const raw =
                                           e.dataTransfer.getData("text/plain");
                                         if (!raw) return;
@@ -4105,6 +4897,14 @@ export function DegreePlannerClient({
                                       <span className="min-w-0 flex-1 truncate text-slate-600 dark:text-slate-300">
                                         {title}
                                       </span>
+                                      {isSpecCourse && (
+                                        <span
+                                          className="shrink-0 rounded-full bg-teal-100/90 px-1.5 py-0.5 text-[9.5px] font-semibold text-teal-700 dark:bg-teal-950/70 dark:text-teal-300"
+                                          title={`Required for ${specializationProgram ? getSpecializationShortName(specializationProgram) : "specialization"}`}
+                                        >
+                                          Spec
+                                        </span>
+                                      )}
                                       {isMinorCourse && (
                                         <span
                                           className="shrink-0 rounded-full bg-violet-100/90 px-1.5 py-0.5 text-[9.5px] font-semibold text-violet-700 dark:bg-violet-950/70 dark:text-violet-300"
@@ -4178,12 +4978,17 @@ export function DegreePlannerClient({
                                     }}
                                     onDragOver={(e) => {
                                       e.preventDefault();
-                                      setDragTargetKey(appendKey);
+                                      setDragTargetKey(
+                                        firstEmpty >= 0
+                                          ? `${termIndex}:${firstEmpty}`
+                                          : appendKey,
+                                      );
                                     }}
                                     onDragLeave={() => setDragTargetKey(null)}
                                     onDrop={(e) => {
                                       e.preventDefault();
                                       setDragTargetKey(null);
+                                      setDraggingCourse(null);
                                       const raw =
                                         e.dataTransfer.getData("text/plain");
                                       if (!raw) return;
@@ -4197,13 +5002,26 @@ export function DegreePlannerClient({
                                         targetSlot,
                                       );
                                     }}
+                                    title={
+                                      isAppendOfferedHint && dragOfferedCaveat
+                                        ? dragOfferedCaveat
+                                        : undefined
+                                    }
                                     className={`flex min-h-[36px] w-full items-center justify-center rounded-xl border border-dashed px-2 text-[12px] font-medium whitespace-nowrap transition-colors ${
                                       isAppendDragOver
-                                        ? "border-sky-400 bg-sky-50 text-sky-600 dark:bg-sky-950/40"
-                                        : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
+                                        ? "border-sky-400 bg-sky-50 text-sky-600 ring-2 ring-sky-400/35 dark:bg-sky-950/40"
+                                        : isAppendOfferedHint
+                                          ? dragOfferedCaveat
+                                            ? "border-amber-400 bg-amber-50/55 text-amber-800 ring-1 ring-amber-400/45 dark:border-amber-500/80 dark:bg-amber-950/35 dark:text-amber-300"
+                                            : "border-emerald-400 bg-emerald-50/45 text-emerald-700 ring-1 ring-emerald-400/40 dark:border-emerald-500/80 dark:bg-emerald-950/30 dark:text-emerald-300"
+                                          : "border-slate-200/90 bg-slate-50/40 text-slate-400 hover:border-sky-400 hover:bg-sky-50/50 hover:text-sky-600 dark:border-slate-700/80 dark:bg-slate-900/40 dark:text-slate-500 dark:hover:border-sky-500 dark:hover:bg-sky-950/25 dark:hover:text-sky-300"
                                     }`}
                                   >
-                                    + Add course
+                                    {isAppendOfferedHint
+                                      ? dragOfferedCaveat
+                                        ? `May not run ${term.season} · Drop here`
+                                        : `Offered ${term.season} · Drop here`
+                                      : "+ Add course"}
                                   </button>
                                 )}
                               </div>
@@ -4289,10 +5107,13 @@ export function DegreePlannerClient({
           key={`${picker.termIndex}:${picker.slotIndex}:${picker.bucketKey ?? ""}:${picker.modelSource ?? "major"}:${picker.initialQuery ?? ""}:${pickerTransferMode}:${pickerOpenSeq}`}
           picker={picker}
           initialTransferMode={pickerTransferMode}
-          program={picker.modelSource === "minor" ? minorProgram : program}
+          program={
+            picker.modelSource === "minor" ? minorProgram : effectiveProgram
+          }
+          minorProgram={minorProgram}
           terms={terms}
           model={picker.modelSource === "minor" ? minorModel : model}
-          catalogCourses={bootstrap.courses}
+          catalogCourses={catalogCourses}
           catalogMap={catalogMap}
           offeringsMap={offeringsMap}
           offeringContext={offeringContext}
@@ -4304,6 +5125,7 @@ export function DegreePlannerClient({
           subjectFaculty={subjectFaculty}
           onClose={() => {
             activePickerTermRef.current = null;
+            setActivePickerTermIndex(null);
             setPicker(null);
             setPickerTransferMode(false);
           }}
@@ -4312,10 +5134,12 @@ export function DegreePlannerClient({
           }
           onClearSlot={(ti, si) => requestClearSlot(ti, si)}
           onSaveCustom={handleSaveCustom}
+          onRemoveTransfer={handleRemoveTransfer}
           onToast={showToast}
           suppressEscape={Boolean(pendingRemoveCourse)}
           onSelectedTermChange={(ti) => {
             activePickerTermRef.current = ti;
+            setActivePickerTermIndex(ti);
           }}
           sidebarSlot={
             program && model ? renderRequirementsSidebar(true) : undefined
@@ -4335,6 +5159,9 @@ export function DegreePlannerClient({
           equivMap={equivMap}
           customs={customs}
           model={model}
+          program={effectiveProgram}
+          specializationProgram={specializationProgram}
+          specDelta={specDelta}
           minorProgram={minorProgram}
           minorModel={minorModel}
           onClose={() => setSelectedCourse(null)}
@@ -4432,7 +5259,7 @@ export function DegreePlannerClient({
           }}
           className="pointer-events-none w-64 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-left text-[11.5px] leading-snug font-medium text-amber-950 shadow-xl dark:border-amber-700/80 dark:bg-slate-900 dark:text-amber-200"
         >
-          ⚠ {overloadTooltip.creds} credits — above standard {CREDIT_CAP}-credit
+          ⚠ {overloadTooltip.creds} credits — above standard {activeCreditCap}-credit
           load (allowed if required by your program or approved for overload).
         </div>
       )}
@@ -4461,6 +5288,7 @@ function displayCourseTitle(
 
 type CountsTowardTier =
   | "major-core"
+  | "spec-core"
   | "minor-core"
   | "major-elective"
   | "breadth"
@@ -4488,6 +5316,8 @@ function computeCountsTowardEntries({
   code,
   course,
   model,
+  specializationProgram,
+  specDelta,
   minorModel,
   minorProgram,
   equivMap,
@@ -4498,6 +5328,8 @@ function computeCountsTowardEntries({
   code: string;
   course: CatalogCourse | CustomCourse;
   model: RequirementModel | null;
+  specializationProgram: DegreeProgramDetail | null;
+  specDelta: ReturnType<typeof computeSpecializationDelta> | null;
   minorModel: RequirementModel | null;
   minorProgram: DegreeProgramDetail | null;
   equivMap: Map<string, Set<string>>;
@@ -4553,20 +5385,35 @@ function computeCountsTowardEntries({
         )
       : null;
 
-  // 1. Major Required / Core
+  // 1. Major & Specialization Required / Core
+  const specReqSet = new Set(specDelta?.addedRequired.map((r) => r.code) ?? []);
   const matchedReq = model?.required.find((r) => codeWithEquivs.has(r.code));
   if (matchedReq) {
-    push({
-      label:
-        matchedReq.code === code
-          ? "Major required"
-          : `Major required (satisfies ${matchedReq.code})`,
-      tier: "major-core",
-      active: isConsumedByMajorCore,
-    });
+    const isSpecAdded = specReqSet.has(matchedReq.code) && specializationProgram;
+    if (isSpecAdded) {
+      const specName = getSpecializationShortName(specializationProgram);
+      push({
+        label:
+          matchedReq.code === code
+            ? `Specialization required (${specName})`
+            : `Specialization required (${specName}: satisfies ${matchedReq.code})`,
+        tier: "spec-core",
+        active: isConsumedByMajorCore,
+      });
+    } else {
+      push({
+        label:
+          matchedReq.code === code
+            ? "Major required"
+            : `Major required (satisfies ${matchedReq.code})`,
+        tier: "major-core",
+        active: isConsumedByMajorCore,
+      });
+    }
   }
 
-  // 2. Major Choice Groups (explicit core options)
+  // 2. Major & Specialization Choice Groups (explicit core options)
+  const specGroupIds = new Set(specDelta?.addedChooseGroups.map((g) => g.id) ?? []);
   for (const group of model?.chooseGroups ?? []) {
     if (!group.options.some((opt) => codeWithEquivs.has(opt))) continue;
     const optionSummary =
@@ -4574,9 +5421,12 @@ function computeCountsTowardEntries({
         ? group.options.join(" / ")
         : `${group.label.replace(/:$/, "").toLowerCase()} ${group.options.length} options`;
     const suffix = group.elective ? ` or ${group.elective.label}` : "";
+    const isSpecGroup = specGroupIds.has(group.id) && specializationProgram;
     push({
-      label: `Major choice (${optionSummary}${suffix})`,
-      tier: "major-core",
+      label: isSpecGroup
+        ? `Specialization choice (${getSpecializationShortName(specializationProgram)}: ${optionSummary}${suffix})`
+        : `Major choice (${optionSummary}${suffix})`,
+      tier: isSpecGroup ? "spec-core" : "major-core",
       active: isConsumedByMajorCore && !matchedReq,
     });
   }
@@ -4717,6 +5567,9 @@ function CourseDetailsModal({
   equivMap,
   customs,
   model,
+  program,
+  specializationProgram,
+  specDelta,
   minorProgram,
   minorModel,
   onClose,
@@ -4731,6 +5584,9 @@ function CourseDetailsModal({
   equivMap: Map<string, Set<string>>;
   customs: Map<string, CustomCourse>;
   model: RequirementModel | null;
+  program: DegreeProgramDetail | null;
+  specializationProgram: DegreeProgramDetail | null;
+  specDelta: ReturnType<typeof computeSpecializationDelta> | null;
   minorProgram: DegreeProgramDetail | null;
   minorModel: RequirementModel | null;
   onClose: () => void;
@@ -4749,7 +5605,7 @@ function CourseDetailsModal({
     catalogMap,
     offeringsMap,
     customs,
-    { startYear, context: offeringContext, equivMap },
+    { startYear, context: offeringContext, equivMap, program, minorProgram },
   );
   const equivalentCodes = [...(equivMap.get(selectedCourse.code) ?? [])].sort();
   const isCustom = customs.has(selectedCourse.code);
@@ -4760,11 +5616,23 @@ function CourseDetailsModal({
     academicBaseYear,
     context: offeringContext,
   });
+  const futureCaveat = term
+    ? futureOfferingCaveat(
+        selectedCourse.code,
+        term.season,
+        calYear,
+        offeringsMap,
+        customs,
+        offeringContext,
+      )
+    : null;
   const countsToward = course
     ? computeCountsTowardEntries({
         code: selectedCourse.code,
         course,
         model,
+        specializationProgram,
+        specDelta,
         minorModel,
         minorProgram,
         equivMap,
@@ -4862,6 +5730,11 @@ function CourseDetailsModal({
                 : `Not offered in ${academicBaseYear}–${academicBaseYear + 1}`}
             </span>
           </div>
+          {futureCaveat && flag?.title !== futureCaveat && (
+            <div className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/35 dark:text-amber-300">
+              ℹ {futureCaveat}
+            </div>
+          )}
 
           {course && !("custom" in course) && (
             <div className="flex justify-between gap-4">
@@ -4877,6 +5750,62 @@ function CourseDetailsModal({
             </div>
           )}
 
+          {course &&
+            !("custom" in course) &&
+            (course.corequisite_text ||
+              (course.corequisite_codes ?? []).length > 0) && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-ink-muted">Corequisites</span>
+                <span className="text-right text-ink-secondary">
+                  {course.corequisite_text ||
+                    (course.corequisite_codes ?? []).join(", ")}
+                </span>
+              </div>
+            )}
+
+          {course &&
+            !("custom" in course) &&
+            (course.credit_restriction_text ||
+              (course.credit_restriction_codes ?? []).length > 0) && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-ink-muted">
+                  Credit restrictions
+                </span>
+                <span className="text-right text-ink-secondary">
+                  {course.credit_restriction_text ||
+                    (course.credit_restriction_codes ?? []).join(", ")}
+                </span>
+              </div>
+            )}
+
+          {course &&
+            !("custom" in course) &&
+            (course.mutual_exclusion_text ||
+              (course.mutual_exclusion_codes ?? []).length > 0) && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-ink-muted">
+                  Mutual exclusions
+                </span>
+                <span className="text-right text-ink-secondary">
+                  {course.mutual_exclusion_text ||
+                    (course.mutual_exclusion_codes ?? []).join(", ")}
+                </span>
+              </div>
+            )}
+
+          {course &&
+            !("custom" in course) &&
+            course.banner_restrictions_text && (
+              <div className="flex justify-between gap-4">
+                <span className="shrink-0 text-ink-muted">
+                  Enrollment restrictions
+                </span>
+                <span className="text-right text-ink-secondary">
+                  {course.banner_restrictions_text}
+                </span>
+              </div>
+            )}
+
           {countsToward.length > 0 && (
             <div className="flex items-start justify-between gap-4">
               <span className="shrink-0 pt-0.5 text-ink-muted">
@@ -4887,13 +5816,15 @@ function CourseDetailsModal({
                   const badgeClass =
                     entry.tier === "major-core"
                       ? "border-accent-line bg-accent-soft font-medium text-accent-ink"
-                      : entry.tier === "minor-core"
-                        ? "border-line-strong bg-secondary-soft font-medium text-ink"
-                        : entry.tier === "major-elective"
-                          ? "border-positive-line bg-positive-soft font-medium text-positive"
-                          : entry.tier === "minor-elective"
-                            ? "border-line bg-secondary-soft text-ink-secondary"
-                            : "border-line bg-surface-subtle text-ink-secondary";
+                      : entry.tier === "spec-core"
+                        ? "border-teal-300/90 bg-teal-50/80 font-medium text-teal-800 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-300"
+                        : entry.tier === "minor-core"
+                          ? "border-line-strong bg-secondary-soft font-medium text-ink"
+                          : entry.tier === "major-elective"
+                            ? "border-positive-line bg-positive-soft font-medium text-positive"
+                            : entry.tier === "minor-elective"
+                              ? "border-line bg-secondary-soft text-ink-secondary"
+                              : "border-line bg-surface-subtle text-ink-secondary";
 
                   return (
                     <span

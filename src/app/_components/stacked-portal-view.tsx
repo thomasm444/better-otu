@@ -45,6 +45,7 @@ function getInitials(label: string): string {
 export interface StackedPortalViewProps {
   termLabel: string;
   profileDegreeName: string | null;
+  profileSpecializationName: string | null;
   profileMinorName: string | null;
   derivedProfileStartYear: number;
   degreeProgress: DegreeProgressSummary | null;
@@ -64,6 +65,7 @@ export interface StackedPortalViewProps {
 export function StackedPortalView({
   termLabel,
   profileDegreeName,
+  profileSpecializationName,
   profileMinorName,
   derivedProfileStartYear,
   degreeProgress,
@@ -198,6 +200,9 @@ export function StackedPortalView({
                 <p className="mt-1.5 text-xs text-ink-muted">
                   {degreeProgress.plannedCourses} courses planned &bull;{" "}
                   {degreeProgress.percent}% toward 120-credit degree
+                  {profileSpecializationName
+                    ? ` · Spec: ${profileSpecializationName}`
+                    : ""}
                   {profileMinorName ? ` · Minor: ${profileMinorName}` : ""}
                 </p>
               </div>
@@ -208,6 +213,11 @@ export function StackedPortalView({
                     profileDegreeName ||
                     "Saved Degree Plan"}
                 </p>
+                {profileSpecializationName && (
+                  <p className="mt-0.5 truncate text-xs font-medium text-teal-700 dark:text-teal-300">
+                    Spec: {profileSpecializationName}
+                  </p>
+                )}
                 {profileMinorName && (
                   <p className="mt-0.5 truncate text-xs font-medium text-accent-ink">
                     Minor: {profileMinorName}
@@ -223,6 +233,11 @@ export function StackedPortalView({
                 <p className="truncate text-sm font-medium text-ink">
                   {profileDegreeName}
                 </p>
+                {profileSpecializationName && (
+                  <p className="mt-0.5 truncate text-xs font-medium text-teal-700 dark:text-teal-300">
+                    Spec: {profileSpecializationName}
+                  </p>
+                )}
                 {profileMinorName && (
                   <p className="mt-0.5 truncate text-xs font-medium text-accent-ink">
                     Minor: {profileMinorName}

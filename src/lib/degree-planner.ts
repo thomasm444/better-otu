@@ -1,4 +1,5 @@
 import type {
+  BannerRestrictions,
   CatalogCourse,
   ChooseGroup,
   CourseOffering,
@@ -19,8 +20,37 @@ import type {
 
 export const STORE_PREFIX = "otu-plan-v3:";
 export const SLOTS_PER_TERM = 5;
+export const ENGINEERING_SLOTS_PER_TERM = 6;
 export const MAX_SLOTS_PER_TERM = 8;
 export const CREDIT_CAP = 15;
+export const ENGINEERING_CREDIT_CAP = 18;
+
+export function isEngineeringProgram(
+  program?: ProgramIdentity | null,
+): boolean {
+  if (!program) return false;
+  const credentialHay = [program.faculty, program.degree, program.degree_abbrev]
+    .filter(Boolean)
+    .join(" ");
+  if (credentialHay) {
+    return /\b(engineering|b\.?eng|m\.?eng|m\.?a\.?sc)\b/i.test(credentialHay);
+  }
+  return /\bengineering\b/i.test(program.name ?? "");
+}
+
+export function creditCapForProgram(
+  program?: ProgramIdentity | null,
+): number {
+  return isEngineeringProgram(program) ? ENGINEERING_CREDIT_CAP : CREDIT_CAP;
+}
+
+export function slotsPerTermForProgram(
+  program?: ProgramIdentity | null,
+): number {
+  return isEngineeringProgram(program)
+    ? ENGINEERING_SLOTS_PER_TERM
+    : SLOTS_PER_TERM;
+}
 
 /**
  * Compacts all non-empty courses to the top of a term's slot list (no blank
@@ -43,8 +73,9 @@ export const MAX_START_YEAR = 2027;
 export const MIN_PLAN_CATALOG_YEAR = "2021-22";
 
 /**
- * Builds an undirected equivalence map from `formerly_codes` on catalog courses
- * (e.g. CSCI 1050U <-> CSCI 2050U, including transitive chains).
+ * Builds an undirected equivalence map from explicit `formerly_codes` AND inferred
+ * course renumbers/rebrands (same normalized title + mutual credit restriction, where
+ * either both share the same subject code or their offered term keys never overlap).
  * Each key maps to the set of *other* equivalent course codes.
  */
 export function buildEquivalenceMap(
@@ -52,28 +83,78 @@ export function buildEquivalenceMap(
 ): Map<string, Set<string>> {
   const adj = new Map<string, Set<string>>();
   const addEdge = (a: string, b: string) => {
-    if (!a || !b || a === b) return;
-    let sa = adj.get(a);
+    const codeA = a.trim().toUpperCase();
+    const codeB = b.trim().toUpperCase();
+    if (!codeA || !codeB || codeA === codeB) return;
+    let sa = adj.get(codeA);
     if (!sa) {
       sa = new Set();
-      adj.set(a, sa);
+      adj.set(codeA, sa);
     }
-    sa.add(b);
-    let sb = adj.get(b);
+    sa.add(codeB);
+    let sb = adj.get(codeB);
     if (!sb) {
       sb = new Set();
-      adj.set(b, sb);
+      adj.set(codeB, sb);
     }
-    sb.add(a);
+    sb.add(codeA);
   };
 
+  const byCode = new Map<string, CatalogCourse>();
   for (const course of courses) {
+    byCode.set(course.code.trim().toUpperCase(), course);
     for (const former of course.formerly_codes ?? []) {
       addEdge(course.code, former);
     }
   }
   // CSCI 1050U (2026-27+) replaced CSCI 2050U (2025-26 and earlier)
   addEdge("CSCI 1050U", "CSCI 2050U");
+
+  const normTitle = (title: string | null | undefined) =>
+    String(title ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+
+  const termKeysByCode = new Map<string, Set<string>>();
+  const getKeys = (c: CatalogCourse): Set<string> => {
+    const key = c.code.trim().toUpperCase();
+    let set = termKeysByCode.get(key);
+    if (!set) {
+      set = extractTermKeys(c.terms_offered ?? []);
+      termKeysByCode.set(key, set);
+    }
+    return set;
+  };
+
+  const termsOverlap = (a: CatalogCourse, b: CatalogCourse): boolean => {
+    const keysA = getKeys(a);
+    const keysB = getKeys(b);
+    if (keysA.size === 0 || keysB.size === 0) return false;
+    for (const k of keysA) {
+      if (keysB.has(k)) return true;
+    }
+    return false;
+  };
+
+  // Infer rename/renumber equivalence pairs missing from `formerly_codes`
+  for (const course of courses) {
+    const titleA = normTitle(course.title);
+    if (!titleA) continue;
+    const targets = [
+      ...(course.credit_restriction_codes ?? []),
+      ...(course.mutual_exclusion_codes ?? []),
+    ];
+    for (const rawTarget of targets) {
+      const targetCode = rawTarget.trim().toUpperCase();
+      const other = byCode.get(targetCode);
+      if (!other || other.code === course.code) continue;
+      if (normTitle(other.title) !== titleA) continue;
+      if (course.subject === other.subject || !termsOverlap(course, other)) {
+        addEdge(course.code, other.code);
+      }
+    }
+  }
 
   // Compute connected components so transitive renames are all linked
   const equiv = new Map<string, Set<string>>();
@@ -102,6 +183,82 @@ export function buildEquivalenceMap(
   return equiv;
 }
 
+/**
+ * Ensures credit restrictions and mutual exclusions are bidirectional across courses:
+ * if course A restricts/excludes course B (or A and B are `Formerly:` equivalents),
+ * both courses include each other in `credit_restriction_codes`.
+ */
+export function symmetrizeCreditRestrictions(
+  courses: CatalogCourse[],
+): CatalogCourse[] {
+  const reverseMap = new Map<string, Set<string>>();
+  const addRestriction = (targetCode: string, sourceCode: string) => {
+    if (!targetCode || !sourceCode || targetCode === sourceCode) return;
+    let peers = reverseMap.get(targetCode);
+    if (!peers) {
+      peers = new Set();
+      reverseMap.set(targetCode, peers);
+    }
+    peers.add(sourceCode);
+  };
+
+  for (const course of courses) {
+    const selfCode = course.code.trim().toUpperCase();
+    if (!selfCode) continue;
+    const restricted = [
+      ...(course.credit_restriction_codes ?? []),
+      ...(course.mutual_exclusion_codes ?? []),
+    ];
+    for (const raw of restricted) {
+      addRestriction(raw.trim().toUpperCase(), selfCode);
+    }
+  }
+
+  const equivMap = buildEquivalenceMap(courses);
+  for (const [code, peers] of equivMap) {
+    const targetCode = code.trim().toUpperCase();
+    for (const peer of peers) {
+      addRestriction(targetCode, peer.trim().toUpperCase());
+    }
+  }
+
+  return courses.map((course) => {
+    const selfCode = course.code.trim().toUpperCase();
+    const inferred = reverseMap.get(selfCode);
+    if (!inferred || inferred.size === 0) return course;
+
+    const existing = course.credit_restriction_codes ?? [];
+    const existingSet = new Set(existing.map((c) => c.trim().toUpperCase()));
+    const added: string[] = [];
+    for (const code of inferred) {
+      if (!existingSet.has(code)) {
+        added.push(code);
+      }
+    }
+    if (added.length === 0) return course;
+
+    added.sort();
+    const mergedCodes = [...new Set([...existing, ...added])];
+
+    let nextText = course.credit_restriction_text ?? null;
+    if (nextText && nextText.trim()) {
+      const lowerText = nextText.toLowerCase();
+      const missing = added.filter(
+        (code) => !lowerText.includes(code.toLowerCase()),
+      );
+      if (missing.length > 0) {
+        nextText = `${nextText.trim()} · Also restricted with ${missing.join(", ")}`;
+      }
+    }
+
+    return {
+      ...course,
+      credit_restriction_codes: mergedCodes,
+      credit_restriction_text: nextText,
+    };
+  });
+}
+
 export function findEquivalentInSet(
   code: string,
   codeSet: Set<string>,
@@ -114,6 +271,75 @@ export function findEquivalentInSet(
     if (codeSet.has(peer)) return peer;
   }
   return null;
+}
+
+export const HIGH_SCHOOL_ONLY_PREREQ_RE =
+  /\b(?:grade\s*12|mhf4u|mcv4u|mdm4u|sph4u|sch4u|sbi4u|eng4u|4u|high\s*school)\b/i;
+
+export const UNIVERSITY_COURSE_CODE_RE = /\b[A-Z]{2,6}\s*\d{4}[A-Z]?\b/;
+
+/**
+ * Checks whether a prerequisite code matches an entry in `coreqSet`,
+ * either directly/via `equivMap` or by sharing the same 4-digit course number
+ * when Banner uses an updated/old subject prefix (e.g. `HLSC 1503U` <-> `NURS 1503U`).
+ */
+export function matchesCoreqOrPrefixRename(
+  dep: string,
+  coreqSet: Set<string>,
+  equivMap?: Map<string, Set<string>>,
+): boolean {
+  if (findEquivalentInSet(dep, coreqSet, equivMap)) return true;
+  const depNum = dep.match(/\b(\d{4}[A-Z]?)\b/i)?.[1]?.toUpperCase();
+  if (!depNum) return false;
+  for (const c of coreqSet) {
+    const cNum = c.match(/\b(\d{4}[A-Z]?)\b/i)?.[1]?.toUpperCase();
+    if (cNum === depNum) return true;
+  }
+  return false;
+}
+
+/**
+ * Strips false prerequisites injected when Banner HTML omits its Concurrent column,
+ * turning high-school-only or corequisite requirements into blocking prerequisites.
+ */
+export function sanitizeMergedCoursePrerequisites(
+  courses: CatalogCourse[],
+): CatalogCourse[] {
+  const equivMap = buildEquivalenceMap(courses);
+  return courses.map((course) => {
+    if ((course.prerequisite_codes ?? []).length === 0) return course;
+
+    const prereqText = course.prerequisite_text ?? "";
+    const hasUniversityCodeInText = UNIVERSITY_COURSE_CODE_RE.test(prereqText);
+
+    if (
+      HIGH_SCHOOL_ONLY_PREREQ_RE.test(prereqText) &&
+      !hasUniversityCodeInText
+    ) {
+      return {
+        ...course,
+        prerequisite_codes: [],
+        prerequisite_ast: null,
+      };
+    }
+
+    const coreqCodes = course.corequisite_codes ?? [];
+    if (coreqCodes.length > 0 && (!prereqText || !hasUniversityCodeInText)) {
+      const coreqSet = new Set(coreqCodes);
+      const allCoreqs = course.prerequisite_codes.every((dep) =>
+        matchesCoreqOrPrefixRename(dep, coreqSet, equivMap),
+      );
+      if (allCoreqs) {
+        return {
+          ...course,
+          prerequisite_codes: [],
+          prerequisite_ast: null,
+        };
+      }
+    }
+
+    return course;
+  });
 }
 
 export function expandWithEquivalents(
@@ -287,9 +513,17 @@ export function buildOfferingContext(
   return { knownTermKeys, minCalendarYear, maxCalendarYear };
 }
 
+function academicYearOfTermKey(key: string): number {
+  const [season, yearStr] = key.split(":");
+  const y = Number(yearStr);
+  if (!Number.isFinite(y)) return -1;
+  return season === "Fall" ? y : y - 1;
+}
+
 export function buildOfferingsMap(
   offerings: CourseOffering[],
   courses: CatalogCourse[],
+  equivMap?: Map<string, Set<string>>,
 ): Map<string, OfferingEntry> {
   const map = new Map<string, OfferingEntry>();
 
@@ -316,7 +550,74 @@ export function buildOfferingsMap(
     }
   }
 
+  // Detect directional renames within `Formerly:` equivalence groups:
+  // when a single code ran in a strictly newer academic year than older peer(s),
+  // keep each course's own offering history and mark older code(s) as `supersededBy`.
+  const eq = equivMap ?? buildEquivalenceMap(courses);
+  const visited = new Set<string>();
+  const maxAyOf = (code: string): number => {
+    const entry = map.get(compactCourseKey(code));
+    if (!entry) return -1;
+    let maxAy = -1;
+    for (const k of entry.termKeys) {
+      const ay = academicYearOfTermKey(k);
+      if (ay > maxAy) maxAy = ay;
+    }
+    return maxAy;
+  };
+
+  for (const startCode of eq.keys()) {
+    if (visited.has(startCode)) continue;
+    const group = [startCode, ...(eq.get(startCode) ?? [])];
+    for (const code of group) visited.add(code);
+
+    const ayByCode = group.map((code) => ({ code, maxAy: maxAyOf(code) }));
+    const bestAy = Math.max(...ayByCode.map((item) => item.maxAy));
+    if (bestAy < 0) continue;
+
+    const active = ayByCode.filter((item) => item.maxAy === bestAy);
+    if (active.length !== 1) continue;
+
+    const replacement = active[0].code;
+    for (const item of ayByCode) {
+      if (item.code === replacement || item.maxAy >= bestAy) continue;
+      const key = compactCourseKey(item.code);
+      const existing = map.get(key);
+      if (existing) {
+        existing.supersededBy = replacement;
+      } else {
+        map.set(key, {
+          terms: new Set<string>(),
+          termKeys: new Set<string>(),
+          sections: 0,
+          credits: 3,
+          supersededBy: replacement,
+        });
+      }
+    }
+  }
+
   return map;
+}
+
+/**
+ * Resolves a retired (`Formerly:`-superseded) course code to its newer active replacement code.
+ */
+export function resolveActiveCourseCode(
+  code: string,
+  offeringsMap: Map<string, OfferingEntry>,
+  catalogMap?: Map<string, CatalogCourse>,
+): string {
+  let cur = code;
+  const visited = new Set<string>([cur]);
+  for (let i = 0; i < 6; i++) {
+    const next = offeringOf(cur, offeringsMap)?.supersededBy;
+    if (!next || visited.has(next)) break;
+    if (catalogMap && !catalogMap.has(next)) break;
+    visited.add(next);
+    cur = next;
+  }
+  return cur;
 }
 
 export function offeringOf(
@@ -355,6 +656,7 @@ export function offeredIn(
     if (options.context.knownTermKeys.has(key)) {
       return entry.termKeys.has(key);
     }
+    if (entry.supersededBy) return false;
     // Future term not yet in the database: check recent 2 years for that season
     const recentCutoff = options.context.maxCalendarYear - 2;
     for (const k of entry.termKeys) {
@@ -370,6 +672,86 @@ export function offeredIn(
     if (term.toLowerCase().includes(needle)) return true;
   }
   return false;
+}
+
+/**
+ * For future terms not yet in `context.knownTermKeys`, returns the latest
+ * recorded `<Season> <Year>` (prior to `calendarYear`) in which `code` ran.
+ * Returns `null` when `calendarYear` is a known term or no prior year exists.
+ */
+export function lastOfferedInSeason(
+  code: string,
+  season: TermSeason,
+  calendarYear: number,
+  offeringsMap: Map<string, OfferingEntry>,
+  customs: Map<string, CustomCourse>,
+  context?: OfferingContext,
+): string | null {
+  if (!context || customs.has(code)) return null;
+  if (context.knownTermKeys.has(termKey(season, calendarYear))) return null;
+
+  const entry = offeringOf(code, offeringsMap);
+  if (!entry) return null;
+
+  let lastYear: number | null = null;
+  for (const k of entry.termKeys) {
+    const [kSeason, kYearStr] = k.split(":");
+    if (kSeason !== season) continue;
+    const y = Number(kYearStr);
+    if (Number.isFinite(y) && y < calendarYear && (lastYear === null || y > lastYear)) {
+      lastYear = y;
+    }
+  }
+  return lastYear !== null ? `${season} ${lastYear}` : null;
+}
+
+/**
+ * For future years only (after the latest recorded calendar year for `season`),
+ * returns a caveat when a course is predicted as offered from an older term
+ * but did NOT run in the most recent recorded semester of that season.
+ */
+export function futureOfferingCaveat(
+  code: string,
+  season: TermSeason,
+  calendarYear: number,
+  offeringsMap: Map<string, OfferingEntry>,
+  customs: Map<string, CustomCourse>,
+  context?: OfferingContext,
+): string | null {
+  if (!context || customs.has(code)) return null;
+  const key = termKey(season, calendarYear);
+  if (context.knownTermKeys.has(key)) return null;
+
+  let latestSeasonYear: number | null = null;
+  for (const k of context.knownTermKeys) {
+    const [kSeason, kYearStr] = k.split(":");
+    if (kSeason !== season) continue;
+    const y = Number(kYearStr);
+    if (Number.isFinite(y) && (latestSeasonYear === null || y > latestSeasonYear)) {
+      latestSeasonYear = y;
+    }
+  }
+  if (latestSeasonYear === null || calendarYear <= latestSeasonYear) return null;
+
+  const entry = offeringOf(code, offeringsMap);
+  if (!entry || entry.termKeys.has(termKey(season, latestSeasonYear))) {
+    return null;
+  }
+
+  let lastOfferedYear: number | null = null;
+  for (const k of entry.termKeys) {
+    const [kSeason, kYearStr] = k.split(":");
+    if (kSeason !== season) continue;
+    const y = Number(kYearStr);
+    if (Number.isFinite(y) && (lastOfferedYear === null || y > lastOfferedYear)) {
+      lastOfferedYear = y;
+    }
+  }
+  if (lastOfferedYear === null || lastOfferedYear >= latestSeasonYear) {
+    return null;
+  }
+
+  return `Last offered ${season} ${lastOfferedYear} (not in ${season} ${latestSeasonYear}) — may not run in ${season} ${calendarYear}`;
 }
 
 export function seasonsOf(
@@ -478,26 +860,152 @@ export function completedBefore(
   return expandWithEquivalents(set, equivMap);
 }
 
+/** Courses completed before OR taken concurrently in `termIndex` (for corequisites). */
+export function completedBeforeOrDuring(
+  terms: PlannerTerm[],
+  termIndex: number,
+  equivMap?: Map<string, Set<string>>,
+  customs?: Map<string, CustomCourse>,
+): Set<string> {
+  const set = new Set<string>();
+  if (customs) {
+    for (const code of transferCodes(customs)) {
+      set.add(code);
+    }
+  }
+  const end = Math.min(termIndex, terms.length - 1);
+  for (let i = 0; i <= end; i++) {
+    for (const code of terms[i].slots) {
+      if (code) set.add(code);
+    }
+  }
+  return expandWithEquivalents(set, equivMap);
+}
+
 const HIGH_SCHOOL_CODE_RE = /^[A-Z]{3}[1-4][UMOECP]$/;
 const HIGH_SCHOOL_TEXT_RE =
   /\b(grade\s*(9|10|11|12)|high\s*school|secondary\s*school|ossd)\b/i;
+const SCRAPER_NOISE_FRAGMENT_RE =
+  /^(?:vectors|recommended|hons\.?|program|i\.e\.?|one\s+of|two\s+of|three\s+of|humanities|justice|higher|above|better|greater|more|third|fourth|fifth)$/i;
+const GRADE_ONLY_CONDITION_RE =
+  /^(?:with\s+)?(?:a\s+)?(?:minimum\s+)?(?:grade\s+of\s+)?[a-d][+-]?(?:\s+grade)?(?:\s+or\s+(?:higher|better))?$/i;
 
 function isAssumedSatisfiedCondition(text: string | null | undefined): boolean {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
   if (HIGH_SCHOOL_CODE_RE.test(trimmed.toUpperCase())) return true;
   if (HIGH_SCHOOL_TEXT_RE.test(trimmed)) return true;
-  // Scraper splits "Grade 12 Calculus and Vectors (MCV4U)" on "and" into
-  // standalone fragments such as "Vectors".
-  if (/^vectors$/i.test(trimmed)) return true;
-  if (/^recommended$/i.test(trimmed)) return true;
+  if (SCRAPER_NOISE_FRAGMENT_RE.test(trimmed)) return true;
+  if (GRADE_ONLY_CONDITION_RE.test(trimmed)) return true;
+  if (/(?:must\s+)?(?:be\s+in\s+)?clear\s+(?:academic\s+)?standing/i.test(trimmed)) {
+    return true;
+  }
   return false;
 }
+
+export type ProgramIdentity = {
+  name?: string | null;
+  degree?: string | null;
+  degree_abbrev?: string | null;
+  faculty?: string | null;
+};
 
 export type PrereqEvalContext = {
   termYear?: number;
   priorCredits?: number;
+  program?: ProgramIdentity | null;
+  minorProgram?: ProgramIdentity | null;
 };
+
+const PROGRAM_RESTRICTION_RULES: Array<{
+  pattern: RegExp;
+  matchesProgram: (haystack: string) => boolean;
+}> = [
+  {
+    pattern: /\b(?:bcom|b\.?com|commerce\s+program|bachelor\s+of\s+commerce)\b/i,
+    matchesProgram: (h) => /\b(bcom|commerce)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:bit\b|information\s+technology\s+program)\b/i,
+    matchesProgram: (h) => /\b(bit|information\s+technology)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:beng|b\.?eng|engineering\s+program)\b/i,
+    matchesProgram: (h) => /\b(beng|engineering)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:bscn|nursing\s+program)\b/i,
+    matchesProgram: (h) => /\b(bscn|nursing)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:ba\s+esdt|educational\s+studies\s+and\s+digital\s+technology)\b/i,
+    matchesProgram: (h) => /\b(esdt|educational\s+studies)\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:fssh|faculty\s+of\s+social\s+science)\b/i,
+    matchesProgram: (h) => /\b(social\s+science|fssh)\b/i.test(h),
+  },
+  {
+    pattern: /\bcomputer\s+science\b/i,
+    matchesProgram: (h) => /\bcomputer\s+science\b/i.test(h),
+  },
+  {
+    pattern: /\bforensic\s+psychology\b/i,
+    matchesProgram: (h) => /\bforensic\s+psychology\b/i.test(h),
+  },
+  {
+    pattern: /\bforensic\s+science\b/i,
+    matchesProgram: (h) => /\bforensic\s+science\b/i.test(h),
+  },
+  {
+    pattern: /\bcriminology\b/i,
+    matchesProgram: (h) => /\bcriminology\b/i.test(h),
+  },
+  {
+    pattern: /\baccounting\s+(?:major|program)\b/i,
+    matchesProgram: (h) => /\baccounting\b/i.test(h),
+  },
+  {
+    pattern: /\bmarine\s+biology\b/i,
+    matchesProgram: (h) => /\bmarine\s+biology\b/i.test(h),
+  },
+  {
+    pattern: /\b(?:biological\s+science|biology)\s+program\b/i,
+    matchesProgram: (h) => /\bbiolog/i.test(h),
+  },
+  {
+    pattern: /\bsustainability\s+studies\b/i,
+    matchesProgram: (h) => /\bsustainability\b/i.test(h),
+  },
+  {
+    pattern: /\bkinesiology\b/i,
+    matchesProgram: (h) => /\bkinesiology\b/i.test(h),
+  },
+];
+
+function programHaystack(p: ProgramIdentity | null | undefined): string {
+  if (!p) return "";
+  return [p.name, p.degree, p.degree_abbrev, p.faculty]
+    .filter(Boolean)
+    .join(" ");
+}
+
+function checkProgramRestriction(
+  text: string,
+  ctx?: PrereqEvalContext,
+): boolean | undefined {
+  const matchedRule = PROGRAM_RESTRICTION_RULES.find((r) =>
+    r.pattern.test(text),
+  );
+  if (!matchedRule) return undefined;
+  if (!ctx?.program && !ctx?.minorProgram) return undefined;
+  const majorH = programHaystack(ctx.program);
+  const minorH = programHaystack(ctx.minorProgram);
+  return (
+    (Boolean(majorH) && matchedRule.matchesProgram(majorH)) ||
+    (Boolean(minorH) && matchedRule.matchesProgram(minorH))
+  );
+}
 
 function evalConditionText(
   text: string,
@@ -507,43 +1015,88 @@ function evalConditionText(
   if (!ctx) return null;
   const low = text.toLowerCase();
 
-  // Keep co-op / registration gates as informational
-  if (/co-?op\s+program|registration\s+in/i.test(low)) {
+  // Check explicit program / faculty / degree restrictions first
+  const progMatch = checkProgramRestriction(text, ctx);
+  if (progMatch === false) return false;
+
+  // Keep co-op / instructor-permission / GPA gates informational
+  if (
+    /co-?op\s+program|permission\s+of|faculty\s+approval|dean['’]?s|cgpa|\bgpa\b|average/i.test(
+      low,
+    )
+  ) {
     return null;
   }
 
+  // Year standing & year-level checks
   if (
-    /(?:fourth|4th)[- ]year\s+standing|at\s+least\s+three\s+years/i.test(low)
+    /(?:fifth|5th)[- ]year\s+(?:standing|level)|year\s+5\s+standing/i.test(low)
+  ) {
+    if (ctx.termYear === undefined && ctx.priorCredits === undefined) return null;
+    return (ctx.termYear ?? 0) >= 5 || (ctx.priorCredits ?? 0) >= 114;
+  }
+  if (
+    /(?:fourth|4th)[- ]year\s+(?:standing|level)|year\s+4\s+standing|4\s+year\s+level|fourth\s+year\s+of|at\s+least\s+three\s+years/i.test(
+      low,
+    )
   ) {
     if (ctx.termYear === undefined && ctx.priorCredits === undefined) return null;
     return (ctx.termYear ?? 0) >= 4 || (ctx.priorCredits ?? 0) >= 84;
   }
   if (
-    /(?:third|3rd)[- ]year\s+standing|at\s+least\s+two\s+years/i.test(low)
+    /(?:third|3rd)[- ]year\s+(?:standing|level)|year\s+3\s+standing|3\s+year\s+level|third\s+year\s+of|at\s+least\s+two\s+years/i.test(
+      low,
+    )
   ) {
     if (ctx.termYear === undefined && ctx.priorCredits === undefined) return null;
     return (ctx.termYear ?? 0) >= 3 || (ctx.priorCredits ?? 0) >= 54;
   }
   if (
-    /(?:second|2nd)[- ]year\s+standing|at\s+least\s+one\s+year/i.test(low)
+    /(?:second|2nd)[- ]year\s+(?:standing|level)|year\s+2\s+standing|2\s+year\s+level|second\s+year\s+of|at\s+least\s+one\s+year/i.test(
+      low,
+    )
   ) {
     if (ctx.termYear === undefined && ctx.priorCredits === undefined) return null;
     return (ctx.termYear ?? 0) >= 2 || (ctx.priorCredits ?? 0) >= 24;
   }
 
+  // Credit hour thresholds (both "completed 60 credit hours" and bare "60 credit hours")
   const crMatch = low.match(
-    /(?:completed?|completion\s+of)\s+(?:at\s+least\s+|a\s+minimum\s+of\s+)?(\d+)\s+credit\s+hours?/i,
+    /(?:(?:completed?|completion\s+of)\s+(?:at\s+least\s+|a\s+minimum\s+of\s+)?)?(\d+)\s+credit(?:\s+hours?|s)\b/i,
   );
-  if (crMatch && ctx.priorCredits !== undefined) {
-    return ctx.priorCredits >= Number(crMatch[1]);
+  if (crMatch) {
+    const needed = Number(crMatch[1]);
+    if (ctx.priorCredits !== undefined) return ctx.priorCredits >= needed;
+    if (ctx.termYear !== undefined) return (ctx.termYear - 1) * 30 >= needed;
   }
 
-  // Assume clear academic standing
-  if (/(?:be\s+in\s+)?clear\s+(?:academic\s+)?standing/i.test(low)) {
-    return true;
-  }
+  if (progMatch === true) return true;
 
   return null;
+}
+
+function hasCourseNode(node: PrereqAstNode | null | undefined): boolean {
+  if (!node) return false;
+  if (node.type === "course") return true;
+  if (node.type === "and" || node.type === "or") {
+    return node.items.some(hasCourseNode);
+  }
+  return false;
+}
+
+function startsWithComparativeFragment(
+  node: PrereqAstNode | null | undefined,
+): boolean {
+  if (!node) return false;
+  if (node.type === "condition") {
+    return /^(?:or\s+)?(?:higher|above|better|greater|more)\b/i.test(
+      (node.text ?? "").trim(),
+    );
+  }
+  if (node.type === "and" && node.items.length > 0) {
+    return startsWithComparativeFragment(node.items[0]);
+  }
+  return false;
 }
 
 export function evalPrereq(
@@ -553,7 +1106,10 @@ export function evalPrereq(
 ): boolean | null {
   if (!node) return true;
   if (node.type === "course") return completed.has(node.code);
-  if (node.type === "condition") return evalConditionText(node.text ?? "", ctx);
+  if (node.type === "condition") {
+    if (node.kind === "test") return false;
+    return evalConditionText(node.text ?? "", ctx);
+  }
   if (node.type === "and") {
     let unknown = false;
     for (const item of node.items) {
@@ -564,6 +1120,24 @@ export function evalPrereq(
     return unknown ? null : true;
   }
   if (node.type === "or") {
+    // Handle scraper-split phrases like "BIOL 2030U and ... and third-year level or higher"
+    // where "or higher" was mistakenly split into an alternative OR branch without courses.
+    const hasCourseBranch = node.items.some(hasCourseNode);
+    const hasSplitComparative =
+      hasCourseBranch &&
+      node.items.some(
+        (item) => !hasCourseNode(item) && startsWithComparativeFragment(item),
+      );
+    if (hasSplitComparative) {
+      let unknown = false;
+      for (const item of node.items) {
+        const res = evalPrereq(item, completed, ctx);
+        if (res === false) return false;
+        if (res === null) unknown = true;
+      }
+      return unknown ? null : true;
+    }
+
     let unknown = false;
     for (const item of node.items) {
       const res = evalPrereq(item, completed, ctx);
@@ -573,6 +1147,293 @@ export function evalPrereq(
     return unknown ? null : false;
   }
   return null;
+}
+
+const BANNER_COLLEGE_MAP: Array<{
+  pattern: RegExp;
+  faculty: string;
+}> = [
+  {
+    pattern: /\bsocial\s+science\b|\bhumanities\b/i,
+    faculty: "Faculty of Social Science and Humanities",
+  },
+  {
+    pattern: /\bengineering\b|\benergy\s+systems/i,
+    faculty: "Faculty of Engineering and Applied Science",
+  },
+  {
+    pattern: /\bbusiness\b|\binformation\s+tech/i,
+    faculty: "Faculty of Business and Information Technology",
+  },
+  { pattern: /\bhealth\s+sciences?\b/i, faculty: "Faculty of Health Sciences" },
+  { pattern: /\beducation\b/i, faculty: "Faculty of Education" },
+  { pattern: /\bscience\b/i, faculty: "Faculty of Science" },
+];
+
+function resolveBannerCollegeFaculty(raw: string): string | null {
+  const cleaned = raw.replace(/\(\d+\)\s*$/, "").trim();
+  // Check Energy Systems & Nuclear Sci before plain "science"
+  if (/energy\s+systems/i.test(cleaned)) {
+    return "Faculty of Engineering and Applied Science";
+  }
+  for (const entry of BANNER_COLLEGE_MAP) {
+    if (entry.pattern.test(cleaned)) return entry.faculty;
+  }
+  return null;
+}
+
+function extractBannerClassYear(raw: string): number | null {
+  const m = raw.match(/\bY([1-5])\b/i);
+  if (m) return Number(m[1]);
+  const low = raw.toLowerCase();
+  if (low.includes("first")) return 1;
+  if (low.includes("second")) return 2;
+  if (low.includes("third")) return 3;
+  if (low.includes("fourth")) return 4;
+  if (low.includes("fifth")) return 5;
+  return null;
+}
+
+function isGradProgramIdentity(p: ProgramIdentity | null | undefined): boolean {
+  if (!p) return false;
+  const hay = [p.name, p.degree, p.degree_abbrev]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+  return /\b(master|doctor|ph\.?d|graduate|m\.?sc|m\.?eng|m\.?a\.?sc|m\.?ed|m\.?h\.?sc|mba|mits|mfda|mbaa|mspi)\b/i.test(
+    hay,
+  );
+}
+
+function normalizeBannerProgramTokens(raw: string): string {
+  return raw
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/[-–&]/g, " ")
+    .toLowerCase()
+    .replace(/\bco\s*op\b/g, " ")
+    .replace(/\bhons\b|\bhonours\b/g, " ")
+    .replace(/\bmgt\b|\bmgmt\b/g, "management")
+    .replace(/\bcomputing\s+science\b/g, "computer science")
+    .replace(/\binteg\.?\b/g, "integrated")
+    .replace(/\bcommun\.?\b/g, "communication")
+    .replace(/\bstdies\b/g, "studies")
+    .replace(/\bpsyc\b/g, "psychology")
+    .replace(/\belec\b|\belect\b/g, "electrical")
+    .replace(/\bmech\b/g, "mechanical")
+    .replace(/\bauto\b/g, "automotive")
+    .replace(/\bmanuf\b/g, "manufacturing")
+    .replace(/\bindust\b/g, "industrial")
+    .replace(/\bmechatron\b/g, "mechatronics")
+    .replace(/\binfo\s+tech\b/g, "information technology")
+    .replace(/\beduc\.?\b/g, "educational")
+    .replace(/\bmath\b/g, "mathematics")
+    .replace(/\bsci\.?\b/g, "science")
+    .replace(/\beng\.?\b/g, "engineering")
+    .replace(/\bopt\.?\b|\badv\.?\b|\bstanding\b|\bbridge\b|\bprogram\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function matchesBannerProgramLabel(
+  bannerLabel: string,
+  program: ProgramIdentity,
+): boolean {
+  const normBanner = normalizeBannerProgramTokens(bannerLabel);
+  const normProg = normalizeBannerProgramTokens(
+    [program.name, program.degree].filter(Boolean).join(" "),
+  );
+  if (!normBanner || !normProg) return false;
+  if (normProg.includes(normBanner) || normBanner.includes(normProg)) return true;
+
+  const stop = new Set(["and", "of", "the", "in", "for", "with", "to", "ba", "bsc", "bcom", "beng", "bit", "bhsc", "bed"]);
+  const bTokens = normBanner.split(" ").filter((t) => t.length > 2 && !stop.has(t));
+  const pTokens = new Set(normProg.split(" ").filter((t) => t.length > 2 && !stop.has(t)));
+  if (!bTokens.length) return false;
+  const matched = bTokens.filter((t) => pTokens.has(t));
+  return matched.length >= Math.min(2, bTokens.length);
+}
+
+function matchesBannerDegree(rawDegree: string, program: ProgramIdentity): boolean {
+  const codeMatch = rawDegree.match(/\(([A-Z0-9]+)\)\s*$/);
+  const bCode = (codeMatch?.[1] ?? "").toUpperCase();
+  const pHay = [program.degree_abbrev, program.degree, program.name]
+    .filter(Boolean)
+    .join(" ")
+    .toUpperCase();
+
+  if (bCode === "BCOMM" || bCode === "BCOM") return /\bBCOM\b|\bCOMMERCE\b/.test(pHay);
+  if (bCode === "BSC" || bCode === "BSCM") return /\bBSC\b|\bBACHELOR OF SCIENCE\b/.test(pHay);
+  if (bCode === "BIT") return /\bBIT\b|\bINFORMATION TECHNOLOGY\b/.test(pHay);
+  if (bCode === "BENG" || bCode === "BENGM") return /\bBENG\b|\bENGINEERING\b/.test(pHay);
+  if (bCode === "BHSC") return /\bBHSC\b|\bHEALTH SCIENCE\b/.test(pHay);
+  if (bCode === "BED") return /\bBED\b|\bEDUCATION\b/.test(pHay);
+  if (bCode === "BA") return /\bBA\b|\bBACHELOR OF ARTS\b/.test(pHay);
+  return matchesBannerProgramLabel(rawDegree, program);
+}
+
+export type BannerRestrictionEval = {
+  status: "ok" | "blocked" | "approval";
+  reason?: string;
+};
+
+export function evalBannerRestrictions(
+  restrictions: BannerRestrictions | null | undefined,
+  ctx?: PrereqEvalContext,
+): BannerRestrictionEval {
+  if (!restrictions) return { status: "ok" };
+
+  const must = restrictions.must;
+  const cannot = restrictions.cannot;
+  const programs = [ctx?.program, ctx?.minorProgram].filter(
+    (p): p is ProgramIdentity => Boolean(p && (p.name || p.faculty || p.degree_abbrev)),
+  );
+
+  // 1. Level check (Undergraduate vs Graduate)
+  if (must?.levels?.length && ctx?.program) {
+    const isGrad = isGradProgramIdentity(ctx.program);
+    const allowsGrad = must.levels.some((l) => /graduate|\(gr\)/i.test(l) && !/undergraduate/i.test(l));
+    const allowsUndergrad = must.levels.some((l) => /undergraduate|\(ug\)/i.test(l));
+    if (!isGrad && !allowsUndergrad && allowsGrad) {
+      return {
+        status: "blocked",
+        reason: `Restricted to ${must.levels.join(" / ")}`,
+      };
+    }
+    if (isGrad && !allowsGrad && allowsUndergrad) {
+      return {
+        status: "blocked",
+        reason: `Restricted to ${must.levels.join(" / ")}`,
+      };
+    }
+  }
+
+  // 2. Class / year standing check
+  const creditYear =
+    ctx?.priorCredits !== undefined
+      ? ctx.priorCredits >= 114
+        ? 5
+        : ctx.priorCredits >= 84
+          ? 4
+          : ctx.priorCredits >= 54
+            ? 3
+            : ctx.priorCredits >= 24
+              ? 2
+              : 1
+      : 0;
+  const standingYear = Math.max(ctx?.termYear ?? 0, creditYear);
+
+  if (must?.classes?.length && standingYear > 0) {
+    const allowedYears = must.classes
+      .map(extractBannerClassYear)
+      .filter((y): y is number => y !== null);
+    if (allowedYears.length > 0 && !allowedYears.includes(standingYear)) {
+      return {
+        status: "blocked",
+        reason: `Requires ${must.classes.join(" or ")}`,
+      };
+    }
+  }
+
+  if (cannot?.classes?.length && standingYear > 0) {
+    const excludedYears = cannot.classes
+      .map(extractBannerClassYear)
+      .filter((y): y is number => y !== null);
+    if (excludedYears.length > 0 && excludedYears.includes(standingYear)) {
+      return {
+        status: "blocked",
+        reason: `Not open to ${cannot.classes.join(" or ")}`,
+      };
+    }
+  }
+
+  // 3. College (Faculty) check
+  if (must?.colleges?.length && programs.some((p) => Boolean(p.faculty))) {
+    const allowedFaculties = must.colleges
+      .map(resolveBannerCollegeFaculty)
+      .filter((f): f is string => Boolean(f));
+    if (allowedFaculties.length > 0) {
+      const ok = programs.some(
+        (p) => p.faculty && allowedFaculties.includes(p.faculty),
+      );
+      if (!ok) {
+        return {
+          status: "blocked",
+          reason: `Restricted to ${must.colleges.join(" / ")}`,
+        };
+      }
+    }
+  }
+
+  if (cannot?.colleges?.length && ctx?.program?.faculty) {
+    const excludedFaculties = cannot.colleges
+      .map(resolveBannerCollegeFaculty)
+      .filter((f): f is string => Boolean(f));
+    if (excludedFaculties.includes(ctx.program.faculty)) {
+      return {
+        status: "blocked",
+        reason: `Not open to ${ctx.program.faculty}`,
+      };
+    }
+  }
+
+  // 4. Degree check
+  if (must?.degrees?.length && programs.length > 0) {
+    const ok = programs.some((p) =>
+      must.degrees!.some((d) => matchesBannerDegree(d, p)),
+    );
+    if (!ok) {
+      return {
+        status: "blocked",
+        reason: `Restricted to ${must.degrees.join(" / ")}`,
+      };
+    }
+  }
+
+  if (cannot?.degrees?.length && ctx?.program) {
+    if (cannot.degrees.some((d) => matchesBannerDegree(d, ctx.program!))) {
+      return {
+        status: "blocked",
+        reason: `Not open to ${ctx.program.degree_abbrev || ctx.program.degree || "your degree"}`,
+      };
+    }
+  }
+
+  // 5. Majors / Fields of Study / Programs check
+  for (const list of [must?.majors, must?.fields_of_study, must?.programs]) {
+    if (list?.length && programs.length > 0) {
+      const ok = programs.some((p) =>
+        list.some((label) => matchesBannerProgramLabel(label, p)),
+      );
+      if (!ok) {
+        const preview = list.slice(0, 2).join(", ");
+        return {
+          status: "blocked",
+          reason: `Restricted to ${preview}${list.length > 2 ? ` (+${list.length - 2} more)` : ""}`,
+        };
+      }
+    }
+  }
+
+  for (const list of [cannot?.majors, cannot?.programs]) {
+    if (list?.length && ctx?.program) {
+      if (list.some((label) => matchesBannerProgramLabel(label, ctx.program!))) {
+        return {
+          status: "blocked",
+          reason: `Not open to ${ctx.program.name || "your major"}`,
+        };
+      }
+    }
+  }
+
+  // 6. Special approvals (e.g. Department Approval)
+  if (restrictions.special_approvals?.length) {
+    return {
+      status: "approval",
+      reason: `Requires ${restrictions.special_approvals.join(" / ")}`,
+    };
+  }
+
+  return { status: "ok" };
 }
 
 export function prereqFlag(
@@ -586,6 +1447,8 @@ export function prereqFlag(
     startYear?: number;
     context?: OfferingContext;
     equivMap?: Map<string, Set<string>>;
+    program?: ProgramIdentity | null;
+    minorProgram?: ProgramIdentity | null;
   },
 ): PrereqFlag | null {
   const term = terms[termIndex];
@@ -621,10 +1484,32 @@ export function prereqFlag(
   const course = courseOf(code, catalogMap, customs);
   if (!course || "custom" in course) return null;
 
-  const ast = course.prerequisite_ast;
-  if (!ast) return null;
-
   const completed = completedBefore(terms, termIndex, options?.equivMap, customs);
+  const completedOrCurrent = completedBeforeOrDuring(
+    terms,
+    termIndex,
+    options?.equivMap,
+    customs,
+  );
+  const concurrentPrereqs = new Set<string>([
+    ...(course.prerequisite_concurrency_codes ?? []),
+    ...(course.corequisite_codes ?? []),
+  ]);
+  const effectivePrereqCompleted = new Set(completed);
+  for (const cc of concurrentPrereqs) {
+    const matched = findEquivalentInSet(
+      cc,
+      completedOrCurrent,
+      options?.equivMap,
+    );
+    if (matched) {
+      effectivePrereqCompleted.add(cc);
+      effectivePrereqCompleted.add(matched);
+      for (const peer of options?.equivMap?.get(cc) ?? []) {
+        effectivePrereqCompleted.add(peer);
+      }
+    }
+  }
   let priorCredits = 0;
   for (const c of customs.values()) {
     if (c.transfer) priorCredits += Number(c.credit_hours) || 0;
@@ -634,30 +1519,134 @@ export function prereqFlag(
       if (slotCode) priorCredits += creditsOf(slotCode, catalogMap, customs);
     }
   }
-  const result = evalPrereq(ast, completed, {
+  const evalCtx: PrereqEvalContext = {
     termYear: term?.year,
     priorCredits,
-  });
-  if (result === true) return null;
-  if (result === null) {
+    program: options?.program,
+    minorProgram: options?.minorProgram,
+  };
+
+  let hasUnknown = false;
+
+  // 1. Prerequisites (must be completed in an earlier term, unless listed in concurrency/coreqs)
+  if (course.prerequisite_ast) {
+    const prereqRes = evalPrereq(
+      course.prerequisite_ast,
+      effectivePrereqCompleted,
+      evalCtx,
+    );
+    if (prereqRes === false) {
+      const missing = (course.prerequisite_codes ?? []).filter(
+        (dep) => !effectivePrereqCompleted.has(dep),
+      );
+      const rawText = (course.prerequisite_text ?? "").trim();
+      const shortText =
+        rawText.length > 90 ? `${rawText.slice(0, 87)}…` : rawText;
+      return {
+        kind: "prereq",
+        cls: "bad",
+        icon: "⚠",
+        title: missing.length
+          ? `Needs ${missing.join(" / ")} from an earlier term`
+          : shortText
+            ? `Requires ${shortText}`
+            : "Prerequisite not met",
+      };
+    }
+    if (prereqRes === null) hasUnknown = true;
+  }
+
+  // 2. Corequisites (may be completed earlier OR taken in the same term)
+  if (course.corequisite_ast) {
+    const coreqRes = evalPrereq(
+      course.corequisite_ast,
+      completedOrCurrent,
+      evalCtx,
+    );
+    if (coreqRes === false) {
+      const missingCoreqs = (course.corequisite_codes ?? []).filter(
+        (dep) => !completedOrCurrent.has(dep),
+      );
+      return {
+        kind: "prereq",
+        cls: "bad",
+        icon: "⚠",
+        title: missingCoreqs.length
+          ? `Needs corequisite ${missingCoreqs.join(" / ")} (same or earlier term)`
+          : "Corequisite not met",
+      };
+    }
+    if (coreqRes === null) hasUnknown = true;
+  }
+
+  // 3. Mutual exclusions & credit restrictions (cannot earn credit for both courses)
+  const restrictionConflicts = [
+    ...new Set([
+      ...(course.credit_restriction_codes ?? []),
+      ...(course.mutual_exclusion_codes ?? []),
+    ]),
+  ];
+  if (restrictionConflicts.length > 0) {
+    const allEarned = earnedCodes(terms, customs);
+    const conflicts = restrictionConflicts.filter((rc) => {
+      if (rc === code) return false;
+      const matched = findEquivalentInSet(rc, allEarned, options?.equivMap);
+      return Boolean(matched && matched !== code);
+    });
+    if (conflicts.length > 0) {
+      return {
+        kind: "prereq",
+        cls: "bad",
+        icon: "⚠",
+        title: `Mutual exclusion / credit restriction with ${conflicts.join(" / ")}`,
+      };
+    }
+  }
+
+  // 4. Banner enrollment restrictions (college, class/year, degree, major, approval)
+  let approvalReason: string | undefined;
+  const bannerEval = evalBannerRestrictions(course.banner_restrictions, evalCtx);
+  if (bannerEval.status === "blocked") {
+    return {
+      kind: "prereq",
+      cls: "bad",
+      icon: "⚠",
+      title: bannerEval.reason ?? "Restricted by MyCampus enrollment rules",
+    };
+  }
+  if (bannerEval.status === "approval") {
+    hasUnknown = true;
+    approvalReason = bannerEval.reason;
+  }
+
+  if (hasUnknown) {
     return {
       cls: "unknown",
       icon: "i",
-      title: "Has conditions a planner can't verify",
+      title: approvalReason ?? "Has conditions a planner can't verify",
     };
   }
 
-  const missing = (course.prerequisite_codes ?? []).filter(
-    (dep) => !completed.has(dep),
-  );
-  return {
-    kind: "prereq",
-    cls: "bad",
-    icon: "⚠",
-    title: missing.length
-      ? `Needs ${missing.join(" / ")} from an earlier term`
-      : "Prerequisite not met by an earlier term",
-  };
+  if (term) {
+    const calYear = termCalendarYear(startYear, term.year, term.season);
+    const futureNote = futureOfferingCaveat(
+      code,
+      term.season,
+      calYear,
+      offeringsMap,
+      customs,
+      options?.context,
+    );
+    if (futureNote) {
+      return {
+        cls: "unknown",
+        icon: "i",
+        title: futureNote,
+      };
+    }
+  }
+
+  return null;
 }
 
 function firstCode(node: ProgramItemNode | undefined): string | null {
@@ -749,6 +1738,21 @@ function orderWithinYear(
   return out.concat(remaining);
 }
 
+function strictPrereqDepsOf(
+  code: string,
+  catalogMap: Map<string, CatalogCourse>,
+): string[] {
+  const course = catalogMap.get(code);
+  if (!course) return [];
+  const concurrentSet = new Set<string>([
+    ...(course.corequisite_codes ?? []),
+    ...(course.prerequisite_concurrency_codes ?? []),
+  ]);
+  return (course.prerequisite_codes ?? []).filter(
+    (d) => !concurrentSet.has(d),
+  );
+}
+
 function distributeYear(
   codes: (string | null)[],
   ownTerms: PlannerTerm[],
@@ -758,13 +1762,41 @@ function distributeYear(
   unscheduled: UnscheduledItem[],
   startYear: number,
   context?: OfferingContext,
+  maxSlotsPerTerm: number = SLOTS_PER_TERM,
+  creditCap: number = CREDIT_CAP,
 ): (string | null)[] {
   const present = new Set(codes.filter((c): c is string => Boolean(c)));
+  const prereqTargets = new Set<string>();
+  for (const code of present) {
+    for (const dep of strictPrereqDepsOf(code, catalogMap)) {
+      if (present.has(dep)) prereqTargets.add(dep);
+    }
+  }
   const termOf = new Map<string, number>();
   const remaining: (string | null)[] = [];
   const calStart = ownTerms[0]
     ? startYear + (ownTerms[0].year - 1)
     : startYear;
+
+  const isTermOffered = (code: string, term: PlannerTerm): boolean =>
+    offeringsMap.size === 0 ||
+    offeredIn(code, term.season, offeringsMap, customs, {
+      calendarYear: termCalendarYear(startYear, term.year, term.season),
+      context,
+    });
+
+  const hasOfferingCaveat = (code: string, term: PlannerTerm): boolean =>
+    offeringsMap.size > 0 &&
+    Boolean(
+      futureOfferingCaveat(
+        code,
+        term.season,
+        termCalendarYear(startYear, term.year, term.season),
+        offeringsMap,
+        customs,
+        context,
+      ),
+    );
 
   for (const code of codes) {
     if (
@@ -783,41 +1815,90 @@ function distributeYear(
 
   for (let t = 0; t < ownTerms.length; t++) {
     const term = ownTerms[t];
-    const calYear = termCalendarYear(startYear, term.year, term.season);
-    while (term.slots.length < SLOTS_PER_TERM && remaining.length) {
-      const eligible: { index: number; code: string | null }[] = [];
+    while (term.slots.length < maxSlotsPerTerm && remaining.length) {
+      const currentCredits = termCredits(term, catalogMap, customs);
+      const eligible: { index: number; code: string | null; caveat: boolean }[] = [];
       remaining.forEach((code, index) => {
         if (!code) {
-          eligible.push({ index, code });
+          eligible.push({ index, code, caveat: false });
           return;
         }
-        const isOfferedTerm =
-          offeringsMap.size === 0 ||
-          offeredIn(code, term.season, offeringsMap, customs, {
-            calendarYear: calYear,
-            context,
-          }) ||
-          (code === "CSCI 1050U" &&
-            offeredIn("CSCI 2050U", term.season, offeringsMap, customs, {
-              calendarYear: calYear,
-              context,
-            }));
-        if (!isOfferedTerm) {
+        const cr = creditsOf(code, catalogMap, customs);
+        if (currentCredits > 0 && currentCredits + cr > creditCap) {
           return;
         }
-        const deps = catalogMap.get(code)?.prerequisite_codes ?? [];
+        if (!isTermOffered(code, term)) {
+          return;
+        }
+        const deps = strictPrereqDepsOf(code, catalogMap);
         const ok = deps.every(
           (d) => !present.has(d) || (termOf.has(d) && (termOf.get(d) ?? 0) < t),
         );
-        if (ok) eligible.push({ index, code });
+        if (!ok) return;
+
+        const caveat = hasOfferingCaveat(code, term);
+        if (caveat && !prereqTargets.has(code)) {
+          const hasCleanLaterTerm = ownTerms
+            .slice(t + 1)
+            .some(
+              (laterTerm) =>
+                isTermOffered(code, laterTerm) &&
+                !hasOfferingCaveat(code, laterTerm),
+            );
+          if (hasCleanLaterTerm) return;
+        }
+
+        eligible.push({ index, code, caveat });
       });
 
       if (!eligible.length) break;
-      const pick = eligible.find((e) => e.code !== null) ?? eligible[0];
+      const pick =
+        eligible.find((e) => e.code !== null && !e.caveat) ??
+        eligible.find((e) => e.code !== null) ??
+        eligible[0];
       remaining.splice(pick.index, 1);
       term.slots.push(pick.code);
       if (pick.code) termOf.set(pick.code, t);
     }
+  }
+
+  if (remaining.some(Boolean)) {
+    const stillRemaining: (string | null)[] = [];
+    for (const code of remaining) {
+      if (!code) {
+        stillRemaining.push(null);
+        continue;
+      }
+      let placed = false;
+      for (let t = 0; t < ownTerms.length; t++) {
+        const term = ownTerms[t];
+        if (!isTermOffered(code, term)) continue;
+        const deps = strictPrereqDepsOf(code, catalogMap);
+        const depsOk = deps.every(
+          (d) => !present.has(d) || (termOf.has(d) && (termOf.get(d) ?? 0) < t),
+        );
+        if (!depsOk) continue;
+        const currentCredits = termCredits(term, catalogMap, customs);
+        const cr = creditsOf(code, catalogMap, customs);
+        if (currentCredits > 0 && currentCredits + cr > creditCap) continue;
+        const slot =
+          term.slots.length < maxSlotsPerTerm
+            ? term.slots.length
+            : term.slots.indexOf(null);
+        if (slot === -1) continue;
+        if (slot === term.slots.length) {
+          term.slots.push(code);
+        } else {
+          term.slots[slot] = code;
+          stillRemaining.push(null);
+        }
+        termOf.set(code, t);
+        placed = true;
+        break;
+      }
+      if (!placed) stillRemaining.push(code);
+    }
+    return stillRemaining;
   }
 
   return remaining;
@@ -868,6 +1949,8 @@ export function buildDefaultPlan(
   const startYear = options?.startYear ?? DEFAULT_START_YEAR;
   const gapSet = new Set(options?.gapYears ?? []);
   const context = options?.context;
+  const defaultSlotsPerTerm = slotsPerTermForProgram(program);
+  const defaultCreditCap = creditCapForProgram(program);
 
   const unscheduled: UnscheduledItem[] = [];
   const terms: PlannerTerm[] = [];
@@ -966,7 +2049,7 @@ export function buildDefaultPlan(
     // evenly across the spanned years without crowding required courses out of their level year.
     for (const chunk of multiYearNullChunks) {
       let left = chunk.count;
-      const targetPerYear = SLOTS_PER_TERM * 2;
+      const targetPerYear = defaultSlotsPerTerm * 2;
       for (let y = chunk.startYear; y <= chunk.endYear && left > 0; y++) {
         const existingCount = plan.get(y)?.length ?? 0;
         const needed = Math.max(0, targetPerYear - existingCount);
@@ -1019,16 +2102,48 @@ export function buildDefaultPlan(
   let carry: (string | null)[] = [];
   for (let studyYear = 1; studyYear <= 4; studyYear++) {
     const targetAcademicYear = studyToAcademicYear.get(studyYear) ?? studyYear;
+    const yearTerms = terms.filter((t) => t.year === targetAcademicYear);
     const codes = (plan.get(studyYear) ?? []).slice();
+    const seenYearCodes = new Set<string>();
+    const resolvedInput = carry.concat(codes).map((code) => {
+      if (!code) return null;
+      const rep = resolveActiveCourseCode(code, offeringsMap, catalogMap);
+      let chosen = code;
+      if (rep !== code) {
+        const codeRunsInYear = yearTerms.some((t) =>
+          offeredIn(code, t.season, offeringsMap, customs, {
+            calendarYear: termCalendarYear(startYear, t.year, t.season),
+            context,
+          }),
+        );
+        const repRunsInYear = yearTerms.some((t) =>
+          offeredIn(rep, t.season, offeringsMap, customs, {
+            calendarYear: termCalendarYear(startYear, t.year, t.season),
+            context,
+          }),
+        );
+        if (!codeRunsInYear && repRunsInYear) {
+          chosen = rep;
+          if (!intendedYearOfCode.has(rep)) {
+            intendedYearOfCode.set(rep, intendedYearOfCode.get(code) ?? studyYear);
+          }
+        }
+      }
+      if (seenYearCodes.has(chosen)) return null;
+      seenYearCodes.add(chosen);
+      return chosen;
+    });
     carry = distributeYear(
-      orderWithinYear(carry.concat(codes), catalogMap),
-      terms.filter((t) => t.year === targetAcademicYear),
+      orderWithinYear(resolvedInput, catalogMap),
+      yearTerms,
       catalogMap,
       offeringsMap,
       customs,
       unscheduled,
       startYear,
       context,
+      defaultSlotsPerTerm,
+      defaultCreditCap,
     );
   }
 
@@ -1052,6 +2167,27 @@ export function buildDefaultPlan(
           const aOk = terms[a].year >= minAcademicYear ? 0 : 1;
           const bOk = terms[b].year >= minAcademicYear ? 0 : 1;
           if (aOk !== bOk) return aOk - bOk;
+          const aCaveat = futureOfferingCaveat(
+            code,
+            terms[a].season,
+            termCalendarYear(startYear, terms[a].year, terms[a].season),
+            offeringsMap,
+            customs,
+            context,
+          )
+            ? 1
+            : 0;
+          const bCaveat = futureOfferingCaveat(
+            code,
+            terms[b].season,
+            termCalendarYear(startYear, terms[b].year, terms[b].season),
+            offeringsMap,
+            customs,
+            context,
+          )
+            ? 1
+            : 0;
+          if (aCaveat !== bCaveat) return aCaveat - bCaveat;
           return a - b;
         });
 
@@ -1070,11 +2206,16 @@ export function buildDefaultPlan(
           continue;
         }
         const slot =
-          term.slots.length < SLOTS_PER_TERM
+          term.slots.length < defaultSlotsPerTerm
             ? term.slots.length
             : term.slots.indexOf(null);
         if (slot === -1) continue;
-        const deps = catalogMap.get(code)?.prerequisite_codes ?? [];
+        const currentCredits = termCredits(term, catalogMap, customs);
+        const courseCredits = creditsOf(code, catalogMap, customs);
+        if (currentCredits > 0 && currentCredits + courseCredits > defaultCreditCap) {
+          continue;
+        }
+        const deps = strictPrereqDepsOf(code, catalogMap);
         if (
           !deps.every(
             (d) => !placedAt.has(d) || (placedAt.get(d) ?? 0) < index,
@@ -1096,7 +2237,7 @@ export function buildDefaultPlan(
     if (!code) continue;
     unscheduled.push({
       code,
-      reason: "could not be fitted into a 4-year, 5-course-per-term grid",
+      reason: `could not be fitted into a 4-year, ${defaultSlotsPerTerm}-course-per-term grid`,
     });
   }
 
@@ -1693,6 +2834,8 @@ export function collectWarnings(
     context?: OfferingContext;
     planMismatches?: Map<string, string>;
     equivMap?: Map<string, Set<string>>;
+    program?: ProgramIdentity | null;
+    minorProgram?: ProgramIdentity | null;
   },
 ): PlannerWarning[] {
   const out: PlannerWarning[] = [];
@@ -1701,14 +2844,17 @@ export function collectWarnings(
   const context = options?.context;
   const planMismatches = options?.planMismatches;
   const equivMap = options?.equivMap;
+  const program = options?.program;
+  const minorProgram = options?.minorProgram;
+  const creditCap = creditCapForProgram(program);
 
   terms.forEach((term, termIndex) => {
     const calYear = termCalendarYear(startYear, term.year, term.season);
     const credits = termCredits(term, catalogMap, customs);
-    if (credits > CREDIT_CAP) {
+    if (credits > creditCap) {
       out.push({
         id: `cap-${termIndex}`,
-        text: `${term.season} ${calYear} has ${credits} credits (over ${CREDIT_CAP}).`,
+        text: `${term.season} ${calYear} has ${credits} credits (over ${creditCap}).`,
       });
     }
 
@@ -1756,22 +2902,13 @@ export function collectWarnings(
         catalogMap,
         offeringsMap,
         customs,
-        { startYear, context, equivMap },
+        { startYear, context, equivMap, program, minorProgram },
       );
       if (flag?.kind === "prereq") {
-        const course = courseOf(code, catalogMap, customs);
-        const deps =
-          course && !("custom" in course) ? course.prerequisite_codes : [];
-        const missingDeps = deps.filter(
-          (d) => !findEquivalentInSet(d, placed, equivMap),
-        );
-        const needs = missingDeps.length
-          ? `${missingDeps.join(" / ")} first`
-          : "an earlier-term prerequisite";
         out.push({
           id: `prereq-${termIndex}-${slotIdx}`,
           code,
-          text: `${code} in Year ${term.year} ${term.season} needs ${needs}.`,
+          text: `${code} in Year ${term.year} ${term.season}: ${flag.title}.`,
         });
       }
     });
@@ -1796,4 +2933,783 @@ export function collectWarnings(
   }
 
   return out;
+}
+
+/**
+ * Curated list of popular, accessible electives at Ontario Tech (no heavy
+ * prerequisite chains, widely used for breadth and general electives).
+ */
+export const RECOMMENDED_EASY_ELECTIVE_CODES: ReadonlySet<string> = new Set([
+  "PSYC 1000U",
+  "SOCI 1000U",
+  "COMM 1050U",
+  "COMM 1100U",
+  "COMM 1320U",
+  "BUSI 1600U",
+  "BUSI 1700U",
+  "BUSI 2000U",
+  "BUSI 2311U",
+  "CRMN 1000U",
+  "ENVS 1000U",
+  "SSCI 1910U",
+  "POSC 1000U",
+  "LGLS 1000U",
+  "INDG 1000U",
+  "ALSU 1101U",
+  "ECON 2010U",
+  "ECON 2020U",
+]);
+
+export type CourseRecommendationKind =
+  | "required"
+  | "choose"
+  | "pool"
+  | "bucket"
+  | "easy";
+
+export type CourseRecommendation = {
+  /** Lower tier = higher priority in the picker list. */
+  tier: number;
+  /** Secondary tie-breaker within the same tier (lower = higher priority). */
+  subRank: number;
+  /** Short pill label explaining why the course is recommended. */
+  label: string;
+  /** Category for badge styling. */
+  kind: CourseRecommendationKind;
+  /** True when the course should be highlighted in the Recommended section. */
+  featured: boolean;
+  /** Optional grouping key used to keep featured recommendations balanced. */
+  groupKey?: string;
+  /** For "choose" ("One of") courses, identifies which choice group they belong to. */
+  chooseGroupId?: string;
+  /** Stable index of the choice group for color/order grouping. */
+  chooseGroupIndex?: number;
+};
+
+export type ProgramCourseHints = {
+  courseYear: Map<string, number>;
+  poolCourses: Map<string, { label: string }>;
+  yearElectiveMatches: Map<number, ElectiveMatch[]>;
+};
+
+function isGenericAnyMatch(match: ElectiveMatch | null | undefined): boolean {
+  if (!match) return true;
+  return (
+    !(match.subjects ?? []).length &&
+    !(match.exclude_subjects ?? []).length &&
+    !(match.faculties ?? []).length &&
+    !(match.exclude_faculties ?? []).length &&
+    !match.min_level &&
+    !match.max_level
+  );
+}
+
+function cleanPoolSectionLabel(rawTitle: string | null | undefined): string {
+  const cleaned = (rawTitle ?? "")
+    .replace(/^[\s+*•–—-]+/, "")
+    .replace(/\[[^\]]*\]/g, "")
+    .replace(/[:\s]+$/, "")
+    .trim();
+  if (!cleaned) return "Recommended elective";
+  if (/^electives?$/i.test(cleaned)) return "Recommended elective";
+  return cleaned.replace(/\belectives$/i, "elective");
+}
+
+function collectCodesFromNode(
+  node: ProgramItemNode,
+  out: string[] = [],
+): string[] {
+  if (node.type === "course" || node.type === "course_set") {
+    for (const c of node.courses ?? []) {
+      if (c.code) out.push(c.code);
+    }
+  } else if (node.type === "any_of") {
+    for (const opt of node.options ?? []) {
+      collectCodesFromNode(opt, out);
+    }
+  }
+  return out;
+}
+
+export function extractProgramCourseHints(
+  program: DegreeProgramDetail | null | undefined,
+  catalogMap: Map<string, CatalogCourse>,
+): ProgramCourseHints {
+  const courseYear = new Map<string, number>();
+  const poolCourses = new Map<string, { label: string }>();
+  const yearElectiveMatches = new Map<number, ElectiveMatch[]>();
+
+  if (!program) {
+    return { courseYear, poolCourses, yearElectiveMatches };
+  }
+
+  for (const section of program.sections) {
+    if (section.role === "info" || section.is_alternative_track) continue;
+    const titleText = section.title_clean || section.title || "";
+    const range = parseSectionYearRange(titleText);
+
+    for (const group of section.groups ?? []) {
+      const isPool =
+        section.role === "elective_pool" || group.kind === "pool";
+
+      if (isPool) {
+        const label = cleanPoolSectionLabel(titleText || group.label);
+        for (const item of group.items ?? []) {
+          if (item.type === "elective") continue;
+          for (const code of collectCodesFromNode(item)) {
+            if (!poolCourses.has(code)) {
+              poolCourses.set(code, { label });
+            }
+          }
+        }
+        continue;
+      }
+
+      if (!range) continue;
+
+      for (const item of group.items ?? []) {
+        if (item.type === "elective") {
+          const norm = normalizeElectiveMatch(item.match ?? {}, item.text);
+          if (norm && !isGenericAnyMatch(norm)) {
+            for (let y = range.startYear; y <= range.endYear; y++) {
+              const list = yearElectiveMatches.get(y) ?? [];
+              list.push(norm);
+              yearElectiveMatches.set(y, list);
+            }
+          }
+          continue;
+        }
+        for (const code of collectCodesFromNode(item)) {
+          if (!courseYear.has(code)) {
+            courseYear.set(
+              code,
+              resolveCourseYearForSection(code, range, catalogMap),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  return { courseYear, poolCourses, yearElectiveMatches };
+}
+
+function inferCourseYear(
+  code: string,
+  courseYear: Map<string, number>,
+  catalogMap: Map<string, CatalogCourse>,
+): number {
+  const mapped = courseYear.get(code);
+  if (mapped !== undefined) return mapped;
+  const level = catalogMap.get(code)?.level;
+  if (typeof level === "number" && level >= 1000) {
+    return Math.max(1, Math.min(4, Math.trunc(level / 1000)));
+  }
+  const m = code.match(/\b[A-Z]{2,6}\s*([1-9])\d{3}/i);
+  if (m) return Math.max(1, Math.min(4, Number(m[1])));
+  return 1;
+}
+
+export function createCourseRecommender(params: {
+  program?: DegreeProgramDetail | null;
+  model: RequirementModel | null;
+  terms: PlannerTerm[];
+  selectedTermIndex: number;
+  catalogMap: Map<string, CatalogCourse>;
+  customs: Map<string, CustomCourse>;
+  equivMap?: Map<string, Set<string>>;
+  activeBucket?: { label: string; credits: number; match: ElectiveMatch } | null;
+}): {
+  studyYear: number;
+  targetLevel: number;
+  recommend: (course: CatalogCourse) => CourseRecommendation | null;
+} {
+  const {
+    program,
+    model,
+    terms,
+    selectedTermIndex,
+    catalogMap,
+    customs,
+    equivMap,
+    activeBucket,
+  } = params;
+
+  const term = terms[selectedTermIndex] ?? terms[0];
+  const distinctYears = [...new Set(terms.map((t) => t.year))].sort(
+    (a, b) => a - b,
+  );
+  const studyYearIdx = term ? distinctYears.indexOf(term.year) : -1;
+  const studyYear =
+    studyYearIdx >= 0
+      ? Math.min(4, studyYearIdx + 1)
+      : Math.max(1, Math.min(4, term?.year ?? 1));
+  const isSummer = Boolean(term?.summer) || term?.season === "Summer";
+  const nextStudyYear = isSummer ? Math.min(4, studyYear + 1) : studyYear;
+  const targetLevel = studyYear * 1000;
+  const nextTargetLevel = nextStudyYear * 1000;
+
+  if (!model) {
+    return {
+      studyYear,
+      targetLevel,
+      recommend: () => null,
+    };
+  }
+
+  const placed = earnedCodes(terms, customs);
+  const hints = extractProgramCourseHints(program, catalogMap);
+  const degreeRulesEval = program
+    ? evaluateDegreeRules(program, placed, catalogMap, customs)
+    : null;
+  const max1000Credits = degreeRulesEval?.rules.maxFirstYearCredits ?? null;
+  const used1000Credits = degreeRulesEval?.firstYearCredits ?? 0;
+  const canTakeMore1000Level = (course: CatalogCourse) =>
+    course.level !== 1000 ||
+    max1000Credits === null ||
+    used1000Credits + (Number(course.credit_hours) || 3) <= max1000Credits;
+
+  const planSubjects = new Set<string>();
+  for (const r of model.required) {
+    const subj = r.code.split(/\s+/)[0];
+    if (subj) planSubjects.add(subj);
+  }
+  for (const g of model.chooseGroups) {
+    for (const opt of g.options) {
+      const subj = opt.split(/\s+/)[0];
+      if (subj) planSubjects.add(subj);
+    }
+  }
+
+  const { freeCodes, chooseHits } = evaluatePlanRequirements(
+    placed,
+    model,
+    catalogMap,
+    customs,
+    equivMap,
+  );
+  const bucketAllocations = allocateBuckets(
+    model.buckets,
+    freeCodes,
+    catalogMap,
+    customs,
+  );
+  const { assignedByBucket } = assignBreadthBuckets(
+    freeCodes,
+    model.breadth,
+    catalogMap,
+    customs,
+  );
+
+  // 1. Unplaced required courses
+  const unplacedRequired = new Map<string, number>();
+  for (const req of model.required) {
+    if (findEquivalentInSet(req.code, placed, equivMap)) continue;
+    const intendedYear = inferCourseYear(req.code, hints.courseYear, catalogMap);
+    unplacedRequired.set(req.code, intendedYear);
+    for (const peer of equivMap?.get(req.code) ?? []) {
+      if (!unplacedRequired.has(peer)) {
+        unplacedRequired.set(peer, intendedYear);
+      }
+    }
+  }
+
+  // 2. Unsatisfied choose groups ("One of: 0/1", "Two of: 0/2", etc.)
+  const formatChoosePrefix = (required: number): string => {
+    if (required === 1) return "One of";
+    if (required === 2) return "Two of";
+    if (required === 3) return "Three of";
+    if (required === 4) return "Four of";
+    return `Choose ${required}`;
+  };
+
+  const unsatisfiedChoose = new Map<
+    string,
+    { intendedYear: number; groupIndex: number; groupId: string; required: number }
+  >();
+  const unsatisfiedChooseElectives: Array<{
+    label: string;
+    match: ElectiveMatch;
+  }> = [];
+
+  model.chooseGroups.forEach((group, groupIndex) => {
+    const hits = chooseHits.get(group.id) ?? 0;
+    if (hits >= group.required) return;
+    for (const opt of group.options) {
+      if (findEquivalentInSet(opt, placed, equivMap)) continue;
+      const intendedYear = inferCourseYear(opt, hints.courseYear, catalogMap);
+      const entry = {
+        intendedYear,
+        groupIndex,
+        groupId: group.id,
+        required: group.required,
+      };
+      if (!unsatisfiedChoose.has(opt)) {
+        unsatisfiedChoose.set(opt, entry);
+      }
+      for (const peer of equivMap?.get(opt) ?? []) {
+        if (!unsatisfiedChoose.has(peer)) {
+          unsatisfiedChoose.set(peer, entry);
+        }
+      }
+    }
+    if (group.elective) {
+      unsatisfiedChooseElectives.push({
+        label: group.elective.label,
+        match: group.elective.match,
+      });
+    }
+  });
+
+  // 3. Unsatisfied sub-requirements & elective buckets
+  const unsatisfiedSubs: Array<{
+    key: string;
+    label: string;
+    match: ElectiveMatch;
+  }> = [];
+  const seenSubKeys = new Set<string>();
+
+  const unsatisfiedSpecificBuckets: Array<{
+    key: string;
+    label: string;
+    match: ElectiveMatch;
+    specificity: number;
+  }> = [];
+  const allSpecificBuckets: Array<{
+    key: string;
+    label: string;
+    match: ElectiveMatch;
+    specificity: number;
+  }> = [];
+  const seenBucketKeys = new Set<string>();
+  const seenAllBucketKeys = new Set<string>();
+  let hasUnsatisfiedAnyElective = false;
+
+  const inspectBucket = (
+    bucket: ElectiveBucket,
+    assignedCodes: string[],
+    earnedCredits: number,
+  ) => {
+    if (!isGenericAnyMatch(bucket.match) && !seenAllBucketKeys.has(bucket.key)) {
+      seenAllBucketKeys.add(bucket.key);
+      allSpecificBuckets.push({
+        key: bucket.key,
+        label: bucket.label,
+        match: bucket.match,
+        specificity: bucketSpecificityScore(bucket),
+      });
+    }
+    for (const sub of bucket.subs) {
+      let subCredits = 0;
+      for (const code of assignedCodes) {
+        const c = courseOf(code, catalogMap, customs);
+        if (matchesBucket(c, sub.match)) {
+          subCredits += creditsOf(code, catalogMap, customs);
+        }
+      }
+      if (subCredits < sub.credits && !seenSubKeys.has(sub.key)) {
+        seenSubKeys.add(sub.key);
+        unsatisfiedSubs.push({
+          key: sub.key,
+          label: sub.label,
+          match: sub.match,
+        });
+      }
+    }
+    if (earnedCredits < bucket.credits) {
+      if (isGenericAnyMatch(bucket.match)) {
+        hasUnsatisfiedAnyElective = true;
+      } else if (!seenBucketKeys.has(bucket.key)) {
+        seenBucketKeys.add(bucket.key);
+        unsatisfiedSpecificBuckets.push({
+          key: bucket.key,
+          label: bucket.label,
+          match: bucket.match,
+          specificity: bucketSpecificityScore(bucket),
+        });
+      }
+    }
+  };
+
+  for (const bucket of model.buckets) {
+    const alloc = bucketAllocations.get(bucket.key);
+    inspectBucket(bucket, alloc?.assignedCodes ?? [], alloc?.credits ?? 0);
+  }
+  for (const bucket of model.breadth) {
+    const assigned = assignedByBucket.get(bucket.key) ?? [];
+    const earned = assigned.reduce(
+      (sum, code) => sum + creditsOf(code, catalogMap, customs),
+      0,
+    );
+    inspectBucket(bucket, assigned, earned);
+  }
+
+  unsatisfiedSpecificBuckets.sort((a, b) => b.specificity - a.specificity);
+  allSpecificBuckets.sort((a, b) => b.specificity - a.specificity);
+
+  const rawYearMatches = [
+    ...(hints.yearElectiveMatches.get(studyYear) ?? []),
+    ...(isSummer && nextStudyYear !== studyYear
+      ? (hints.yearElectiveMatches.get(nextStudyYear) ?? [])
+      : []),
+  ];
+  const yearSpecificMatches = rawYearMatches
+    .filter((m) => {
+      const hasMatchingBucket = unsatisfiedSpecificBuckets.some(
+        (b) => JSON.stringify(b.match) === JSON.stringify(m),
+      );
+      const hasMatchingChoose = unsatisfiedChooseElectives.some(
+        (c) => JSON.stringify(c.match) === JSON.stringify(m),
+      );
+      return hasMatchingBucket || hasMatchingChoose;
+    })
+    .sort((a, b) => (b.min_level ?? 0) - (a.min_level ?? 0));
+
+  const needsAnyElective =
+    hasUnsatisfiedAnyElective ||
+    unsatisfiedSpecificBuckets.length > 0 ||
+    unsatisfiedSubs.length > 0 ||
+    unsatisfiedChooseElectives.length > 0;
+
+  const recommend = (course: CatalogCourse): CourseRecommendation | null => {
+    if (findEquivalentInSet(course.code, placed, equivMap)) return null;
+
+    const courseLevel = course.level || 0;
+    const levelGap = isSummer
+      ? Math.min(
+          Math.abs(courseLevel - targetLevel),
+          Math.abs(courseLevel - nextTargetLevel),
+        )
+      : Math.abs(courseLevel - targetLevel);
+    const isExactYearLevel = courseLevel === targetLevel;
+    const isSummerNextLevel =
+      isSummer && nextTargetLevel !== targetLevel && courseLevel === nextTargetLevel;
+    const isTargetLevel = isExactYearLevel || isSummerNextLevel;
+    const is1000EligibleElective =
+      courseLevel === 1000 && canTakeMore1000Level(course);
+    const is1000OverCap = courseLevel === 1000 && !canTakeMore1000Level(course);
+    const isElectiveFeaturedLevel =
+      !is1000OverCap && (isTargetLevel || is1000EligibleElective);
+    const isEasy = RECOMMENDED_EASY_ELECTIVE_CODES.has(course.code);
+    const poolInfo = hints.poolCourses.get(course.code);
+
+    // When filtering by a specific requirement bucket from the sidebar
+    if (activeBucket) {
+      if (poolInfo) {
+        return {
+          tier: isTargetLevel ? 10 : is1000EligibleElective ? 15 : 22,
+          subRank: levelGap,
+          label: poolInfo.label,
+          kind: "pool",
+          featured: !is1000OverCap,
+          groupKey: `pool:${poolInfo.label}`,
+        };
+      }
+      const matchedSub = unsatisfiedSubs.find((s) =>
+        matchesBucket(course, s.match),
+      );
+      if (matchedSub) {
+        return {
+          tier: isTargetLevel ? 25 : is1000EligibleElective ? 28 : 35,
+          subRank: levelGap,
+          label: `${matchedSub.label} elective`,
+          kind: "bucket",
+          featured: isElectiveFeaturedLevel,
+          groupKey: `sub:${matchedSub.key}`,
+        };
+      }
+      if (isEasy && !is1000OverCap) {
+        return {
+          tier: isTargetLevel ? 30 : is1000EligibleElective ? 34 : 42,
+          subRank: levelGap,
+          label: "Easy elective",
+          kind: "easy",
+          featured: true,
+          groupKey: "easy",
+        };
+      }
+      return null;
+    }
+
+    // 1. Unplaced required course
+    const reqYear = unplacedRequired.get(course.code);
+    if (reqYear !== undefined) {
+      if (reqYear === studyYear) {
+        return {
+          tier: 10,
+          subRank: 0,
+          label: `Required · Year ${reqYear}`,
+          kind: "required",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      if (isSummer && reqYear === nextStudyYear) {
+        return {
+          tier: 14,
+          subRank: 0,
+          label: `Required · Year ${reqYear}`,
+          kind: "required",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      if (reqYear < studyYear) {
+        return {
+          tier: 25,
+          subRank: reqYear,
+          label: `Required · Year ${reqYear}`,
+          kind: "required",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      if (reqYear <= studyYear + 1 || (courseLevel > 0 && courseLevel <= targetLevel)) {
+        return {
+          tier: 27,
+          subRank: reqYear,
+          label: `Required · Year ${reqYear}`,
+          kind: "required",
+          featured: true,
+          groupKey: "plan",
+        };
+      }
+      return {
+        tier: 65,
+        subRank: reqYear,
+        label: `Required · Year ${reqYear}`,
+        kind: "required",
+        featured: false,
+      };
+    }
+
+    // 2. Unsatisfied "One of / Choose" course
+    const chooseInfo = unsatisfiedChoose.get(course.code);
+    if (chooseInfo) {
+      const chooseLabel = `${formatChoosePrefix(chooseInfo.required)} · Year ${chooseInfo.intendedYear}`;
+      if (chooseInfo.intendedYear === studyYear) {
+        return {
+          tier: 20,
+          subRank: chooseInfo.groupIndex,
+          label: chooseLabel,
+          kind: "choose",
+          featured: true,
+          groupKey: "plan",
+          chooseGroupId: chooseInfo.groupId,
+          chooseGroupIndex: chooseInfo.groupIndex,
+        };
+      }
+      if (isSummer && chooseInfo.intendedYear === nextStudyYear) {
+        return {
+          tier: 22,
+          subRank: chooseInfo.groupIndex,
+          label: chooseLabel,
+          kind: "choose",
+          featured: true,
+          groupKey: "plan",
+          chooseGroupId: chooseInfo.groupId,
+          chooseGroupIndex: chooseInfo.groupIndex,
+        };
+      }
+      if (chooseInfo.intendedYear < studyYear) {
+        return {
+          tier: 28,
+          subRank: chooseInfo.intendedYear * 100 + chooseInfo.groupIndex,
+          label: chooseLabel,
+          kind: "choose",
+          featured: true,
+          groupKey: "plan",
+          chooseGroupId: chooseInfo.groupId,
+          chooseGroupIndex: chooseInfo.groupIndex,
+        };
+      }
+      if (
+        chooseInfo.intendedYear <= studyYear + 1 ||
+        (courseLevel > 0 && courseLevel <= targetLevel)
+      ) {
+        return {
+          tier: 29,
+          subRank: chooseInfo.intendedYear * 100 + chooseInfo.groupIndex,
+          label: chooseLabel,
+          kind: "choose",
+          featured: true,
+          groupKey: "plan",
+          chooseGroupId: chooseInfo.groupId,
+          chooseGroupIndex: chooseInfo.groupIndex,
+        };
+      }
+      return {
+        tier: 68,
+        subRank: chooseInfo.intendedYear * 100 + chooseInfo.groupIndex,
+        label: chooseLabel,
+        kind: "choose",
+        featured: false,
+        chooseGroupId: chooseInfo.groupId,
+        chooseGroupIndex: chooseInfo.groupIndex,
+      };
+    }
+
+    // 3. Program-recommended pool course (e.g. ++Business electives, +++Communication electives)
+    const matchedSub = unsatisfiedSubs.find((s) =>
+      matchesBucket(course, s.match),
+    );
+    const matchedBucket = unsatisfiedSpecificBuckets.find((b) =>
+      matchesBucket(course, b.match),
+    );
+    const anyMatchedSpecificBucket =
+      matchedBucket ??
+      allSpecificBuckets.find((b) => matchesBucket(course, b.match));
+
+    if (poolInfo) {
+      if (matchedSub) {
+        if (isElectiveFeaturedLevel) {
+          return {
+            tier: isTargetLevel ? 30 : 32,
+            subRank: isExactYearLevel ? 0 : 1,
+            label: poolInfo.label,
+            kind: "pool",
+            featured: true,
+            groupKey: `pool:${poolInfo.label}`,
+          };
+        }
+        if (!is1000OverCap && levelGap <= 1000) {
+          return {
+            tier: 38,
+            subRank: levelGap,
+            label: poolInfo.label,
+            kind: "pool",
+            featured: true,
+            groupKey: `pool:${poolInfo.label}`,
+          };
+        }
+        return {
+          tier: 52,
+          subRank: levelGap,
+          label: poolInfo.label,
+          kind: "pool",
+          featured: false,
+        };
+      }
+      if (matchedBucket || hasUnsatisfiedAnyElective) {
+        if (isElectiveFeaturedLevel) {
+          return {
+            tier: isTargetLevel ? 36 : 38,
+            subRank: isExactYearLevel ? 0 : 1,
+            label: poolInfo.label,
+            kind: "pool",
+            featured: true,
+            groupKey: `pool:${poolInfo.label}`,
+          };
+        }
+        return {
+          tier: 50,
+          subRank: levelGap,
+          label: poolInfo.label,
+          kind: "pool",
+          featured: false,
+        };
+      }
+    }
+
+    // 4. Year-specific elective match (e.g. Year 3 CSCI 3000+, Year 4 CSCI 4000+)
+    if (isTargetLevel && !is1000OverCap && yearSpecificMatches.length > 0) {
+      const yearMatch = yearSpecificMatches.find((m) =>
+        matchesBucket(course, m),
+      );
+      if (yearMatch) {
+        return {
+          tier: 34,
+          subRank: isExactYearLevel ? 0 : 1,
+          label: yearMatch.label || "Program elective",
+          kind: "bucket",
+          featured: true,
+          groupKey: `year-elective:${yearMatch.label || "program"}`,
+        };
+      }
+    }
+
+    // 5. Unsatisfied sub-requirement match (non-pool)
+    if (matchedSub) {
+      if (isElectiveFeaturedLevel) {
+        return {
+          tier: isTargetLevel ? 40 : 42,
+          subRank: isEasy ? 0 : 1,
+          label: `${matchedSub.label} elective`,
+          kind: "bucket",
+          featured: true,
+          groupKey: `sub:${matchedSub.key}`,
+        };
+      }
+      return {
+        tier: 54,
+        subRank: levelGap,
+        label: `${matchedSub.label} elective`,
+        kind: "bucket",
+        featured: false,
+      };
+    }
+
+    // 6. Unsatisfied specific elective bucket (e.g. Non-CSCI Science, outside Science)
+    if (matchedBucket) {
+      const isPlanSubject = planSubjects.has(course.subject);
+      const specPenalty = (100 - Math.min(99, matchedBucket.specificity)) * 10;
+      const affinityBonus = isEasy ? 0 : isPlanSubject ? 2 : 5;
+      if (isElectiveFeaturedLevel) {
+        return {
+          tier: isTargetLevel ? 45 : 47,
+          subRank: specPenalty + affinityBonus,
+          label: isEasy
+            ? `${matchedBucket.label} · Easy`
+            : matchedBucket.label,
+          kind: isEasy ? "easy" : "bucket",
+          featured: true,
+          groupKey: `bucket:${matchedBucket.key}`,
+        };
+      }
+      return {
+        tier: 56,
+        subRank: specPenalty + affinityBonus,
+        label:
+          isEasy && !is1000OverCap
+            ? `${matchedBucket.label} · Easy`
+            : matchedBucket.label,
+        kind: isEasy && !is1000OverCap ? "easy" : "bucket",
+        featured: false,
+      };
+    }
+
+    // 7. Curated easy elective when electives are still needed
+    if (isEasy && needsAnyElective && !is1000OverCap) {
+      const eligibleForBucket =
+        hasUnsatisfiedAnyElective ||
+        Boolean(matchedBucket) ||
+        Boolean(matchedSub);
+      if (eligibleForBucket) {
+        return {
+          tier: courseLevel <= Math.max(targetLevel, nextTargetLevel) ? 55 : 60,
+          subRank: levelGap,
+          label: "Easy elective",
+          kind: "easy",
+          featured: courseLevel <= Math.max(targetLevel, nextTargetLevel),
+          groupKey: "easy",
+        };
+      }
+    }
+
+    // 8. Even if a specific bucket is already satisfied, still label courses
+    //    that belong to it (e.g. Non-CSCI Science) so search results stay clear.
+    if (anyMatchedSpecificBucket) {
+      return {
+        tier: 72,
+        subRank: 100 - Math.min(99, anyMatchedSpecificBucket.specificity),
+        label: anyMatchedSpecificBucket.label,
+        kind: "bucket",
+        featured: false,
+      };
+    }
+
+    return null;
+  };
+
+  return { studyYear, targetLevel, recommend };
 }

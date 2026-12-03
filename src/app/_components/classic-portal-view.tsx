@@ -52,6 +52,7 @@ interface ClassicPortalViewProps {
   termLabel: string;
   profile: StudentProfileWithPrograms | null;
   profileDegreeName: string | null;
+  profileSpecializationName: string | null;
   profileMinorName: string | null;
   derivedProfileStartYear: number;
   degreeProgress: DegreeProgressSummary | null;
@@ -283,6 +284,7 @@ export function ClassicPortalView({
   termLabel,
   profile,
   profileDegreeName,
+  profileSpecializationName,
   profileMinorName,
   derivedProfileStartYear,
   degreeProgress,
@@ -544,6 +546,9 @@ export function ClassicPortalView({
                 </div>
                 <p className="mt-1.5 truncate text-[11px] text-ink-muted">
                   {degreeProgress.plannedCourses} courses
+                  {profileSpecializationName
+                    ? ` · Spec: ${profileSpecializationName}`
+                    : ""}
                   {profileMinorName ? ` · Minor: ${profileMinorName}` : ""}
                 </p>
               </>
@@ -566,6 +571,9 @@ export function ClassicPortalView({
                   {latestPlan?.start_year || profile?.year_of_study
                     ? `Start ${latestPlan?.start_year ?? derivedProfileStartYear}`
                     : "Track prerequisites & credits"}
+                  {profileSpecializationName
+                    ? ` · Spec: ${profileSpecializationName}`
+                    : ""}
                   {profileMinorName ? ` · Minor: ${profileMinorName}` : ""}
                 </p>
               </>
