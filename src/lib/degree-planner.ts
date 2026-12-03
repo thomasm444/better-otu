@@ -2857,11 +2857,29 @@ function bucketSpecificityScore(bucket: ElectiveBucket): number {
   return score;
 }
 
+// Same as bucketSpecificityScore but treats min_level uniformly (+20) so nested
+// level-bounded buckets for the same subject/faculty fill lower-level first
+// (e.g. CSCI 3000+ before CSCI 4000+ when only 4000+ courses exist).
+function bucketStructuralScore(bucket: ElectiveBucket): number {
+  const m = bucket.match;
+  let score = 0;
+  if (m.subjects && m.subjects.length > 0) score += 40;
+  if (m.faculties && m.faculties.length > 0) score += 30;
+  if (m.min_level) score += 20;
+  if (m.max_level) score += 10;
+  if (m.exclude_subjects && m.exclude_subjects.length > 0) score += 8;
+  if (m.exclude_faculties && m.exclude_faculties.length > 0) score += 8;
+  return score;
+}
+
 /**
- * Greedily assigns each free elective course to at most one bucket in this list,
- * allocating more constrained buckets (e.g. CSCI 4000+, Non-CSCI Science,
- * outside Science) before general "Any elective" buckets so courses aren't
- * confusingly double-counted across multiple bars.
+ * Assigns each free elective course to at most one bucket in two passes:
+ * Pass 1 fills each bucket up to its required credits (preferring constrained
+ * buckets first, lower `min_level` first among nested buckets, and courses that
+ * match fewer later buckets so e.g. 3000-level courses free 4000-level courses
+ * for `CSCI 4000+`).
+ * Pass 2 routes overflow (`+extra`) courses to the most specific matching bucket
+ * (e.g. an extra 4000-level CSCI course lands in `CSCI 4000+` rather than `CSCI 3000+`).
  */
 export function allocateBuckets(
   buckets: ElectiveBucket[],
@@ -2876,17 +2894,26 @@ export function allocateBuckets(
   if (buckets.length === 0 || freeCodes.length === 0) return result;
 
   const uniqueCodes = [...new Set(freeCodes)];
-  const orderedIndices = buckets
-    .map((b, idx) => ({ b, idx, score: bucketSpecificityScore(b) }))
-    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+  const pass1Indices = buckets
+    .map((b, idx) => ({
+      b,
+      idx,
+      score: bucketStructuralScore(b),
+      minLevel: b.match.min_level ?? 0,
+    }))
+    .sort(
+      (a, b) =>
+        b.score - a.score || a.minLevel - b.minLevel || a.idx - b.idx,
+    )
     .map((entry) => entry.idx);
 
   const used = new Set<string>();
 
-  for (let pass = 0; pass < orderedIndices.length; pass++) {
-    const bucket = buckets[orderedIndices[pass]];
-    const isLast = pass === orderedIndices.length - 1;
+  // Pass 1: satisfy each bucket up to its required credit target only.
+  for (let pass = 0; pass < pass1Indices.length; pass++) {
+    const bucket = buckets[pass1Indices[pass]];
     const entry = result.get(bucket.key)!;
+    const laterBuckets = pass1Indices.slice(pass + 1).map((i) => buckets[i]);
 
     const candidates = uniqueCodes.filter(
       (code) =>
@@ -2894,26 +2921,52 @@ export function allocateBuckets(
         matchesBucket(courseOf(code, catalogMap, customs), bucket.match),
     );
 
-    // If this bucket has sub-requirements (e.g. BUSI / COMM inside outside Science),
-    // prioritize courses matching unsatisfied sub-requirements first.
-    if (bucket.subs.length > 0) {
-      candidates.sort((a, b) => {
-        const ca = courseOf(a, catalogMap, customs);
-        const cb = courseOf(b, catalogMap, customs);
+    candidates.sort((a, b) => {
+      const ca = courseOf(a, catalogMap, customs);
+      const cb = courseOf(b, catalogMap, customs);
+      if (bucket.subs.length > 0) {
         const subsA = bucket.subs.filter((s) => matchesBucket(ca, s.match)).length;
         const subsB = bucket.subs.filter((s) => matchesBucket(cb, s.match)).length;
-        return subsB - subsA;
-      });
-    }
+        if (subsA !== subsB) return subsB - subsA;
+      }
+      const laterA = laterBuckets.filter((lb) =>
+        matchesBucket(ca, lb.match),
+      ).length;
+      const laterB = laterBuckets.filter((lb) =>
+        matchesBucket(cb, lb.match),
+      ).length;
+      if (laterA !== laterB) return laterA - laterB;
+
+      return (ca?.level ?? 0) - (cb?.level ?? 0);
+    });
 
     for (const code of candidates) {
-      if (!isLast && entry.credits >= bucket.credits) break;
+      if (entry.credits >= bucket.credits) break;
       const cr = creditsOf(code, catalogMap, customs);
       if (cr <= 0) continue;
       used.add(code);
       entry.assignedCodes.push(code);
       entry.credits += cr;
     }
+  }
+
+  // Pass 2: assign remaining overflow (+extra) courses to the most specific matching bucket.
+  const pass2Buckets = buckets
+    .map((b, idx) => ({ b, idx, score: bucketSpecificityScore(b) }))
+    .sort((a, b) => b.score - a.score || a.idx - b.idx)
+    .map((entry) => entry.b);
+
+  for (const code of uniqueCodes) {
+    if (used.has(code)) continue;
+    const cr = creditsOf(code, catalogMap, customs);
+    if (cr <= 0) continue;
+    const course = courseOf(code, catalogMap, customs);
+    const target = pass2Buckets.find((b) => matchesBucket(course, b.match));
+    if (!target) continue;
+    used.add(code);
+    const entry = result.get(target.key)!;
+    entry.assignedCodes.push(code);
+    entry.credits += cr;
   }
 
   return result;
