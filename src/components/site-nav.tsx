@@ -31,10 +31,16 @@ function NavChrome({
   const isLoginPage =
     pathname !== null &&
     (pathname === "/login" || pathname.startsWith("/login/"));
-  const isPrivacyPolicy =
+  const isPublicInfoPage =
     pathname !== null &&
-    (pathname === "/privacy-policy" || pathname.startsWith("/privacy-policy/"));
-  const hidePrimaryNav = isLoginPage || (isPrivacyPolicy && !isSignedIn);
+    (pathname === "/privacy-policy" ||
+      pathname.startsWith("/privacy-policy/") ||
+      pathname === "/terms" ||
+      pathname.startsWith("/terms/") ||
+      pathname === "/contact" ||
+      pathname.startsWith("/contact/") ||
+      pathname === "/feedback");
+  const hidePrimaryNav = isLoginPage || (isPublicInfoPage && !isSignedIn);
 
   const brandContent = (
     <>

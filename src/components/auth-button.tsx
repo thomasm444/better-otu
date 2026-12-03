@@ -18,7 +18,12 @@ function isPublicAuthRoute(pathname: string): boolean {
     pathname === "/login" ||
     pathname.startsWith("/login/") ||
     pathname === "/privacy-policy" ||
-    pathname.startsWith("/privacy-policy/")
+    pathname.startsWith("/privacy-policy/") ||
+    pathname === "/terms" ||
+    pathname.startsWith("/terms/") ||
+    pathname === "/contact" ||
+    pathname.startsWith("/contact/") ||
+    pathname === "/feedback"
   );
 }
 

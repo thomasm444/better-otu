@@ -52,6 +52,7 @@ function isPublicAuthPath(pathname: string): boolean {
     pathname.startsWith("/terms/") ||
     pathname === "/contact" ||
     pathname.startsWith("/contact/") ||
+    pathname === "/feedback" ||
     pathname.startsWith("/auth/") ||
     pathname.startsWith("/api/auth/")
   );
@@ -61,10 +62,13 @@ function isOnboardingExemptPath(pathname: string): boolean {
   return (
     pathname === "/login" ||
     pathname === "/privacy-policy" ||
+    pathname.startsWith("/privacy-policy/") ||
     pathname === "/terms" ||
     pathname.startsWith("/terms/") ||
     pathname === "/contact" ||
     pathname.startsWith("/contact/") ||
+    pathname === "/feedback" ||
+    pathname.startsWith("/feedback/") ||
     pathname === "/onboarding" ||
     pathname.startsWith("/onboarding/") ||
     pathname.startsWith("/auth/") ||

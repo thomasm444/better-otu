@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 
+import { InfoPageFooterLinks } from "@/components/info-page-footer-links";
 import { CONTACT_EMAIL } from "@/lib/site";
 
 export const metadata: Metadata = {
@@ -134,14 +135,7 @@ export default function TermsPage() {
               </p>
             </section>
 
-            <div className="flex flex-wrap items-center gap-3 border-t border-line-subtle pt-5">
-              <Link
-                href="/"
-                className="inline-flex items-center rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
-              >
-                &larr; Back to Home
-              </Link>
-            </div>
+            <InfoPageFooterLinks currentPage="terms" />
           </div>
         </article>
       </main>

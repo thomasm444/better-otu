@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 
+import { InfoPageFooterLinks } from "@/components/info-page-footer-links";
+
 import { FeedbackForm } from "./_components/feedback-form";
 
 export const metadata: Metadata = {
@@ -30,8 +32,9 @@ export default function FeedbackPage() {
             </p>
           </div>
 
-          <div className="px-6 py-7 sm:px-8 sm:py-8">
+          <div className="space-y-6 px-6 py-7 sm:px-8 sm:py-8">
             <FeedbackForm />
+            <InfoPageFooterLinks currentPage="feedback" />
           </div>
         </article>
       </main>

@@ -3,7 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAuth } from "@/components/auth-provider";
 import {
@@ -18,6 +18,10 @@ import {
   type FeedbackType,
 } from "@/lib/feedback";
 import { createClient } from "@/lib/supabase/client";
+
+const emptySubscribe = () => () => {};
+const getClientSnapshot = () => true;
+const getServerSnapshot = () => false;
 
 const PAGE_AREAS = [
   "General",
@@ -51,7 +55,14 @@ interface FeedbackUsageState {
 
 export function FeedbackForm() {
   const router = useRouter();
-  const { user } = useAuth();
+  const isHydrated = useSyncExternalStore(
+    emptySubscribe,
+    getClientSnapshot,
+    getServerSnapshot,
+  );
+  const { user, authReady } = useAuth();
+  const authLoading = !isHydrated || !authReady;
+  const isSignedIn = isHydrated && authReady && Boolean(user);
   const [type, setType] = useState<FeedbackType>("feature");
   const [pageArea, setPageArea] = useState<string>("General");
   const [title, setTitle] = useState("");
@@ -88,6 +99,7 @@ export function FeedbackForm() {
   }, []);
 
   useEffect(() => {
+    if (!isSignedIn) return;
     let active = true;
 
     fetch("/api/feedback", { cache: "no-store" })
@@ -114,7 +126,7 @@ export function FeedbackForm() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [isSignedIn]);
 
   function handleToggleIncludeEmail(checked: boolean) {
     setIncludeEmail(checked);
@@ -270,7 +282,7 @@ export function FeedbackForm() {
 
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (limitReached) return;
+    if (!isSignedIn || limitReached) return;
     setErrorMessage(null);
 
     const trimmedTitle = title.trim();
@@ -354,6 +366,46 @@ export function FeedbackForm() {
   }
 
   const canAttachMore = attachments.length < MAX_FEEDBACK_ATTACHMENTS;
+
+  if (authLoading) {
+    return (
+      <div
+        aria-busy="true"
+        aria-label="Checking sign-in status"
+        className="space-y-4 py-2"
+      >
+        <div className="h-20 rounded-xl border border-line bg-surface-subtle/50" />
+        <div className="h-10 w-40 rounded-lg bg-surface-subtle/60" />
+      </div>
+    );
+  }
+
+  if (!isSignedIn) {
+    return (
+      <div
+        role="status"
+        className="rounded-xl border border-line bg-surface-subtle/60 p-5"
+      >
+        <h2 className="text-sm font-semibold text-ink">
+          Sign in required to give feedback
+        </h2>
+        <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+          You have to sign in with your{" "}
+          <code className="rounded bg-surface px-1 py-0.5 font-mono text-ink">
+            @ontariotechu.net
+          </code>{" "}
+          account to submit a bug report or feature suggestion. Submissions can
+          still be sent anonymously once you&apos;re signed in.
+        </p>
+        <Link
+          href="/login?next=/feedback"
+          className="mt-4 inline-flex items-center rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
+        >
+          Sign in to give feedback
+        </Link>
+      </div>
+    );
+  }
 
   return (
     <form onSubmit={handleSubmit} onPaste={handlePaste} className="space-y-6">
@@ -703,15 +755,7 @@ export function FeedbackForm() {
       )}
 
       {/* Actions */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line-subtle pt-5">
-        <Link
-          href="/"
-          className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-4 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
-        >
-          <span aria-hidden="true">&larr;</span>
-          <span>Back to Home</span>
-        </Link>
-
+      <div className="flex justify-end pt-1">
         <button
           type="submit"
           disabled={formDisabled}

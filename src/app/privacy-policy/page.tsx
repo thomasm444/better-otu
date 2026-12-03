@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 
-import { PrivacyPolicyFooterLink } from "./_components/privacy-policy-footer-link";
+import { InfoPageFooterLinks } from "@/components/info-page-footer-links";
 
 export const metadata: Metadata = {
   title: "Privacy Policy | Better OTU",
@@ -235,9 +235,7 @@ export default function PrivacyPolicyPage() {
               </p>
             </section>
 
-            <div className="flex items-center border-t border-line-subtle pt-5">
-              <PrivacyPolicyFooterLink />
-            </div>
+            <InfoPageFooterLinks currentPage="privacy" />
           </div>
         </article>
       </main>
