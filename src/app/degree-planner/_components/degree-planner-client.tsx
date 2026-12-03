@@ -2273,18 +2273,6 @@ export function DegreePlannerClient({
         catalogMap,
       );
 
-      if (
-        isOffered(resolvedCode, offeringsMap, nextCustoms) &&
-        !offeredIn(resolvedCode, targetTerm.season, offeringsMap, nextCustoms, {
-          calendarYear: targetCalYear,
-          context: offeringContext,
-        })
-      ) {
-        showToast(`${resolvedCode} is not offered in ${targetTerm.season}`);
-        if (!options?.keepOpen) setPicker(null);
-        return;
-      }
-
       if (slotIndex >= MAX_SLOTS_PER_TERM) {
         showToast(`Maximum of ${MAX_SLOTS_PER_TERM} courses per term`);
         if (!options?.keepOpen) setPicker(null);
@@ -2942,25 +2930,25 @@ export function DegreePlannerClient({
         offeringContext,
         catalogMap,
       );
-      if (
+      const notOfferedInSeason =
         isOffered(resolvedCode, offeringsMap, customs) &&
         !offeredIn(resolvedCode, targetTerm.season, offeringsMap, customs, {
           calendarYear: targetCalYear,
           context: offeringContext,
-        })
-      ) {
-        showToast(`${resolvedCode} is not offered in ${targetTerm.season}`);
-        return;
-      }
+        });
       const emptyIdx = targetTerm.slots.indexOf(null);
       const slotIndex = emptyIdx >= 0 ? emptyIdx : targetTerm.slots.length;
       placeCourse(termIndex, slotIndex, resolvedCode, undefined, {
         keepOpen: true,
       });
-      showToast(
+      const baseToast =
         resolvedCode !== code
           ? `Added ${resolvedCode} (equivalent to ${code}) to Year ${targetTerm.year} ${targetTerm.season}`
-          : `Added ${resolvedCode} to Year ${targetTerm.year} ${targetTerm.season}`,
+          : `Added ${resolvedCode} to Year ${targetTerm.year} ${targetTerm.season}`;
+      showToast(
+        notOfferedInSeason
+          ? `${baseToast} (not offered in ${targetTerm.season})`
+          : baseToast,
       );
     },
     [

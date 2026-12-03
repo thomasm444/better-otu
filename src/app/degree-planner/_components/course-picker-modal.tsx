@@ -1079,10 +1079,20 @@ export function CoursePickerModal({
     const alreadyPlaced = placed.has(code);
     onPlaceCourse(selectedTermIndex, activeSlotIndex, code);
     if (activeSlotIndex < MAX_SLOTS_PER_TERM) {
+      const notOfferedThisTerm = !offeredIn(
+        code,
+        term.season,
+        offeringsMap,
+        customs,
+        { calendarYear: calYear, context: offeringContext },
+      );
+      const baseMsg = alreadyPlaced
+        ? `Moved ${code} to Year ${term.year} ${term.season}`
+        : `Added ${code} to Year ${term.year} ${term.season}`;
       onToast(
-        alreadyPlaced
-          ? `Moved ${code} to Year ${term.year} ${term.season}`
-          : `Added ${code} to Year ${term.year} ${term.season}`,
+        notOfferedThisTerm
+          ? `${baseMsg} (not offered in ${term.season})`
+          : baseMsg,
       );
     }
     setQuery("");
