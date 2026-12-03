@@ -28,6 +28,7 @@ import type {
 import { BookableRoomsPanel } from "./_components/bookable-rooms-panel";
 import { RoomDetailsDrawer } from "./_components/room-details-drawer";
 import { TimeScrubber } from "./_components/time-scrubber";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 import {
   assignOverlapLanes,
   CAMPUS_FALLBACK_BOUNDS,
@@ -65,7 +66,7 @@ function ModalBackdrop({
   onClose: () => void;
   children: React.ReactNode;
 }) {
-  const backdropMouseDownRef = useRef(false);
+  const backdropCloseProps = useBackdropClose(onClose);
   const onCloseRef = useRef(onClose);
 
   useEffect(() => {
@@ -84,15 +85,7 @@ function ModalBackdrop({
     <div
       role="dialog"
       aria-modal="true"
-      onMouseDown={(e) => {
-        backdropMouseDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (backdropMouseDownRef.current && e.target === e.currentTarget) {
-          onClose();
-        }
-        backdropMouseDownRef.current = false;
-      }}
+      {...backdropCloseProps}
       className="fixed inset-0 z-[2000] flex items-center justify-center bg-black/60 p-2 backdrop-blur-sm sm:p-4"
     >
       {children}

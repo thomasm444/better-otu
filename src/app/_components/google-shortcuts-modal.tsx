@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 import {
   createDefaultSchoolAccount,
   DEFAULT_ENABLED_GOOGLE_SERVICES,
@@ -179,6 +180,7 @@ export function GoogleShortcutsModal({
   onSave,
   onClose,
 }: GoogleShortcutsModalProps) {
+  const backdropCloseProps = useBackdropClose(onClose);
   const [accounts, setAccounts] = useState<GoogleAccountConfig[]>(() =>
     initialState.accounts.length > 0
       ? initialState.accounts
@@ -298,9 +300,7 @@ export function GoogleShortcutsModal({
       role="dialog"
       aria-modal="true"
       aria-label="Configure Google Shortcuts"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      {...backdropCloseProps}
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#0b1018]/55 p-4 backdrop-blur-sm"
     >
       <form

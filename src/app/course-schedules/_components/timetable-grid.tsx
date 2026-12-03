@@ -21,6 +21,7 @@ import {
   type WeekScheduleProps,
 } from "../types";
 import { RmpStarBadge } from "./rmp-badge";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 
 interface PositionedBlock {
   block: ScheduleBlock;
@@ -552,11 +553,15 @@ export function WeekScheduleGrid({
   );
   const ignoreNextModalClickRef = useRef(false);
   const selectedModalBackdropDownRef = useRef(false);
+  const selectedModalBackdropUpRef = useRef(false);
   const [pendingRemoval, setPendingRemoval] = useState<
     | { kind: "block"; block: ScheduleBlock }
     | { kind: "blockedSlot"; slot: BlockedTimeSlot }
     | null
   >(null);
+  const pendingRemovalBackdropProps = useBackdropClose(() =>
+    setPendingRemoval(null),
+  );
   const [confirmViewModeAdd, setConfirmViewModeAdd] = useState(false);
 
   useEffect(() => {
@@ -576,6 +581,9 @@ export function WeekScheduleGrid({
     options: GhostTargetSlot[];
     anchor: { left: number; top?: number; bottom?: number };
   } | null>(null);
+  const slotGroupBackdropProps = useBackdropClose(() =>
+    setSlotGroupPicker(null),
+  );
 
   const gridBodyRef = useRef<HTMLDivElement>(null);
   const cleanupDragRef = useRef<(() => void) | null>(null);
@@ -1068,6 +1076,7 @@ export function WeekScheduleGrid({
         if (!hasMoved && !movedAtRelease && !scrolled && stillOnBlock) {
           ignoreNextModalClickRef.current = true;
           selectedModalBackdropDownRef.current = false;
+          selectedModalBackdropUpRef.current = false;
           setSelectedCourse(block);
         }
         return;
@@ -1483,6 +1492,7 @@ export function WeekScheduleGrid({
         ) {
           ignoreNextModalClickRef.current = true;
           selectedModalBackdropDownRef.current = false;
+          selectedModalBackdropUpRef.current = false;
           setSelectedCourse(block);
         }
         return;
@@ -2429,9 +2439,7 @@ export function WeekScheduleGrid({
               aria-labelledby="confirm-remove-block-title"
               className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-sm"
               onPointerDown={(e) => e.stopPropagation()}
-              onClick={(e) => {
-                if (e.target === e.currentTarget) setPendingRemoval(null);
-              }}
+              {...pendingRemovalBackdropProps}
             >
               <div
                 className="w-full max-w-sm rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
@@ -2508,7 +2516,12 @@ export function WeekScheduleGrid({
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-sm"
           onPointerDownCapture={(e) => {
             ignoreNextModalClickRef.current = false;
-            selectedModalBackdropDownRef.current = e.target === e.currentTarget;
+            selectedModalBackdropDownRef.current =
+              e.button === 0 && e.target === e.currentTarget;
+            selectedModalBackdropUpRef.current = false;
+          }}
+          onPointerUpCapture={(e) => {
+            selectedModalBackdropUpRef.current = e.target === e.currentTarget;
           }}
           onKeyDownCapture={() => {
             ignoreNextModalClickRef.current = false;
@@ -2523,11 +2536,13 @@ export function WeekScheduleGrid({
           onClick={(e) => {
             if (
               e.target === e.currentTarget &&
-              selectedModalBackdropDownRef.current
+              selectedModalBackdropDownRef.current &&
+              selectedModalBackdropUpRef.current
             ) {
               setSelectedCourse(null);
             }
             selectedModalBackdropDownRef.current = false;
+            selectedModalBackdropUpRef.current = false;
           }}
         >
           <div className="w-full max-w-sm rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
@@ -2806,7 +2821,7 @@ export function WeekScheduleGrid({
           <>
             <div
               className="fixed inset-0 z-40"
-              onClick={() => setSlotGroupPicker(null)}
+              {...slotGroupBackdropProps}
             />
             <div
               style={{

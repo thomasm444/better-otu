@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 
 import {
   completedBefore,
@@ -245,6 +246,8 @@ export function CoursePickerModal({
   suppressEscape = false,
   onSelectedTermChange,
 }: CoursePickerModalProps) {
+  const outerBackdropProps = useBackdropClose(onClose);
+  const innerGapBackdropProps = useBackdropClose(onClose);
   const initialSubjectCode = (() => {
     const raw = picker.initialQuery?.trim().toUpperCase();
     if (raw && subjects.includes(raw)) return raw;
@@ -2454,16 +2457,12 @@ export function CoursePickerModal({
   return (
     <div
       className="fixed inset-0 z-[1300] flex items-start justify-center overscroll-contain bg-[#0b1018]/55 px-2 pt-[calc(var(--site-nav-height,2.75rem)+0.5rem)] pb-[calc(var(--site-footer-height,2.5rem)+0.5rem)] backdrop-blur-sm phone-landscape:px-2.5! phone-landscape:pt-[calc(var(--site-nav-height,2.75rem)+0.35rem)]! phone-landscape:pb-[0.35rem]! sm:px-5 sm:pt-[calc(var(--site-nav-height,2.75rem)+3vh)] sm:pb-[3vh]"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      {...outerBackdropProps}
     >
       {sidebarSlot ? (
         <div
           className="flex h-[calc(100dvh-var(--site-nav-height,2.75rem)-var(--site-footer-height,2.5rem)-1rem)] w-full max-w-[1240px] flex-col gap-2 phone-landscape:h-[calc(100dvh-var(--site-nav-height,2.75rem)-0.75rem)]! phone-landscape:gap-1.5! sm:h-[calc(100dvh-var(--site-nav-height,2.75rem)-6vh)] sm:gap-3 lg:flex-row lg:items-stretch lg:gap-4"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) onClose();
-          }}
+          {...innerGapBackdropProps}
         >
           <div className="flex shrink-0 items-center gap-1.5 lg:hidden">
             <div className="grid flex-1 grid-cols-2 gap-1 rounded-xl border border-line bg-surface/95 p-1 shadow-[var(--shadow-sm)]">

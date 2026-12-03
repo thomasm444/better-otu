@@ -27,6 +27,7 @@ import {
 } from "../types";
 import { RmpStarBadge } from "./rmp-badge";
 import { SalaryLineChart } from "./salary-line-chart";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 
 interface CourseLookupPanelProps {
   catalog: TermScheduleCatalog;
@@ -309,6 +310,7 @@ export function CourseLookupPanel({
     salaries: ProfessorSalaryRecord[];
     anchor: { left: number; top?: number; bottom?: number };
   } | null>(null);
+  const profProfileBackdropProps = useBackdropClose(() => setProfProfile(null));
 
   const openProfProfile = (
     e: React.MouseEvent<HTMLButtonElement>,
@@ -2564,7 +2566,7 @@ export function CourseLookupPanel({
           <>
             <div
               className="fixed inset-0 z-40"
-              onClick={() => setProfProfile(null)}
+              {...profProfileBackdropProps}
             />
             <div
               style={{

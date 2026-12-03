@@ -2,6 +2,7 @@
 
 import Image from "next/image";
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 
 interface BannerExportModalProps {
   isOpen: boolean;
@@ -73,6 +74,7 @@ export function BannerExportModal({
   const linkInputRef = useRef<HTMLInputElement>(null);
   const crnInputRef = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const backdropCloseProps = useBackdropClose(onClose);
 
   const [copiedTarget, setCopiedTarget] = useState<CopyTarget | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
@@ -218,9 +220,7 @@ export function BannerExportModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#0b1018]/55 p-4 backdrop-blur-sm"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      {...backdropCloseProps}
     >
       <div
         ref={dialogRef}

@@ -4,6 +4,7 @@ import type { User } from "@supabase/supabase-js";
 import Image from "next/image";
 import Link from "next/link";
 import React, { useEffect, useState, useSyncExternalStore } from "react";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 
 import {
   ClassicPortalView,
@@ -250,6 +251,9 @@ export function PortalDashboard({
   // Custom shortcuts & Google Workspace shortcuts
   const [customShortcuts, setCustomShortcuts] = useState<CustomShortcut[]>([]);
   const [isAddShortcutOpen, setIsAddShortcutOpen] = useState(false);
+  const addShortcutBackdropProps = useBackdropClose(() =>
+    setIsAddShortcutOpen(false),
+  );
   const [shortcutName, setShortcutName] = useState("");
   const [shortcutUrl, setShortcutUrl] = useState("");
   const [googleShortcuts, setGoogleShortcuts] = useState<GoogleShortcutsState>(EMPTY_GOOGLE_STATE);
@@ -796,9 +800,7 @@ export function PortalDashboard({
         <div
           role="dialog"
           aria-modal="true"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setIsAddShortcutOpen(false);
-          }}
+          {...addShortcutBackdropProps}
           className="fixed inset-0 z-50 flex items-center justify-center bg-[#0b1018]/55 p-4 backdrop-blur-sm"
         >
           <form

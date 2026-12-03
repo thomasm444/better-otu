@@ -30,6 +30,7 @@ import {
   fetchStudentProfile,
 } from "@/lib/student-courses";
 import { useAuth } from "@/components/auth-provider";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 import { createClient } from "@/lib/supabase/client";
 import {
   computeSpecializationDelta,
@@ -378,6 +379,12 @@ export function DegreePlannerClient({
     requiredFor: string[];
     closeDetailsModal?: boolean;
   } | null>(null);
+  const addPlanBackdropProps = useBackdropClose(() => {
+    if (!creatingPlan) setAddPlanModalOpen(false);
+  });
+  const removeCourseBackdropProps = useBackdropClose(() =>
+    setPendingRemoveCourse(null),
+  );
 
   useEffect(() => {
     if (!pendingRemoveCourse) return;
@@ -3976,7 +3983,7 @@ export function DegreePlannerClient({
       {addPlanModalOpen && (
         <div
           className="fixed inset-0 z-[1300] flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-sm"
-          onClick={() => !creatingPlan && setAddPlanModalOpen(false)}
+          {...addPlanBackdropProps}
         >
           <div
             className="w-full max-w-lg rounded-2xl border border-slate-200/90 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
@@ -5370,7 +5377,7 @@ export function DegreePlannerClient({
           return (
             <div
               className="fixed inset-0 z-[1400] flex items-center justify-center bg-slate-950/40 p-4 backdrop-blur-sm"
-              onClick={() => setPendingRemoveCourse(null)}
+              {...removeCourseBackdropProps}
             >
               <div
                 onClick={(e) => e.stopPropagation()}
@@ -5772,6 +5779,7 @@ function CourseDetailsModal({
   onClose: () => void;
   onRemove: () => void;
 }) {
+  const backdropCloseProps = useBackdropClose(onClose);
   const course = courseOf(selectedCourse.code, catalogMap, customs);
   const term = terms[selectedCourse.termIndex];
   const calYear = term
@@ -5824,7 +5832,7 @@ function CourseDetailsModal({
 
   return (
     <div
-      onClick={onClose}
+      {...backdropCloseProps}
       className="fixed inset-0 z-[1300] flex items-center justify-center bg-[#0b1018]/55 p-4 backdrop-blur-sm"
     >
       <div

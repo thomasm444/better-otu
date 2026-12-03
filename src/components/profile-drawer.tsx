@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 
 import { ProfileView } from "@/app/profile/_components/profile-view";
 import { ProfilePreferencesCard } from "@/components/profile-preferences-card";
+import { useBackdropClose } from "@/hooks/use-backdrop-close";
 import type { ProgramSummary } from "@/lib/degree-types";
 import type { StudentProfile } from "@/lib/student-courses";
 
@@ -40,6 +41,7 @@ export function ProfileDrawer({
   const [payload, setPayload] = useState<ProfilePayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const loading = isOpen && !payload && !loadError;
+  const backdropCloseProps = useBackdropClose(onClose);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -144,9 +146,7 @@ export function ProfileDrawer({
   return createPortal(
     <div
       className="fixed inset-0 z-[9999] flex items-center justify-center overscroll-contain bg-[#0b1018]/55 p-4 backdrop-blur-sm"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      {...backdropCloseProps}
     >
       <div
         role="dialog"
