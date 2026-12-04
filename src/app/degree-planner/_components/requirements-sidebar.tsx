@@ -1782,6 +1782,8 @@ export function RequirementsSidebar({
                 specializationOptions.map((spec) => {
                   const isSelected =
                     specializationProgram?.program_id === spec.program_id;
+                  const isFutureYear =
+                    spec.catalog_year > baseProgram.catalog_year;
                   return (
                     <button
                       key={spec.program_id}
@@ -1800,11 +1802,22 @@ export function RequirementsSidebar({
                         <span className="text-xs font-medium text-slate-900 dark:text-slate-100">
                           {getSpecializationShortName(spec)}
                         </span>
-                        {spec.total_credit_hours && (
-                          <span className="shrink-0 text-[10.5px] text-slate-500 tabular-nums dark:text-slate-400">
-                            {spec.total_credit_hours} cr
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <span
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                              isFutureYear
+                                ? "bg-teal-100/80 text-teal-800 dark:bg-teal-900/60 dark:text-teal-200"
+                                : "bg-slate-200/70 text-slate-600 dark:bg-slate-800 dark:text-slate-400"
+                            }`}
+                          >
+                            {spec.catalog_year} plan
                           </span>
-                        )}
+                          {spec.total_credit_hours && (
+                            <span className="text-[10.5px] text-slate-500 tabular-nums dark:text-slate-400">
+                              {spec.total_credit_hours} cr
+                            </span>
+                          )}
+                        </span>
                       </div>
                     </button>
                   );

@@ -21,6 +21,7 @@ import type { ProgramSummary } from "@/lib/degree-types";
 import {
   filterBaseDegreePrograms,
   getSpecializationsForBaseProgram,
+  getSpecializationsForBaseProgramFromYear,
   getSpecializationShortName,
   normalizeDegreeAndSpecialization,
 } from "@/lib/program-specializations";
@@ -211,14 +212,19 @@ export function ProfileView({
     return sortDegreePrograms(merged, "");
   }, [allDegreePrograms, targetCatalogYear]);
 
+  const minSpecCatalogYear =
+    selectedDegree && selectedDegree.catalog_year < targetCatalogYear
+      ? selectedDegree.catalog_year
+      : targetCatalogYear;
+
   const specializationOptions = useMemo(
     () =>
-      getSpecializationsForBaseProgram(
+      getSpecializationsForBaseProgramFromYear(
         selectedDegree,
         programs,
-        selectedDegree?.catalog_year ?? targetCatalogYear,
+        minSpecCatalogYear,
       ),
-    [selectedDegree, programs, targetCatalogYear],
+    [selectedDegree, programs, minSpecCatalogYear],
   );
 
   const draftAvailableDegreePlans = useMemo(() => {
@@ -417,11 +423,43 @@ export function ProfileView({
   }
 
   function handleSaveSpecialization() {
+    let nextDegreeId = degreeProgramId;
+    let nextMinorId = minorProgramId;
+
+    if (
+      draftSelectedSpecialization &&
+      selectedDegree &&
+      draftSelectedSpecialization.catalog_year !== selectedDegree.catalog_year
+    ) {
+      const matchedDegree = findProgramInCatalogYear(
+        allDegreePrograms,
+        selectedDegree,
+        draftSelectedSpecialization.catalog_year,
+      );
+      if (matchedDegree) {
+        nextDegreeId = matchedDegree.program_id;
+      }
+
+      if (
+        selectedMinor &&
+        selectedMinor.catalog_year !== draftSelectedSpecialization.catalog_year
+      ) {
+        const matchedMinor = findProgramInCatalogYear(
+          allMinorPrograms,
+          selectedMinor,
+          draftSelectedSpecialization.catalog_year,
+        );
+        if (matchedMinor) {
+          nextMinorId = matchedMinor.program_id;
+        }
+      }
+    }
+
     void persistProfile("specialization", {
       year: yearOfStudy,
-      degreeId: degreeProgramId,
+      degreeId: nextDegreeId,
       specializationId: draftSpecializationId,
-      minorId: minorProgramId,
+      minorId: nextMinorId,
     });
   }
 
@@ -803,13 +841,30 @@ export function ProfileView({
                   value={draftSpecializationId}
                   selectedProgram={draftSelectedSpecialization}
                   onChange={setDraftSpecializationId}
+                  preferredCatalogYear={
+                    selectedDegree?.catalog_year ?? targetCatalogYear
+                  }
                   getOptionLabel={getSpecializationShortName}
+                  getOptionBadge={(p) => `${p.catalog_year} plan`}
+                  formatSelectedLabel={(p) =>
+                    `${getSpecializationShortName(p)} (${p.catalog_year})`
+                  }
                   placeholder="None (optional)"
                   ariaLabel="Specialization program"
                   emptyMessage="No matching specializations found"
                   showCredential={false}
                   disabled={saving}
                 />
+
+                {draftSelectedSpecialization &&
+                  selectedDegree &&
+                  draftSelectedSpecialization.catalog_year !==
+                    selectedDegree.catalog_year && (
+                    <p className="mt-2 text-xs text-ink-muted">
+                      Saving will switch your degree plan to{" "}
+                      {draftSelectedSpecialization.catalog_year}.
+                    </p>
+                  )}
 
                 <div className="mt-3 flex items-center justify-end gap-2">
                   <button

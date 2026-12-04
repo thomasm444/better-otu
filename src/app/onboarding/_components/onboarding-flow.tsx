@@ -19,6 +19,7 @@ import type { ProgramSummary } from "@/lib/degree-types";
 import {
   filterBaseDegreePrograms,
   getSpecializationsForBaseProgram,
+  getSpecializationsForBaseProgramFromYear,
   getSpecializationShortName,
   normalizeDegreeAndSpecialization,
 } from "@/lib/program-specializations";
@@ -171,14 +172,19 @@ export function OnboardingFlow({
     [minorProgramId, programsById],
   );
 
+  const minSpecCatalogYear =
+    selectedDegree && selectedDegree.catalog_year < targetCatalogYear
+      ? selectedDegree.catalog_year
+      : targetCatalogYear;
+
   const specializationOptions = useMemo(
     () =>
-      getSpecializationsForBaseProgram(
+      getSpecializationsForBaseProgramFromYear(
         selectedDegree,
         programs,
-        selectedDegree?.catalog_year ?? targetCatalogYear,
+        minSpecCatalogYear,
       ),
-    [selectedDegree, programs, targetCatalogYear],
+    [selectedDegree, programs, minSpecCatalogYear],
   );
 
   const availableDegreePlans = useMemo(() => {
@@ -335,16 +341,49 @@ export function OnboardingFlow({
       setSpecializationProgramId(null);
       return;
     }
-    const nextSpecs = getSpecializationsForBaseProgram(
+    const minYear =
+      nextDegree.catalog_year && nextDegree.catalog_year < targetCatalogYear
+        ? nextDegree.catalog_year
+        : targetCatalogYear;
+    const nextSpecs = getSpecializationsForBaseProgramFromYear(
       nextDegree,
       programs,
-      nextDegree.catalog_year || targetCatalogYear,
+      minYear,
     );
     if (
       specializationProgramId &&
       !nextSpecs.some((s) => s.program_id === specializationProgramId)
     ) {
       setSpecializationProgramId(null);
+    }
+  }
+
+  function handleSelectSpecialization(nextSpecId: string | null) {
+    setSpecializationProgramId(nextSpecId);
+    if (!nextSpecId || !selectedDegree) return;
+    const nextSpec = programsById.get(nextSpecId) ?? null;
+    if (!nextSpec || nextSpec.catalog_year === selectedDegree.catalog_year) {
+      return;
+    }
+
+    const matchedDegree = findProgramInCatalogYear(
+      allDegreePrograms,
+      selectedDegree,
+      nextSpec.catalog_year,
+    );
+    if (matchedDegree) {
+      setDegreeProgramId(matchedDegree.program_id);
+    }
+
+    if (selectedMinor && selectedMinor.catalog_year !== nextSpec.catalog_year) {
+      const matchedMinor = findProgramInCatalogYear(
+        allMinorPrograms,
+        selectedMinor,
+        nextSpec.catalog_year,
+      );
+      if (matchedMinor) {
+        setMinorProgramId(matchedMinor.program_id);
+      }
     }
   }
 
@@ -703,8 +742,15 @@ export function OnboardingFlow({
                       options={specializationOptions}
                       value={specializationProgramId}
                       selectedProgram={selectedSpecialization}
-                      onChange={setSpecializationProgramId}
+                      onChange={handleSelectSpecialization}
+                      preferredCatalogYear={
+                        selectedDegree?.catalog_year ?? targetCatalogYear
+                      }
                       getOptionLabel={getSpecializationShortName}
+                      getOptionBadge={(p) => `${p.catalog_year} plan`}
+                      formatSelectedLabel={(p) =>
+                        `${getSpecializationShortName(p)} (${p.catalog_year})`
+                      }
                       placeholder="Optional — select or type a specialization..."
                       ariaLabel="Specialization program"
                       emptyMessage="No matching specializations found."

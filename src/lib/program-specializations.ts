@@ -201,10 +201,9 @@ export function getSpecializationsForBaseProgram<T extends ProgramSummary>(
 }
 
 /**
- * Return all Specialization options for `baseProgram` starting from `startCatalogYear`:
- * - First: specializations offered in `startCatalogYear`, sorted alphabetically.
- * - Below: distinct specializations introduced in later catalog years (`> startCatalogYear`)
- *   that were not offered in `startCatalogYear`, sorted by catalog year ascending then name.
+ * Return all Specialization options for `baseProgram` starting from `startCatalogYear`
+ * (including current and future catalog years, even when the same specialization name
+ * exists in multiple years), sorted by catalog year ascending then short name.
  */
 export function getSpecializationsForBaseProgramFromYear<T extends ProgramSummary>(
   baseProgram: Pick<ProgramSummary, "name" | "credential"> | null,
@@ -226,49 +225,27 @@ export function getSpecializationsForBaseProgramFromYear<T extends ProgramSummar
     if (hasStandaloneBase) return [];
   }
 
-  const eligible = allPrograms.filter((p) => {
-    if (p.credential !== "Specialization" || p.catalog_year < startCatalogYear) {
-      return false;
-    }
-    const parsed = parseSpecializationName(p.name);
-    return (
-      parsed !== null && normalizeProgramBaseName(parsed.baseName) === targetBase
-    );
-  });
-
-  const startYearSpecs = eligible
-    .filter((p) => p.catalog_year === startCatalogYear)
-    .sort((a, b) =>
-      getSpecializationShortName(a).localeCompare(getSpecializationShortName(b)),
-    );
-
-  const seenNames = new Set(
-    startYearSpecs.map((p) =>
-      normalizeProgramBaseName(getSpecializationShortName(p)),
-    ),
-  );
-
-  // For specializations introduced in later years, keep the newest version per distinct name.
-  const laterByName = new Map<string, T>();
-  const laterCandidates = eligible
-    .filter((p) => p.catalog_year > startCatalogYear)
-    .sort((a, b) => b.catalog_year.localeCompare(a.catalog_year));
-
-  for (const spec of laterCandidates) {
-    const key = normalizeProgramBaseName(getSpecializationShortName(spec));
-    if (seenNames.has(key) || laterByName.has(key)) continue;
-    laterByName.set(key, spec);
-  }
-
-  const laterYearSpecs = [...laterByName.values()].sort((a, b) => {
-    const yrCmp = a.catalog_year.localeCompare(b.catalog_year);
-    if (yrCmp !== 0) return yrCmp;
-    return getSpecializationShortName(a).localeCompare(
-      getSpecializationShortName(b),
-    );
-  });
-
-  return [...startYearSpecs, ...laterYearSpecs];
+  return allPrograms
+    .filter((p) => {
+      if (
+        p.credential !== "Specialization" ||
+        p.catalog_year < startCatalogYear
+      ) {
+        return false;
+      }
+      const parsed = parseSpecializationName(p.name);
+      return (
+        parsed !== null &&
+        normalizeProgramBaseName(parsed.baseName) === targetBase
+      );
+    })
+    .sort((a, b) => {
+      const yrCmp = a.catalog_year.localeCompare(b.catalog_year);
+      if (yrCmp !== 0) return yrCmp;
+      return getSpecializationShortName(a).localeCompare(
+        getSpecializationShortName(b),
+      );
+    });
 }
 
 /**

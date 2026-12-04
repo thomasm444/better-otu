@@ -38,6 +38,7 @@ import {
   findBaseProgramForSpecialization,
   getBaseDegreeDisplayName,
   getSpecializationsForBaseProgram,
+  getSpecializationsForBaseProgramFromYear,
   getSpecializationShortName,
   normalizeProgramBaseName,
 } from "@/lib/program-specializations";
@@ -1607,7 +1608,7 @@ export function DegreePlannerClient({
 
   const specializationOptions = useMemo(() => {
     const activeCatYear = program?.catalog_year ?? catalogYear;
-    return getSpecializationsForBaseProgram(
+    return getSpecializationsForBaseProgramFromYear(
       program,
       bootstrap.programs,
       activeCatYear,
@@ -1753,8 +1754,177 @@ export function DegreePlannerClient({
 
   const handleSelectSpecialization = useCallback(
     async (summary: ProgramSummary) => {
+      const currentProg = programRef.current;
       setLoadingSpecialization(true);
       try {
+        if (currentProg && summary.catalog_year !== currentProg.catalog_year) {
+          const match = findProgramInCatalogYear(
+            bootstrap.programs,
+            currentProg,
+            summary.catalog_year,
+          );
+          const [specDetail, nextBaseDetail] = await Promise.all([
+            loadProgramDetail(summary.program_id),
+            match ? loadProgramDetail(match.program_id) : Promise.resolve(null),
+          ]);
+
+          if (nextBaseDetail) {
+            await flushPendingSave();
+
+            const cleanedTerms = terms.map((t) => ({
+              ...t,
+              slots: normalizeTermSlots(t.slots),
+            }));
+            const carriedCustoms = new Map(customs);
+            const normalizedTerms = normalizeEquivalentCodesForTerms(
+              cleanedTerms,
+              startYear,
+              offeringsMap,
+              carriedCustoms,
+              equivMap,
+              offeringContext,
+              catalogMap,
+            );
+            const carriedGapYears = [...gapYears];
+
+            const prevModel = buildModel(specializationRef.current ?? currentProg);
+            const nextModel = buildModel(specDetail);
+            const prevFixed = new Set(prevModel.required.map((r) => r.code));
+            for (const g of prevModel.chooseGroups) {
+              for (const c of g.options) prevFixed.add(c);
+            }
+            const nextFixed = new Set(nextModel.required.map((r) => r.code));
+            for (const g of nextModel.chooseGroups) {
+              for (const c of g.options) nextFixed.add(c);
+            }
+
+            const nextMismatches = new Map<string, string>();
+            for (const code of placedCodes(normalizedTerms)) {
+              if (carriedCustoms.has(code)) continue;
+              if (findEquivalentInSet(code, nextFixed, equivMap)) continue;
+              if (prevFixed.has(code) || planMismatches.has(code)) {
+                nextMismatches.set(
+                  code,
+                  `Not required in ${specDetail.catalog_year} plan (from ${currentProg.catalog_year})`,
+                );
+              }
+            }
+
+            const currentMinor = minorRef.current;
+            let nextMinorId: string | null = null;
+            if (currentMinor) {
+              const matchedMinor = findProgramInCatalogYear(
+                bootstrap.programs,
+                currentMinor,
+                nextBaseDetail.catalog_year,
+              );
+              if (matchedMinor) {
+                nextMinorId = matchedMinor.program_id;
+                void loadMinorDetail(matchedMinor.program_id);
+              } else {
+                minorRef.current = null;
+                setMinorProgram(null);
+              }
+            }
+
+            if (typeof window !== "undefined") {
+              const url = new URL(window.location.href);
+              url.searchParams.set("program", nextBaseDetail.program_id);
+              window.history.replaceState(null, "", url.toString());
+            }
+
+            const nextPlanName =
+              planName && planName !== currentProg.name
+                ? planName
+                : nextBaseDetail.name;
+
+            programRef.current = nextBaseDetail;
+            specializationRef.current = specDetail;
+            setProgram(nextBaseDetail);
+            setCatalogYear(nextBaseDetail.catalog_year);
+            setCatalogManuallySet(
+              nextBaseDetail.catalog_year !==
+                resolveCatalogYearForStartYear(
+                  startYear,
+                  availableCatalogYears,
+                ),
+            );
+            setSpecializationProgram(specDetail);
+            setSidebarTab("spec");
+            setPlanMismatches(nextMismatches);
+            setTerms(normalizedTerms);
+            setCustoms(carriedCustoms);
+            setGapYears(carriedGapYears);
+            setPreviousPlan(null);
+            setResetConfirmOpen(false);
+            setPlanName(nextPlanName);
+            setEditingPlanName(false);
+
+            const isTargetSaved = savedPlansRef.current.some(
+              (p) => p.program_id === nextBaseDetail.program_id,
+            );
+            const specLabel = getSpecializationShortName(specDetail);
+            if (isTargetSaved) {
+              const effectiveName = nextPlanName.trim() || nextBaseDetail.name;
+              persistPlan(
+                nextBaseDetail.program_id,
+                normalizedTerms,
+                carriedCustoms,
+                startYear,
+                carriedGapYears,
+                effectiveName,
+                nextMinorId,
+                specDetail.program_id,
+              );
+              if (user?.email) {
+                pendingSaveRef.current = {
+                  userId: user.id,
+                  userEmail: user.email,
+                  degreeName: effectiveName,
+                  startYear,
+                  catalogYear: nextBaseDetail.catalog_year,
+                  programId: nextBaseDetail.program_id,
+                  specializationProgramId: specDetail.program_id,
+                  minorProgramId: nextMinorId,
+                  terms: normalizedTerms,
+                  customs: [...carriedCustoms.values()],
+                };
+                if (saveTimerRef.current) {
+                  clearTimeout(saveTimerRef.current);
+                }
+                saveTimerRef.current = setTimeout(() => {
+                  void flushPendingSave();
+                }, 800);
+              }
+              showToast(
+                `Switched to ${nextBaseDetail.catalog_year} plan with ${specLabel}`,
+              );
+            } else {
+              showToast(
+                `Previewing ${nextBaseDetail.catalog_year} plan with ${specLabel} — click + Add to Plans to save`,
+              );
+            }
+            return;
+          }
+
+          specializationRef.current = specDetail;
+          setSpecializationProgram(specDetail);
+          setSidebarTab("spec");
+          commitPlan(
+            terms,
+            customs,
+            startYear,
+            gapYears,
+            planName,
+            minorRef.current?.program_id ?? null,
+            specDetail.program_id,
+          );
+          showToast(
+            `Attached specialization: ${getSpecializationShortName(specDetail)}`,
+          );
+          return;
+        }
+
         const detail = await loadProgramDetail(summary.program_id);
         specializationRef.current = detail;
         setSpecializationProgram(detail);
@@ -1778,14 +1948,24 @@ export function DegreePlannerClient({
       }
     },
     [
-      loadProgramDetail,
+      availableCatalogYears,
+      bootstrap.programs,
+      catalogMap,
       commitPlan,
-      terms,
       customs,
-      startYear,
+      equivMap,
+      flushPendingSave,
       gapYears,
+      loadMinorDetail,
+      loadProgramDetail,
+      offeringContext,
+      offeringsMap,
+      planMismatches,
       planName,
       showToast,
+      startYear,
+      terms,
+      user,
     ],
   );
 
