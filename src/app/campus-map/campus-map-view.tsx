@@ -28,6 +28,7 @@ import type {
 import { BookableRoomsPanel } from "./_components/bookable-rooms-panel";
 import { RoomDetailsDrawer } from "./_components/room-details-drawer";
 import { TimeScrubber } from "./_components/time-scrubber";
+import { matchesShortcutEvent, useShortcuts } from "@/lib/shortcuts";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
 import {
   assignOverlapLanes,
@@ -167,6 +168,8 @@ export function CampusMapView() {
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [isSearchOpen, setIsSearchOpen] = useState<boolean>(false);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const shortcuts = useShortcuts();
 
   const [isBookableOpen, setIsBookableOpen] = useState<boolean>(false);
   const [isTimePopoverOpen, setIsTimePopoverOpen] = useState<boolean>(false);
@@ -256,11 +259,43 @@ export function CampusMapView() {
     };
   }, [isMenuOpen]);
 
+  // Campus Map global keyboard shortcuts (focus search, toggle bookable rooms)
+  useEffect(() => {
+    const focusSearchBinding = shortcuts["map.focusSearch"];
+    const toggleBookableBinding = shortcuts["map.toggleBookable"];
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[aria-modal="true"]')) return;
+
+      if (matchesShortcutEvent(e, focusSearchBinding)) {
+        e.preventDefault();
+        setIsSearchOpen(true);
+        searchInputRef.current?.focus();
+      } else if (matchesShortcutEvent(e, toggleBookableBinding)) {
+        e.preventDefault();
+        setIsBookableOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [shortcuts]);
+
   // Close Room Details Drawer on Escape (only when modal, bookable list, and menu are closed)
   useEffect(() => {
     if (!selectedFeature || activeModalFeature || isBookableOpen || isMenuOpen) return;
+    const closeBinding = shortcuts["map.closeActive"];
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (matchesShortcutEvent(e, closeBinding)) {
         setSelectedFeature(null);
         setSelectedDrawerSubRoom(null);
         setIsDrawerMinimized(false);
@@ -268,7 +303,7 @@ export function CampusMapView() {
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectedFeature, activeModalFeature, isBookableOpen, isMenuOpen]);
+  }, [selectedFeature, activeModalFeature, isBookableOpen, isMenuOpen, shortcuts]);
 
   // Collapse mobile drawer if viewport crosses down to mobile while time popover & drawer are both open
   useEffect(() => {
@@ -1583,6 +1618,7 @@ export function CampusMapView() {
         <div className="order-3 flex w-full min-w-0 items-center gap-2 text-xs md:order-2 md:w-auto md:flex-1">
           <div ref={searchBoxRef} className="relative min-w-0 flex-1 md:max-w-64">
             <input
+              ref={searchInputRef}
               type="text"
               name="campus-room-search"
               autoComplete="off"

@@ -1,7 +1,6 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { evalPrereq, matchesBucket } from "@/lib/degree-planner";
 import type { ElectiveMatch } from "@/lib/degree-types";
 import {
@@ -26,7 +25,11 @@ import {
   type TermScheduleCatalog,
 } from "../types";
 import { RmpStarBadge } from "./rmp-badge";
-import { SalaryLineChart } from "./salary-line-chart";
+import {
+  InstructorProfilePopover,
+  buildProfProfileAnchor,
+  type InstructorProfileState,
+} from "./instructor-profile-popover";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
 
 interface CourseLookupPanelProps {
@@ -67,6 +70,7 @@ interface CourseLookupPanelProps {
   onToggleAllCoursesVisibility?: () => void;
   onChangeCourseColor: (courseCode: string, color: ColorTheme) => void;
   onAutoFitAll: () => void;
+  onAutoFitUnselected?: () => void;
   onAddCustomBlock: (block: ScheduleBlock) => void;
   onRemoveCustomBlock: (id: string) => void;
   onClearCustomBlocks?: () => void;
@@ -85,6 +89,7 @@ interface CourseLookupPanelProps {
   showRmp?: boolean;
   defaultYearOfStudy?: number | null;
   searchTabTrigger?: number;
+  plannedTabTrigger?: number;
   onSelectPreviewTerm?: (previewTerm: string | null) => void;
   loadingPreviewTerm?: boolean;
 }
@@ -240,6 +245,7 @@ export function CourseLookupPanel({
   onToggleAllCoursesVisibility,
   onChangeCourseColor,
   onAutoFitAll,
+  onAutoFitUnselected,
   onAddCustomBlock,
   onRemoveCustomBlock,
   onClearCustomBlocks,
@@ -252,6 +258,7 @@ export function CourseLookupPanel({
   showRmp = false,
   defaultYearOfStudy = null,
   searchTabTrigger = 0,
+  plannedTabTrigger = 0,
   onSelectPreviewTerm,
   loadingPreviewTerm = false,
 }: CourseLookupPanelProps) {
@@ -303,14 +310,8 @@ export function CourseLookupPanel({
     Record<string, CourseComponentType>
   >({});
   const [visibleLimit, setVisibleLimit] = useState(30);
-  const [profProfile, setProfProfile] = useState<{
-    name: string;
-    courseCode: string;
-    rmp: SectionRmpInfo | null;
-    salaries: ProfessorSalaryRecord[];
-    anchor: { left: number; top?: number; bottom?: number };
-  } | null>(null);
-  const profProfileBackdropProps = useBackdropClose(() => setProfProfile(null));
+  const [profProfile, setProfProfile] =
+    useState<InstructorProfileState | null>(null);
 
   const openProfProfile = (
     e: React.MouseEvent<HTMLButtonElement>,
@@ -320,34 +321,12 @@ export function CourseLookupPanel({
     salaries: ProfessorSalaryRecord[],
   ) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    const estimatedHeight = 430;
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const spaceAbove = rect.top;
-    const placeBelow = spaceBelow >= estimatedHeight || spaceBelow >= spaceAbove;
-    const left = Math.max(12, Math.min(rect.left, window.innerWidth - 372));
     setProfProfile({
       name,
       courseCode,
       rmp,
       salaries,
-      anchor: placeBelow
-        ? {
-            left,
-            top: Math.max(
-              12,
-              Math.min(rect.bottom + 6, window.innerHeight - estimatedHeight - 12),
-            ),
-          }
-        : {
-            left,
-            bottom: Math.max(
-              12,
-              Math.min(
-                window.innerHeight - rect.top + 6,
-                window.innerHeight - estimatedHeight - 12,
-              ),
-            ),
-          },
+      anchor: buildProfProfileAnchor(rect),
     });
   };
 
@@ -538,6 +517,19 @@ export function CourseLookupPanel({
     setPanelTab("search");
   }, [searchTabTrigger]);
 
+  // Switch directly to My Courses when triggered (e.g. degree plan import or edit with unselected sections)
+  const lastPlannedTriggerRef = useRef(0);
+  useEffect(() => {
+    if (
+      !plannedTabTrigger ||
+      lastPlannedTriggerRef.current === plannedTabTrigger
+    ) {
+      return;
+    }
+    lastPlannedTriggerRef.current = plannedTabTrigger;
+    setPanelTab("planned");
+  }, [plannedTabTrigger]);
+
   // React to "Switch Section" click from the timetable grid
   useEffect(() => {
     if (!focusedCourseCode) return;
@@ -669,7 +661,7 @@ export function CourseLookupPanel({
           prerequisite_codes: course.prerequisiteCodes,
           prerequisite_text: course.prerequisiteText,
           prerequisite_ast: course.prerequisiteAst,
-          calendar_url: null,
+          calendar_url: course.calendarUrl,
         };
         if (!matchesBucket(asCatalogLike, activeElectiveMatch)) {
           continue;
@@ -823,6 +815,9 @@ export function CourseLookupPanel({
         : course.requiredComponents[0];
     if (isExpanded && currentComp === comp) {
       setExpandedCourses(new Set());
+      onChangeGridSectionPickers?.((prev) =>
+        prev.filter((p) => p.courseCode !== course.courseCode),
+      );
       return;
     }
     setActiveCompTab((prev) => ({
@@ -833,6 +828,7 @@ export function CourseLookupPanel({
     setExpandedDescriptions((prev) =>
       prev.has(course.courseCode) ? prev : new Set(),
     );
+    onChangeGridSectionPickers?.([{ courseCode: course.courseCode, component: comp }]);
   };
 
   const handleAddAndPromptSections = (
@@ -1195,6 +1191,65 @@ export function CourseLookupPanel({
     );
   };
 
+  const renderCourseDetailsDrawer = (course: ScheduleCourseGroup) => {
+    const metaParts = [
+      course.subjectName || course.subject,
+      course.faculty,
+      course.level ? `${course.level}-level` : null,
+    ].filter(Boolean);
+
+    const hoursParts = [
+      course.hoursLecture ? `Lecture: ${course.hoursLecture}` : null,
+      course.hoursLaboratory ? `Lab: ${course.hoursLaboratory}` : null,
+      course.hoursTutorial ? `Tutorial: ${course.hoursTutorial}` : null,
+    ].filter(Boolean);
+
+    return (
+      <div className="mt-2 rounded-xl border border-line-subtle bg-surface-subtle/80 px-3 py-2.5 text-xs text-ink-secondary">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px] text-ink-muted">
+            {metaParts.join(" · ")}
+          </div>
+          {course.calendarUrl && (
+            <a
+              href={course.calendarUrl}
+              target="_blank"
+              rel="noreferrer"
+              className="text-[11px] font-medium text-accent-ink hover:underline"
+            >
+              Academic Calendar ↗
+            </a>
+          )}
+        </div>
+
+        {course.description ? (
+          <p className="mt-1.5 text-[11.5px] leading-relaxed text-ink-secondary">
+            {course.description}
+          </p>
+        ) : (
+          <p className="mt-1.5 text-[11px] italic text-ink-muted">
+            No official description available.
+          </p>
+        )}
+
+        {hoursParts.length > 0 && (
+          <p className="mt-1.5 text-[11px] text-ink-muted">
+            {hoursParts.join(" · ")}
+          </p>
+        )}
+
+        {course.formerlyCodes.length > 0 && (
+          <p className="mt-1 text-[11px] text-ink-secondary">
+            <span className="font-medium text-ink">Formerly: </span>
+            <span className="font-mono font-medium text-ink">
+              {course.formerlyCodes.join(", ")}
+            </span>
+          </p>
+        )}
+      </div>
+    );
+  };
+
   const renderComponentSummaryPills = (
     course: ScheduleCourseGroup,
     entry: PlannedCourseEntry,
@@ -1304,9 +1359,9 @@ export function CourseLookupPanel({
   const effectiveTab = panelTab;
 
   return (
-    <aside className="flex h-full flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[var(--shadow-sm)] lg:max-h-[calc(100dvh-var(--site-nav-height,2.75rem)-6.5rem)]">
+    <aside className="flex h-full flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[var(--shadow-sm)]">
       {/* Top Panel Header / Tabs */}
-      <div className="flex shrink-0 items-center justify-between border-b border-line-subtle bg-surface-subtle/50 px-3 py-2.5">
+      <div className="flex shrink-0 flex-col gap-2 border-b border-line-subtle bg-surface-subtle/50 px-3 py-2.5">
         <div className="grid w-full grid-cols-2 rounded-lg border border-line bg-surface-subtle p-0.5 text-xs font-medium">
           <button
             type="button"
@@ -1331,6 +1386,119 @@ export function CourseLookupPanel({
             Course Lookup &amp; Explore
           </button>
         </div>
+
+        {effectiveTab === "planned" &&
+          (isEditMode || gridSectionPickers.length > 0) && (() => {
+            const unaddedTargets: SectionGridPickerTarget[] = [];
+            for (const entry of plannedCourses) {
+              const c = courseMap.get(entry.courseCode);
+              if (!c) continue;
+              const missing = c.requiredComponents.filter(
+                (comp) => !entry.selectedCrns[comp],
+              );
+              if (missing.length > 0) {
+                unaddedTargets.push({
+                  courseCode: entry.courseCode,
+                  component: missing.length > 1 ? "ALL" : missing[0],
+                });
+              }
+            }
+            const allUnaddedShown =
+              unaddedTargets.length > 0 &&
+              unaddedTargets.every((t) =>
+                gridSectionPickers.some((p) => p.courseCode === t.courseCode),
+              );
+
+            return (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {isEditMode && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={onAutoFitAll}
+                      disabled={plannedCourses.length === 0}
+                      className="whitespace-nowrap rounded-xl bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white shadow-xs transition hover:bg-emerald-700 disabled:opacity-40"
+                      title="Randomly pick conflict-free Lecture, Lab, and Tutorial times across all active courses"
+                    >
+                      Auto-Fit Sections
+                    </button>
+                    {onAutoFitUnselected && (
+                      <button
+                        type="button"
+                        onClick={onAutoFitUnselected}
+                        disabled={plannedCourses.length === 0}
+                        className="whitespace-nowrap rounded-xl border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-40 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70"
+                        title="Randomly pick conflict-free sections only for courses that weren't already on the schedule"
+                      >
+                        Auto-fit Unselected
+                      </button>
+                    )}
+                    {onChangeGridSectionPickers && (
+                      <button
+                        type="button"
+                        disabled={unaddedTargets.length === 0}
+                        onClick={() => {
+                          onChangeGridSectionPickers((prev) => {
+                            if (allUnaddedShown) {
+                              const unaddedSet = new Set(
+                                unaddedTargets.map((t) => t.courseCode),
+                              );
+                              return prev.filter(
+                                (p) => !unaddedSet.has(p.courseCode),
+                              );
+                            }
+                            const existingCodes = new Set(
+                              prev.map((p) => p.courseCode),
+                            );
+                            return [
+                              ...prev,
+                              ...unaddedTargets.filter(
+                                (t) => !existingCodes.has(t.courseCode),
+                              ),
+                            ];
+                          });
+                        }}
+                        className={`whitespace-nowrap rounded-xl border px-2 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
+                          allUnaddedShown
+                            ? "border-sky-400 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200"
+                            : "border-slate-200 bg-white text-slate-700 hover:border-sky-300 hover:bg-sky-50/50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
+                        }`}
+                        title="Show unpicked section options on the timetable grid for all courses missing sections"
+                      >
+                        {allUnaddedShown ? "Hide Unadded" : "Show Unadded"}
+                      </button>
+                    )}
+                  </>
+                )}
+
+                {onChangeGridSectionPickers &&
+                  gridSectionPickers.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => onChangeGridSectionPickers([])}
+                      className="whitespace-nowrap rounded-xl border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-800 transition hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70"
+                      title="Clear all courses currently shown on the timetable grid"
+                    >
+                      Clear Selected ({gridSectionPickers.length})
+                    </button>
+                  )}
+
+                {isEditMode && (
+                  <button
+                    type="button"
+                    onClick={onClearPlanner}
+                    disabled={
+                      plannedCourses.length === 0 && customBlocks.length === 0
+                    }
+                    className="ml-auto whitespace-nowrap rounded-lg border border-rose-200 bg-rose-50 px-2 py-1 text-[11px] font-medium text-rose-700 transition hover:bg-rose-100 disabled:opacity-40 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
+                    title="Clear all planned and exploring courses from the planner"
+                  >
+                    Clear Planner
+                  </button>
+                )}
+              </div>
+            );
+          })()}
       </div>
 
       {effectiveTab === "search" ? (
@@ -1725,7 +1893,14 @@ export function CourseLookupPanel({
                       >
                         {/* Top Header */}
                         <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              toggleExpandDescription(course.courseCode)
+                            }
+                            aria-expanded={isDescExpanded}
+                            className="min-w-0 flex-1 cursor-pointer text-left"
+                          >
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-code text-sm font-semibold text-slate-900 dark:text-slate-100">
                                 {course.courseCode}
@@ -1756,7 +1931,7 @@ export function CourseLookupPanel({
                             <h4 className="mt-0.5 text-xs font-medium text-zinc-800 dark:text-zinc-200">
                               {course.title}
                             </h4>
-                          </div>
+                          </button>
 
                           {/* Fit Badge */}
                           <span
@@ -1770,24 +1945,23 @@ export function CourseLookupPanel({
                           </span>
                         </div>
 
-                        {/* Course Description */}
-                        {course.description && (
-                          <div className="mt-1.5 text-[11px] leading-relaxed text-zinc-600 dark:text-zinc-400">
-                            <p className={isDescExpanded ? "" : "line-clamp-2"}>
-                              {course.description}
-                            </p>
-                            {course.description.length > 120 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  toggleExpandDescription(course.courseCode)
-                                }
-                                className="mt-0.5 text-[10px] font-medium text-blue-600 hover:underline dark:text-blue-400"
-                              >
-                                {isDescExpanded ? "Show less" : "Read more"}
-                              </button>
-                            )}
-                          </div>
+                        {/* Course Description / Official Details */}
+                        {isDescExpanded ? (
+                          renderCourseDetailsDrawer(course)
+                        ) : (
+                          course.description && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                toggleExpandDescription(course.courseCode)
+                              }
+                              className="mt-1.5 block w-full cursor-pointer text-left text-[11px] leading-relaxed text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
+                            >
+                              <p className="line-clamp-2">
+                                {course.description}
+                              </p>
+                            </button>
+                          )
                         )}
 
                         {/* Prerequisites */}
@@ -1950,147 +2124,6 @@ export function CourseLookupPanel({
       ) : (
         /* My Courses Tab (Necessary Planned + Exploring + Custom Blocks) */
         <div className="flex min-h-0 flex-1 flex-col">
-          {isEditMode ? (
-            <div className="space-y-1.5 border-b border-slate-200/80 p-2.5 dark:border-slate-800">
-              <div className="flex flex-wrap items-center gap-1">
-                <button
-                  type="button"
-                  onClick={onAutoFitAll}
-                  disabled={plannedCourses.length === 0}
-                  className="whitespace-nowrap rounded-xl bg-emerald-600 px-2 py-1.5 text-[11px] font-medium text-white shadow-xs transition hover:bg-emerald-700 disabled:opacity-40"
-                  title="Automatically pick conflict-free Lecture, Lab, and Tutorial times across all active courses"
-                >
-                  Auto-Fit Sections
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCustomOpen((v) => !v)}
-                  className={`whitespace-nowrap rounded-xl border px-2 py-1.5 text-[11px] font-medium transition ${
-                    customOpen || isCustomBlockDragMode
-                      ? "border-teal-400 bg-teal-50 text-teal-800 dark:border-teal-800 dark:bg-teal-950/50 dark:text-teal-200"
-                      : "border-slate-200 bg-white text-slate-700 hover:border-sky-300 hover:bg-sky-50/50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200"
-                  }`}
-                >
-                  + Custom Block
-                </button>
-                <button
-                  type="button"
-                  onClick={onClearPlanner}
-                  disabled={
-                    plannedCourses.length === 0 && customBlocks.length === 0
-                  }
-                  className="ml-auto whitespace-nowrap rounded-lg border border-rose-200 bg-rose-50 px-2 py-1.5 text-[11px] font-medium text-rose-700 transition hover:bg-rose-100 disabled:opacity-40 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300"
-                  title="Clear all planned and exploring courses from the planner"
-                >
-                  Clear Planner
-                </button>
-              </div>
-              {(() => {
-                const unaddedTargets: SectionGridPickerTarget[] = [];
-                for (const entry of plannedCourses) {
-                  const c = courseMap.get(entry.courseCode);
-                  if (!c) continue;
-                  const missing = c.requiredComponents.filter(
-                    (comp) => !entry.selectedCrns[comp],
-                  );
-                  if (missing.length > 0) {
-                    unaddedTargets.push({
-                      courseCode: entry.courseCode,
-                      component: missing.length > 1 ? "ALL" : missing[0],
-                    });
-                  }
-                }
-                const allUnaddedShown =
-                  unaddedTargets.length > 0 &&
-                  unaddedTargets.every((t) =>
-                    gridSectionPickers.some(
-                      (p) => p.courseCode === t.courseCode,
-                    ),
-                  );
-                return (
-                  <div className="flex flex-wrap items-center gap-1">
-                    {onChangeGridSectionPickers && (
-                      <button
-                        type="button"
-                        disabled={unaddedTargets.length === 0}
-                        onClick={() => {
-                          onChangeGridSectionPickers((prev) => {
-                            if (allUnaddedShown) {
-                              const unaddedSet = new Set(
-                                unaddedTargets.map((t) => t.courseCode),
-                              );
-                              return prev.filter(
-                                (p) => !unaddedSet.has(p.courseCode),
-                              );
-                            }
-                            const existingCodes = new Set(
-                              prev.map((p) => p.courseCode),
-                            );
-                            return [
-                              ...prev,
-                              ...unaddedTargets.filter(
-                                (t) => !existingCodes.has(t.courseCode),
-                              ),
-                            ];
-                          });
-                        }}
-                        className={`whitespace-nowrap rounded-xl border px-2 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                          allUnaddedShown
-                            ? "border-sky-400 bg-sky-50 text-sky-800 dark:border-sky-800 dark:bg-sky-950/50 dark:text-sky-200"
-                            : "border-slate-200 bg-white text-slate-700 hover:border-sky-300 hover:bg-sky-50/50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
-                        }`}
-                        title="Show unpicked section options on the timetable grid for all courses missing sections"
-                      >
-                        {allUnaddedShown ? "Hide Unadded" : "Show Unadded"}
-                      </button>
-                    )}
-                    {onToggleAllCoursesVisibility && (
-                      <button
-                        type="button"
-                        onClick={onToggleAllCoursesVisibility}
-                        disabled={plannedCourses.length === 0}
-                        className="cursor-pointer whitespace-nowrap rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-[11px] font-medium text-slate-700 transition hover:border-sky-300 hover:bg-sky-50/50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
-                        title={
-                          allCoursesHidden
-                            ? "Show all courses on the grid"
-                            : "Hide all courses from the grid"
-                        }
-                      >
-                        <FixedWidthSwapLabel
-                          label={allCoursesHidden ? "Show All" : "Hide All"}
-                          first="Show All"
-                          second="Hide All"
-                        />
-                      </button>
-                    )}
-                  </div>
-                );
-              })()}
-            </div>
-          ) : (
-            plannedCourses.length > 0 &&
-            onToggleAllCoursesVisibility && (
-              <div className="flex items-center justify-end border-b border-slate-200/80 px-3 py-2 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={onToggleAllCoursesVisibility}
-                  className="cursor-pointer whitespace-nowrap rounded-xl border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:border-sky-300 hover:bg-sky-50/50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
-                  title={
-                    allCoursesHidden
-                      ? "Show all courses on the grid"
-                      : "Hide all courses from the grid"
-                  }
-                >
-                  <FixedWidthSwapLabel
-                    label={allCoursesHidden ? "Show All" : "Hide All"}
-                    first="Show All"
-                    second="Hide All"
-                  />
-                </button>
-              </div>
-            )
-          )}
-
           {isEditMode && (customOpen || isCustomBlockDragMode) && (
             <form
               onSubmit={handleCreateCustomSubmit}
@@ -2230,7 +2263,7 @@ export function CourseLookupPanel({
             </form>
           )}
 
-          <div className="min-h-0 max-h-[680px] flex-1 lg:max-h-none space-y-4 overflow-y-auto p-3 [scrollbar-gutter:stable]">
+          <div className="flex min-h-0 max-h-[680px] flex-1 flex-col gap-3 overflow-y-auto p-2.5 lg:max-h-none">
             {plannedCourses.length === 0 && customBlocks.length === 0 ? (
               <div className="rounded-lg border border-dashed border-zinc-200 p-6 text-center text-xs text-zinc-500 dark:border-zinc-800">
                 <p className="font-medium text-zinc-700 dark:text-zinc-300">
@@ -2248,13 +2281,37 @@ export function CourseLookupPanel({
             ) : (
               <>
                 {plannedOfficial.length > 0 && (
-                  <div className="space-y-2">
-                    <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                      Necessary / Planned Courses ({plannedOfficial.length})
-                    </h3>
+                  <div className="flex flex-1 flex-col gap-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                        Necessary / Planned Courses ({plannedOfficial.length})
+                      </h3>
+                      {onToggleAllCoursesVisibility && (
+                        <button
+                          type="button"
+                          onClick={onToggleAllCoursesVisibility}
+                          className="cursor-pointer whitespace-nowrap rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 transition hover:border-sky-300 hover:bg-sky-50/50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
+                          title={
+                            allCoursesHidden
+                              ? "Show all courses on the grid"
+                              : "Hide all courses from the grid"
+                          }
+                        >
+                          <FixedWidthSwapLabel
+                            label={allCoursesHidden ? "Show All" : "Hide All"}
+                            first="Show All"
+                            second="Hide All"
+                          />
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-1 flex-col gap-2">
                     {plannedOfficial.map((entry) => {
                       const course = courseMap.get(entry.courseCode);
                       const isExpanded = expandedCourses.has(entry.courseCode);
+                      const isDescExpanded = expandedDescriptions.has(
+                        entry.courseCode,
+                      );
                       const style = THEME_STYLES[entry.color];
                       const selectedRmp = getCourseCardRmp(
                         course,
@@ -2264,31 +2321,41 @@ export function CourseLookupPanel({
                       return (
                         <div
                           key={entry.courseCode}
-                          className={`rounded-xl border p-3 shadow-[0_1px_3px_rgba(15,23,42,0.03)] transition ${
+                          className={`flex grow shrink-0 flex-col justify-between rounded-xl border p-2.5 shadow-[0_1px_3px_rgba(15,23,42,0.03)] transition ${
                             entry.hidden
                               ? "border-slate-200 bg-slate-50/80 opacity-60 dark:border-slate-800 dark:bg-slate-900/70"
                               : "border-slate-200/85 bg-white/95 hover:border-sky-300/70 dark:border-slate-800 dark:bg-slate-950/55 dark:hover:border-sky-800/70"
                           }`}
                         >
                           <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span
-                                  className={`h-2.5 w-2.5 rounded-full ${style.accent}`}
-                                />
-                                <span className="font-code text-sm font-semibold text-slate-900 dark:text-slate-100">
-                                  {entry.courseCode}
-                                </span>
-                                {course && (
-                                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
-                                    {course.creditHours} cr
+                            <div className="min-w-0 flex-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  course &&
+                                  toggleExpandDescription(entry.courseCode)
+                                }
+                                aria-expanded={isDescExpanded}
+                                className="w-full cursor-pointer text-left"
+                              >
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={`h-2.5 w-2.5 rounded-full ${style.accent}`}
+                                  />
+                                  <span className="font-code text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                    {entry.courseCode}
                                   </span>
-                                )}
-                                {showRmp && <RmpStarBadge rmp={selectedRmp} />}
-                              </div>
-                              <p className="truncate text-xs text-slate-600 dark:text-slate-400">
-                                {course?.title ?? "Course not offered this term"}
-                              </p>
+                                  {course && (
+                                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                      {course.creditHours} cr
+                                    </span>
+                                  )}
+                                  {showRmp && <RmpStarBadge rmp={selectedRmp} />}
+                                </div>
+                                <p className="truncate text-xs text-slate-600 dark:text-slate-400">
+                                  {course?.title ?? "Course not offered this term"}
+                                </p>
+                              </button>
                               {renderCourseProfTrigger(course, entry, selectedRmp)}
                             </div>
                             <div className="flex shrink-0 items-center gap-1">
@@ -2306,6 +2373,10 @@ export function CourseLookupPanel({
                               )}
                             </div>
                           </div>
+
+                          {course &&
+                            isDescExpanded &&
+                            renderCourseDetailsDrawer(course)}
 
                           {/* Component summary pills */}
                           {course && (
@@ -2333,11 +2404,18 @@ export function CourseLookupPanel({
                                           : "text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/50"
                                       }`}
                                     >
-                                      {gridSectionPickers.some(
-                                        (t) => t.courseCode === entry.courseCode,
-                                      )
-                                        ? "Showing on Grid"
-                                        : "See on Grid"}
+                                      <FixedWidthSwapLabel
+                                        label={
+                                          gridSectionPickers.some(
+                                            (t) =>
+                                              t.courseCode === entry.courseCode,
+                                          )
+                                            ? "Showing on Grid"
+                                            : "See on Grid"
+                                        }
+                                        first="Showing on Grid"
+                                        second="See on Grid"
+                                      />
                                     </button>
                                   )}
                                 <button
@@ -2389,6 +2467,7 @@ export function CourseLookupPanel({
                         </div>
                       );
                     })}
+                    </div>
                   </div>
                 )}
 
@@ -2480,11 +2559,18 @@ export function CourseLookupPanel({
                                           : "text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/50"
                                       }`}
                                     >
-                                      {gridSectionPickers.some(
-                                        (t) => t.courseCode === entry.courseCode,
-                                      )
-                                        ? "Showing on Grid"
-                                        : "See on Grid"}
+                                      <FixedWidthSwapLabel
+                                        label={
+                                          gridSectionPickers.some(
+                                            (t) =>
+                                              t.courseCode === entry.courseCode,
+                                          )
+                                            ? "Showing on Grid"
+                                            : "See on Grid"
+                                        }
+                                        first="Showing on Grid"
+                                        second="See on Grid"
+                                      />
                                     </button>
                                   )}
                                 <button
@@ -2553,140 +2639,12 @@ export function CourseLookupPanel({
         </div>
       )}
 
-      {showRmp && profProfile && typeof document !== "undefined" && createPortal((() => {
-        const rating = profProfile.rmp?.avgRating ?? null;
-        const popoutTone =
-          rating == null
-            ? "border-slate-200/90 bg-white text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            : rating >= 4.5
-              ? "border-yellow-300 bg-yellow-50 text-yellow-950 dark:border-yellow-700/80 dark:bg-yellow-950/95 dark:text-yellow-50"
-              : "border-emerald-300 bg-emerald-50 text-emerald-950 dark:border-emerald-800/80 dark:bg-emerald-950/95 dark:text-emerald-50";
-
-        return (
-          <>
-            <div
-              className="fixed inset-0 z-40"
-              {...profProfileBackdropProps}
-            />
-            <div
-              style={{
-                left: profProfile.anchor.left,
-                top: profProfile.anchor.top,
-                bottom: profProfile.anchor.bottom,
-              }}
-              className={`fixed z-50 max-h-[calc(100vh-24px)] w-[360px] max-w-[calc(100vw-24px)] overflow-y-auto rounded-2xl border p-4 shadow-2xl backdrop-blur-sm ${popoutTone}`}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="text-[10.5px] font-semibold uppercase tracking-wider opacity-75">
-                    Instructor Profile · {profProfile.courseCode}
-                  </div>
-                  <h3 className="mt-0.5 truncate text-sm font-semibold">
-                    {profProfile.name}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setProfProfile(null)}
-                  aria-label="Close professor profile"
-                  className="rounded-lg px-1.5 py-0.5 text-sm opacity-60 hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10"
-                >
-                  ×
-                </button>
-              </div>
-
-              <div className="mt-3 space-y-2.5">
-                <div className="rounded-xl border border-black/10 bg-white/75 p-2.5 dark:border-white/10 dark:bg-black/25">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wider opacity-70">
-                      RateMyProfessors Rating
-                    </div>
-                    {profProfile.rmp?.legacyId && (
-                      <a
-                        href={`https://www.ratemyprofessors.com/professor/${profProfile.rmp.legacyId}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="text-[10.5px] font-medium text-sky-700 hover:underline dark:text-sky-400"
-                      >
-                        View on RMP ↗
-                      </a>
-                    )}
-                  </div>
-                  {profProfile.rmp && profProfile.rmp.avgRating !== null ? (
-                    <div className="mt-1.5 grid grid-cols-3 gap-1.5 text-center">
-                      <div className="rounded-lg bg-white/90 p-1.5 shadow-2xs dark:bg-zinc-900/80">
-                        <div className="text-sm font-bold">
-                          {profProfile.rmp.avgRating.toFixed(1)}
-                        </div>
-                        <div className="text-[9.5px] opacity-70">Quality</div>
-                      </div>
-                      <div className="rounded-lg bg-white/90 p-1.5 shadow-2xs dark:bg-zinc-900/80">
-                        <div className="text-sm font-bold">
-                          {profProfile.rmp.avgDifficulty !== null
-                            ? profProfile.rmp.avgDifficulty.toFixed(1)
-                            : "—"}
-                        </div>
-                        <div className="text-[9.5px] opacity-70">
-                          Difficulty
-                        </div>
-                      </div>
-                      <div className="rounded-lg bg-white/90 p-1.5 shadow-2xs dark:bg-zinc-900/80">
-                        <div className="text-sm font-bold">
-                          {profProfile.rmp.wouldTakeAgainPercent !== null
-                            ? `${Math.round(profProfile.rmp.wouldTakeAgainPercent)}%`
-                            : "—"}
-                        </div>
-                        <div className="text-[9.5px] opacity-70">
-                          Take Again
-                        </div>
-                      </div>
-                      <div className="col-span-3 text-[10.5px] opacity-75">
-                        Based on {profProfile.rmp.numRatings} rating
-                        {profProfile.rmp.numRatings === 1 ? "" : "s"}
-                      </div>
-                    </div>
-                  ) : (
-                    <p className="mt-1 text-xs opacity-75">
-                      No RateMyProfessors rating available.
-                    </p>
-                  )}
-                </div>
-
-                <div className="rounded-xl border border-black/10 bg-white/75 p-2.5 dark:border-white/10 dark:bg-black/25">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wider opacity-70">
-                      Salary (Ontario Sunshine List)
-                    </div>
-                    {(() => {
-                      const latestWithNames = [...profProfile.salaries]
-                        .reverse()
-                        .find((s) => s.firstName && s.lastName);
-                      if (!latestWithNames?.firstName || !latestWithNames?.lastName) {
-                        return null;
-                      }
-                      const toSlug = (v: string) =>
-                        v.trim().toLowerCase().replace(/\s+/g, "-");
-                      const sunshineUrl = `https://www.ontariosunshinelist.com/people/${toSlug(latestWithNames.firstName)}-${toSlug(latestWithNames.lastName)}/ontario-tech-university`;
-                      return (
-                        <a
-                          href={sunshineUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[10.5px] font-medium text-sky-700 hover:underline dark:text-sky-400"
-                        >
-                          View on Sunshine List ↗
-                        </a>
-                      );
-                    })()}
-                  </div>
-                  <SalaryLineChart salaries={profProfile.salaries} />
-                </div>
-              </div>
-            </div>
-          </>
-        );
-      })(), document.body)}
+      {showRmp && (
+        <InstructorProfilePopover
+          profile={profProfile}
+          onClose={() => setProfProfile(null)}
+        />
+      )}
     </aside>
   );
 }

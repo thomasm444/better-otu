@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 
 import { ProfileView } from "@/app/profile/_components/profile-view";
 import { ProfilePreferencesCard } from "@/components/profile-preferences-card";
+import { ShortcutsSettingsCard } from "@/components/shortcuts-settings-card";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
 import type { ProgramSummary } from "@/lib/degree-types";
 import type { StudentProfile } from "@/lib/student-courses";
@@ -185,6 +186,7 @@ export function ProfileDrawer({
               Preferences
             </p>
             <ProfilePreferencesCard />
+            <ShortcutsSettingsCard />
           </div>
 
           <div className="space-y-2">

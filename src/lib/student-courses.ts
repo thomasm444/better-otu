@@ -20,6 +20,7 @@ export interface StudentProfile {
   minor_program_id: string | null;
   onboarding_completed_at: string | null;
   onboarding_skipped_at: string | null;
+  shortcuts?: Record<string, string> | null;
   created_at: string;
   updated_at: string;
 }

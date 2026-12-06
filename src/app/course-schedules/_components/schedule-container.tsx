@@ -1,6 +1,7 @@
 "use client";
 
 import type { User } from "@supabase/supabase-js";
+import { useRouter } from "next/navigation";
 import React, {
   useCallback,
   useEffect,
@@ -22,6 +23,12 @@ import {
   type DegreePlanImportOption,
 } from "@/lib/schedule-storage";
 import { fetchStudentProfileWithPrograms } from "@/lib/student-courses";
+import {
+  formatShortcutDisplay,
+  loadShortcutsFromProfile,
+  matchesShortcutEvent,
+  useShortcuts,
+} from "@/lib/shortcuts";
 import { useAuth } from "@/components/auth-provider";
 import { createClient } from "@/lib/supabase/client";
 
@@ -127,7 +134,14 @@ export function ScheduleContainer({
   const [catalog, setCatalog] = useState<TermScheduleCatalog>(initialCatalog);
   const [loadingTerm, setLoadingTerm] = useState(false);
 
+  const router = useRouter();
   const { user, authReady } = useAuth();
+  const shortcuts = useShortcuts();
+
+  useEffect(() => {
+    if (!authReady || !user?.id) return;
+    void loadShortcutsFromProfile(supabase, user.id).catch(() => {});
+  }, [authReady, user?.id, supabase]);
 
   const [viewMode, setViewMode] = useState<ScheduleViewMode>("combined");
   const [showRmp, setShowRmp] = useState(false);
@@ -138,6 +152,7 @@ export function ScheduleContainer({
   }>({ schedule: null, lookup: null });
   const pendingMobileScrollRef = useRef<number | null>(null);
   const [lookupTabTrigger, setLookupTabTrigger] = useState(0);
+  const [plannedTabTrigger, setPlannedTabTrigger] = useState(0);
 
   const handleSwitchMobileTab = (nextTab: "schedule" | "lookup") => {
     if (nextTab === "lookup") {
@@ -196,6 +211,7 @@ export function ScheduleContainer({
   const gridSectionPickersRef = useRef<SectionGridPickerTarget[]>(gridSectionPickers);
   const customBlocksRef = useRef<ScheduleBlock[]>(customBlocks);
   const blockedSlotsRef = useRef<BlockedTimeSlot[]>(blockedSlots);
+  const completedCoursesRef = useRef<string[]>(completedCourses);
   const undoStackRef = useRef<HistorySnapshot[]>([]);
   const redoStackRef = useRef<HistorySnapshot[]>([]);
 
@@ -214,6 +230,10 @@ export function ScheduleContainer({
   useEffect(() => {
     blockedSlotsRef.current = blockedSlots;
   }, [blockedSlots]);
+
+  useEffect(() => {
+    completedCoursesRef.current = completedCourses;
+  }, [completedCourses]);
 
   useEffect(() => {
     undoStackRef.current = [];
@@ -280,14 +300,48 @@ export function ScheduleContainer({
   const [isBannerModalOpen, setIsBannerModalOpen] = useState(false);
   const bannerExportTriggerRef = useRef<HTMLButtonElement>(null);
   const [syncStatus, setSyncStatus] = useState<
-    "idle" | "saving" | "saved" | "local" | "error"
+    "idle" | "unsaved" | "saving" | "saved" | "local" | "error"
   >("idle");
+  const [syncPillVisible, setSyncPillVisible] = useState(false);
+
+  useEffect(() => {
+    if (syncStatus === "idle" && !loadingTerm) {
+      setSyncPillVisible(false);
+      return;
+    }
+    setSyncPillVisible(true);
+    if (
+      !loadingTerm &&
+      (syncStatus === "saved" || syncStatus === "local")
+    ) {
+      const timer = setTimeout(() => setSyncPillVisible(false), 2200);
+      return () => clearTimeout(timer);
+    }
+  }, [syncStatus, loadingTerm]);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const [canUndo, setCanUndo] = useState(false);
+  const autoFitUnselectedTargetsRef = useRef<Set<string>>(new Set());
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<
+    | { type: "navigate"; href: string }
+    | { type: "term"; nextTerm: string }
+    | null
+  >(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [hydratedKey, setHydratedKey] = useState<string | null>(null);
 
   const hydratedKeyRef = useRef<string | null>(null);
   const userDirtyRef = useRef(false);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedSnapshotRef = useRef<{
+    plannedCourses: PlannedCourseEntry[];
+    blockedSlots: BlockedTimeSlot[];
+    customBlocks: ScheduleBlock[];
+    completedCourses: string[];
+  }>({
+    plannedCourses: [],
+    blockedSlots: [],
+    customBlocks: [],
+    completedCourses: [],
+  });
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const blockMenuRef = useRef<HTMLDivElement>(null);
   const importMenuRef = useRef<HTMLDivElement>(null);
@@ -584,14 +638,47 @@ export function ScheduleContainer({
         nextBlocked = local.blockedSlots;
         nextCustom = local.customBlocks;
         setSyncStatus("local");
-        if (user) {
-          // Promote guest local schedule up to DB on sign-in
-          userDirtyRef.current = true;
-        }
       }
 
+      const mergedBlocked = mergeBlockedSlots(nextBlocked);
+
+      if (
+        !dbState?.hasAnyRows &&
+        local &&
+        user &&
+        (local.plannedCourses.length > 0 ||
+          local.blockedSlots.length > 0 ||
+          local.customBlocks.length > 0)
+      ) {
+        // Promote guest local schedule up to DB on sign-in
+        setSyncStatus("saving");
+        void syncUserTermScheduleToDb(
+          supabase,
+          user.id,
+          activeTerm,
+          nextPlanned,
+          mergedBlocked,
+          nextCustom,
+        )
+          .then(() => {
+            if (!cancelled) setSyncStatus("saved");
+          })
+          .catch((err) => {
+            console.error("Failed to promote guest schedule to Supabase:", err);
+            if (!cancelled) setSyncStatus("error");
+          });
+      }
+
+      savedSnapshotRef.current = {
+        plannedCourses: nextPlanned,
+        blockedSlots: mergedBlocked,
+        customBlocks: nextCustom,
+        completedCourses: mergedCompleted,
+      };
+      setHasUnsavedChanges(false);
+      userDirtyRef.current = false;
       setPlannedCourses(nextPlanned);
-      setBlockedSlots(mergeBlockedSlots(nextBlocked));
+      setBlockedSlots(mergedBlocked);
       setCustomBlocks(nextCustom);
       hydratedKeyRef.current = hydrationKey;
       setHydratedKey(hydrationKey);
@@ -604,60 +691,67 @@ export function ScheduleContainer({
     };
   }, [activeTerm, authReady, user, terms, supabase, courseMap]);
 
-  // Persist changes to localStorage + Supabase (debounced)
+  // Warn before browser tab close / refresh / external navigation when unsaved
   useEffect(() => {
-    const hydrationKey = `${activeTerm}:${user?.id ?? "guest"}`;
-    if (hydratedKeyRef.current !== hydrationKey) return;
-    if (!userDirtyRef.current) return;
-
-    saveLocalTermSchedule(activeTerm, {
-      plannedCourses,
-      blockedSlots,
-      customBlocks,
-      completedCourses,
-    });
-
-    if (!user) {
-      return;
-    }
-
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    const currentUserId = user.id;
-    const termToSave = activeTerm;
-
-    saveTimerRef.current = setTimeout(() => {
-      setSyncStatus("saving");
-      syncUserTermScheduleToDb(
-        supabase,
-        currentUserId,
-        termToSave,
-        plannedCourses,
-        blockedSlots,
-        customBlocks,
-      )
-        .then(() => {
-          setSyncStatus("saved");
-        })
-        .catch((err) => {
-          console.error("Failed to sync schedule to Supabase:", err);
-          setSyncStatus("error");
-        });
-    }, 600);
-
-  return () => {
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+    if (!hasUnsavedChanges) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
     };
-  }, [
-    activeTerm,
-    user,
-    supabase,
-    plannedCourses,
-    blockedSlots,
-    customBlocks,
-    completedCourses,
-  ]);
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [hasUnsavedChanges]);
 
-  const handleTermChange = async (nextTerm: string) => {
+  // Intercept in-app link clicks when there are unsaved changes
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const handleClickCapture = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0) return;
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest("a[href]") as HTMLAnchorElement | null;
+      if (!anchor) return;
+      if (anchor.target && anchor.target !== "_self") return;
+      if (anchor.hasAttribute("download")) return;
+
+      const hrefAttr = anchor.getAttribute("href");
+      if (!hrefAttr || hrefAttr.startsWith("#")) return;
+
+      try {
+        const destUrl = new URL(anchor.href, window.location.href);
+        if (destUrl.origin !== window.location.origin) return;
+        const current = `${window.location.pathname}${window.location.search}`;
+        const next = `${destUrl.pathname}${destUrl.search}`;
+        if (current === next) return;
+
+        e.preventDefault();
+        e.stopPropagation();
+        setPendingLeaveAction({
+          type: "navigate",
+          href: `${destUrl.pathname}${destUrl.search}${destUrl.hash}`,
+        });
+      } catch {
+        // Ignore malformed URLs
+      }
+    };
+    document.addEventListener("click", handleClickCapture, true);
+    return () => document.removeEventListener("click", handleClickCapture, true);
+  }, [hasUnsavedChanges]);
+
+  useEffect(() => {
+    if (!pendingLeaveAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPendingLeaveAction(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingLeaveAction]);
+
+  const performTermChange = async (nextTerm: string) => {
     if (nextTerm === activeTerm) return;
     setHoverPreviewSection(null);
     setGridSectionPickers([]);
@@ -674,33 +768,6 @@ export function ScheduleContainer({
         ...new Set([...(prev[activeTerm] ?? []), ...activePlannedCodes]),
       ],
     }));
-
-    if (userDirtyRef.current) {
-      if (saveTimerRef.current) {
-        clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      saveLocalTermSchedule(activeTerm, {
-        plannedCourses,
-        blockedSlots,
-        customBlocks,
-        completedCourses,
-      });
-      if (user) {
-        try {
-          await syncUserTermScheduleToDb(
-            supabase,
-            user.id,
-            activeTerm,
-            plannedCourses,
-            blockedSlots,
-            customBlocks,
-          );
-        } catch (err) {
-          console.error("Failed to flush schedule before term change:", err);
-        }
-      }
-    }
 
     const cached = catalogCacheRef.current.get(`${nextTerm}:`);
     if (cached) {
@@ -724,6 +791,15 @@ export function ScheduleContainer({
     } finally {
       setLoadingTerm(false);
     }
+  };
+
+  const handleTermChange = (nextTerm: string) => {
+    if (nextTerm === activeTerm) return;
+    if (hasUnsavedChanges) {
+      setPendingLeaveAction({ type: "term", nextTerm });
+      return;
+    }
+    void performTermChange(nextTerm);
   };
 
   const handlePreviewTermChange = async (nextPreviewTerm: string | null) => {
@@ -936,6 +1012,11 @@ export function ScheduleContainer({
     return set;
   }, [plannedCourses, hiddenUnplannedCodes]);
 
+  const pickerBaselineRef = useRef<
+    Map<string, Partial<Record<CourseComponentType, string>>>
+  >(new Map());
+  const wasDirtyBeforePickerRef = useRef(false);
+
   const handleChangeGridSectionPickers = useCallback(
     (
       updater:
@@ -946,7 +1027,35 @@ export function ScheduleContainer({
       setHoverPreviewSection(null);
       const next =
         typeof updater === "function" ? updater(gridSectionPickers) : updater;
+      const prevCodes = new Set(gridSectionPickers.map((t) => t.courseCode));
       const nextCodes = new Set(next.map((t) => t.courseCode));
+
+      if (gridSectionPickers.length === 0 && next.length > 0) {
+        wasDirtyBeforePickerRef.current = userDirtyRef.current;
+      }
+
+      for (const target of next) {
+        if (!prevCodes.has(target.courseCode)) {
+          const entry = plannedCoursesRef.current.find(
+            (e) => e.courseCode === target.courseCode,
+          );
+          pickerBaselineRef.current.set(
+            target.courseCode,
+            entry ? { ...entry.selectedCrns } : {},
+          );
+        }
+      }
+
+      if (next.length === 0) {
+        pickerBaselineRef.current.clear();
+      } else {
+        for (const code of [...pickerBaselineRef.current.keys()]) {
+          if (!nextCodes.has(code)) {
+            pickerBaselineRef.current.delete(code);
+          }
+        }
+      }
+
       setHiddenUnplannedCodes((prev) => {
         if (prev.size === 0) return prev;
         let changed = false;
@@ -965,6 +1074,86 @@ export function ScheduleContainer({
     [gridSectionPickers],
   );
 
+  const handleCommitGridPicker = useCallback(
+    (courseCode?: string, component?: CourseComponentType) => {
+      if (!courseCode) {
+        pickerBaselineRef.current.clear();
+        wasDirtyBeforePickerRef.current = userDirtyRef.current;
+        return;
+      }
+      if (component) {
+        const baseline = pickerBaselineRef.current.get(courseCode);
+        const current = plannedCoursesRef.current.find(
+          (e) => e.courseCode === courseCode,
+        );
+        if (baseline && current) {
+          if (current.selectedCrns[component]) {
+            baseline[component] = current.selectedCrns[component];
+          } else {
+            delete baseline[component];
+          }
+        }
+      } else {
+        pickerBaselineRef.current.delete(courseCode);
+      }
+      wasDirtyBeforePickerRef.current = userDirtyRef.current;
+    },
+    [],
+  );
+
+  const handleRevertGridPicker = useCallback(
+    (courseCode?: string) => {
+      const codesToRevert = courseCode
+        ? pickerBaselineRef.current.has(courseCode)
+          ? [courseCode]
+          : []
+        : [...pickerBaselineRef.current.keys()];
+
+      if (codesToRevert.length === 0) return;
+
+      const revertMap = new Map<
+        string,
+        Partial<Record<CourseComponentType, string>>
+      >();
+      for (const code of codesToRevert) {
+        const baseline = pickerBaselineRef.current.get(code);
+        if (baseline) {
+          revertMap.set(code, { ...baseline });
+        }
+        pickerBaselineRef.current.delete(code);
+      }
+
+      setPlannedCourses((prev) =>
+        prev.map((entry) => {
+          const baseline = revertMap.get(entry.courseCode);
+          return baseline ? { ...entry, selectedCrns: baseline } : entry;
+        }),
+      );
+
+      if (
+        !courseCode &&
+        !wasDirtyBeforePickerRef.current &&
+        pickerBaselineRef.current.size === 0
+      ) {
+        userDirtyRef.current = false;
+        setHasUnsavedChanges(false);
+        undoStackRef.current = [];
+        redoStackRef.current = [];
+        setCanUndo(false);
+        setSyncStatus(
+          user
+            ? "saved"
+            : savedSnapshotRef.current.plannedCourses.length > 0 ||
+                savedSnapshotRef.current.blockedSlots.length > 0 ||
+                savedSnapshotRef.current.customBlocks.length > 0
+              ? "local"
+              : "idle",
+        );
+      }
+    },
+    [user],
+  );
+
   const clearUnplannedHidden = useCallback((courseCode: string) => {
     setHiddenUnplannedCodes((prev) => {
       if (!prev.has(courseCode)) return prev;
@@ -976,8 +1165,99 @@ export function ScheduleContainer({
 
   const markDirty = useCallback(() => {
     userDirtyRef.current = true;
-    setSyncStatus(user ? "saving" : "local");
-  }, [user]);
+    setHasUnsavedChanges(true);
+    setSyncStatus("unsaved");
+  }, []);
+
+  const handleSaveSchedule = useCallback(async (): Promise<boolean> => {
+    const nextPlanned = plannedCoursesRef.current;
+    const nextBlocked = blockedSlotsRef.current;
+    const nextCustom = customBlocksRef.current;
+    const nextCompleted = completedCoursesRef.current;
+
+    saveLocalTermSchedule(activeTerm, {
+      plannedCourses: nextPlanned,
+      blockedSlots: nextBlocked,
+      customBlocks: nextCustom,
+      completedCourses: nextCompleted,
+    });
+
+    if (!user) {
+      savedSnapshotRef.current = {
+        plannedCourses: nextPlanned,
+        blockedSlots: nextBlocked,
+        customBlocks: nextCustom,
+        completedCourses: nextCompleted,
+      };
+      userDirtyRef.current = false;
+      setHasUnsavedChanges(false);
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      setCanUndo(false);
+      autoFitUnselectedTargetsRef.current.clear();
+      setSyncStatus("local");
+      showToast("Schedule saved locally");
+      return true;
+    }
+
+    setSyncStatus("saving");
+    try {
+      await syncUserTermScheduleToDb(
+        supabase,
+        user.id,
+        activeTerm,
+        nextPlanned,
+        nextBlocked,
+        nextCustom,
+      );
+      savedSnapshotRef.current = {
+        plannedCourses: nextPlanned,
+        blockedSlots: nextBlocked,
+        customBlocks: nextCustom,
+        completedCourses: nextCompleted,
+      };
+      userDirtyRef.current = false;
+      setHasUnsavedChanges(false);
+      undoStackRef.current = [];
+      redoStackRef.current = [];
+      setCanUndo(false);
+      autoFitUnselectedTargetsRef.current.clear();
+      setSyncStatus("saved");
+      showToast("Schedule saved");
+      return true;
+    } catch (err) {
+      console.error("Failed to sync schedule to Supabase:", err);
+      setSyncStatus("error");
+      showToast("Failed to save schedule to account (saved locally)");
+      return false;
+    }
+  }, [activeTerm, user, supabase, showToast]);
+
+  const handleDiscardChanges = useCallback(() => {
+    const snapshot = savedSnapshotRef.current;
+    setPlannedCourses(snapshot.plannedCourses);
+    setBlockedSlots(snapshot.blockedSlots);
+    setCustomBlocks(snapshot.customBlocks);
+    setCompletedCourses(snapshot.completedCourses);
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    setCanUndo(false);
+    autoFitUnselectedTargetsRef.current.clear();
+    setGridSectionPickers([]);
+    setHoverPreviewSection(null);
+    userDirtyRef.current = false;
+    setHasUnsavedChanges(false);
+    setSyncStatus(
+      user
+        ? "saved"
+        : snapshot.plannedCourses.length > 0 ||
+            snapshot.blockedSlots.length > 0 ||
+            snapshot.customBlocks.length > 0
+          ? "local"
+          : "idle",
+    );
+    showToast("Changes discarded");
+  }, [user, showToast]);
 
   const pushUndoSnapshot = useCallback(() => {
     undoStackRef.current.push({
@@ -990,6 +1270,7 @@ export function ScheduleContainer({
       undoStackRef.current.shift();
     }
     redoStackRef.current = [];
+    setCanUndo(true);
   }, []);
 
   const handleAddCourse = useCallback(
@@ -1009,6 +1290,7 @@ export function ScheduleContainer({
       pushUndoSnapshot();
       markDirty();
       clearUnplannedHidden(courseCode);
+      autoFitUnselectedTargetsRef.current.delete(courseCode);
       setPlannedCourses((prev) => {
         const existingIdx = prev.findIndex((p) => p.courseCode === courseCode);
         if (existingIdx >= 0) {
@@ -1096,9 +1378,14 @@ export function ScheduleContainer({
   );
 
   const handleSelectSection = useCallback(
-    (courseCode: string, component: CourseComponentType, crn: string) => {
+    (
+      courseCode: string,
+      component: CourseComponentType,
+      crn: string,
+      forceSelect = false,
+    ) => {
       if (!isEditMode) return;
-      applySectionSelection(courseCode, component, crn, false);
+      applySectionSelection(courseCode, component, crn, forceSelect);
     },
     [isEditMode, applySectionSelection],
   );
@@ -1120,6 +1407,7 @@ export function ScheduleContainer({
         prev.filter((t) => t.courseCode !== courseCode),
       );
       clearUnplannedHidden(courseCode);
+      autoFitUnselectedTargetsRef.current.delete(courseCode);
       setPlannedCourses((prev) =>
         prev.filter((entry) => entry.courseCode !== courseCode),
       );
@@ -1127,49 +1415,120 @@ export function ScheduleContainer({
     [markDirty, pushUndoSnapshot, clearUnplannedHidden],
   );
 
-  useEffect(() => {
-    if (!isEditMode) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod || e.altKey || e.key.toLowerCase() !== "z") return;
+  const toggleEditMode = useCallback(() => {
+    if (isEditMode) {
+      setIsEditMode(false);
+      setIsBlockingMode(false);
+      setIsCustomBlockDragMode(false);
+      setBlockMenuOpen(false);
+      setImportMenuOpen(false);
+      if (userDirtyRef.current) {
+        void handleSaveSchedule();
+      }
+    } else {
+      setIsEditMode(true);
+    }
+  }, [isEditMode, handleSaveSchedule]);
 
-      if (e.shiftKey) {
-        const next = redoStackRef.current.pop();
-        if (!next) return;
+  const prevEditModeRef = useRef(false);
+  useEffect(() => {
+    const enteredEditMode = !prevEditModeRef.current && isEditMode;
+    prevEditModeRef.current = isEditMode;
+    if (!enteredEditMode) return;
+
+    const hasUnselectedComponent = plannedCoursesRef.current.some((entry) => {
+      const course = courseMap.get(entry.courseCode);
+      if (!course) return false;
+      return course.requiredComponents.some((comp) => !entry.selectedCrns[comp]);
+    });
+    if (hasUnselectedComponent) {
+      setPlannedTabTrigger((t) => t + 1);
+    }
+  }, [isEditMode, courseMap]);
+
+  useEffect(() => {
+    const binding = shortcuts["schedule.toggleEdit"];
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
+      if (!matchesShortcutEvent(e, binding)) return;
+      if (isCalendarModalOpen || isBannerModalOpen) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (document.querySelector('[aria-modal="true"]')) return;
+
+      e.preventDefault();
+      toggleEditMode();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isCalendarModalOpen, isBannerModalOpen, toggleEditMode, shortcuts]);
+
+  const handleUndo = useCallback(() => {
+    const prev = undoStackRef.current.pop();
+    if (!prev) return;
+    redoStackRef.current.push({
+      plannedCourses: plannedCoursesRef.current,
+      gridSectionPickers: gridSectionPickersRef.current,
+      customBlocks: customBlocksRef.current,
+      blockedSlots: blockedSlotsRef.current,
+    });
+    setCanUndo(undoStackRef.current.length > 0);
+    markDirty();
+    setPlannedCourses(prev.plannedCourses);
+    setGridSectionPickers(prev.gridSectionPickers);
+    setCustomBlocks(prev.customBlocks);
+    setBlockedSlots(prev.blockedSlots);
+    showToast("Undid last change");
+  }, [markDirty, showToast]);
+
+  const handleRedo = useCallback(() => {
+    const next = redoStackRef.current.pop();
+    if (!next) return;
+    undoStackRef.current.push({
+      plannedCourses: plannedCoursesRef.current,
+      gridSectionPickers: gridSectionPickersRef.current,
+      customBlocks: customBlocksRef.current,
+      blockedSlots: blockedSlotsRef.current,
+    });
+    setCanUndo(true);
+    markDirty();
+    setPlannedCourses(next.plannedCourses);
+    setGridSectionPickers(next.gridSectionPickers);
+    setCustomBlocks(next.customBlocks);
+    setBlockedSlots(next.blockedSlots);
+    showToast("Redid schedule change");
+  }, [markDirty, showToast]);
+
+  useEffect(() => {
+    if (!isEditMode && !hasUnsavedChanges) return;
+    const undoBinding = shortcuts["schedule.undo"];
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (matchesShortcutEvent(e, undoBinding)) {
+        if (undoStackRef.current.length === 0) return;
         e.preventDefault();
-        undoStackRef.current.push({
-          plannedCourses: plannedCoursesRef.current,
-          gridSectionPickers: gridSectionPickersRef.current,
-          customBlocks: customBlocksRef.current,
-          blockedSlots: blockedSlotsRef.current,
-        });
-        markDirty();
-        setPlannedCourses(next.plannedCourses);
-        setGridSectionPickers(next.gridSectionPickers);
-        setCustomBlocks(next.customBlocks);
-        setBlockedSlots(next.blockedSlots);
-        showToast("Redid schedule change");
-      } else {
-        const prev = undoStackRef.current.pop();
-        if (!prev) return;
+        handleUndo();
+        return;
+      }
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && !e.altKey && e.shiftKey && e.key.toLowerCase() === "z") {
+        if (redoStackRef.current.length === 0) return;
         e.preventDefault();
-        redoStackRef.current.push({
-          plannedCourses: plannedCoursesRef.current,
-          gridSectionPickers: gridSectionPickersRef.current,
-          customBlocks: customBlocksRef.current,
-          blockedSlots: blockedSlotsRef.current,
-        });
-        markDirty();
-        setPlannedCourses(prev.plannedCourses);
-        setGridSectionPickers(prev.gridSectionPickers);
-        setCustomBlocks(prev.customBlocks);
-        setBlockedSlots(prev.blockedSlots);
-        showToast("Undid last change");
+        handleRedo();
       }
     };
     window.addEventListener("keydown", onKeyDown);
-  return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isEditMode, markDirty, showToast]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isEditMode, hasUnsavedChanges, handleUndo, handleRedo, shortcuts]);
 
   const handleSetCourseMode = useCallback(
     (courseCode: string, mode: "planned" | "exploring") => {
@@ -1238,11 +1597,13 @@ export function ScheduleContainer({
   );
 
   const handleAutoFitAll = useCallback(() => {
+    autoFitUnselectedTargetsRef.current.clear();
     const fitted = autoFitPlannedCourses(
       plannedCourses,
       courseMap,
       blockedSlots,
       customBlocks,
+      { randomize: true },
     );
     if (!fitted) {
       showToast(
@@ -1259,7 +1620,73 @@ export function ScheduleContainer({
           : entry,
       ),
     );
-    showToast("Updated Lecture/Lab/Tutorial sections with zero conflicts.");
+    showToast("Randomized Lecture/Lab/Tutorial sections with zero conflicts.");
+  }, [
+    plannedCourses,
+    courseMap,
+    blockedSlots,
+    customBlocks,
+    pushUndoSnapshot,
+    markDirty,
+    showToast,
+  ]);
+
+  const handleAutoFitUnselected = useCallback(() => {
+    const activeByCode = new Map(
+      plannedCourses.filter((e) => !e.hidden).map((e) => [e.courseCode, e]),
+    );
+
+    // Keep previously tracked unselected targets that are still active, and add any currently incomplete courses
+    const nextTargets = new Set<string>();
+    for (const code of autoFitUnselectedTargetsRef.current) {
+      if (activeByCode.has(code)) nextTargets.add(code);
+    }
+    for (const [code, entry] of activeByCode) {
+      const course = courseMap.get(code);
+      if (!course) continue;
+      const isIncomplete = course.requiredComponents.some(
+        (comp) => !entry.selectedCrns[comp],
+      );
+      if (isIncomplete) nextTargets.add(code);
+    }
+
+    if (nextTargets.size === 0) {
+      showToast("All courses already have sections selected.");
+      return;
+    }
+
+    autoFitUnselectedTargetsRef.current = nextTargets;
+    const lockedCourseCodes = new Set<string>();
+    for (const code of activeByCode.keys()) {
+      if (!nextTargets.has(code)) lockedCourseCodes.add(code);
+    }
+
+    const fitted = autoFitPlannedCourses(
+      plannedCourses,
+      courseMap,
+      blockedSlots,
+      customBlocks,
+      { randomize: true, lockedCourseCodes },
+    );
+    if (!fitted) {
+      showToast(
+        "No conflict-free combination fits with your already-scheduled courses.",
+      );
+      return;
+    }
+
+    pushUndoSnapshot();
+    markDirty();
+    setPlannedCourses((prev) =>
+      prev.map((entry) =>
+        nextTargets.has(entry.courseCode) && fitted[entry.courseCode]
+          ? { ...entry, selectedCrns: fitted[entry.courseCode] }
+          : entry,
+      ),
+    );
+    showToast(
+      `Randomized ${nextTargets.size} unselected course${nextTargets.size === 1 ? "" : "s"}.`,
+    );
   }, [
     plannedCourses,
     courseMap,
@@ -1272,6 +1699,7 @@ export function ScheduleContainer({
 
   const handleRemoveBlockFromGrid = useCallback(
     (block: ScheduleBlock) => {
+      pushUndoSnapshot();
       markDirty();
       if (block.isCustom) {
         setCustomBlocks((prev) => prev.filter((b) => b.id !== block.id));
@@ -1280,20 +1708,18 @@ export function ScheduleContainer({
       const comp =
         block.component ?? (block.type as CourseComponentType | undefined);
       setPlannedCourses((prev) =>
-        prev.flatMap((entry) => {
-          if (entry.courseCode !== block.courseCode) return [entry];
-          if (!comp) return [];
+        prev.map((entry) => {
+          if (entry.courseCode !== block.courseCode || !comp) return entry;
           const nextCrns = { ...entry.selectedCrns };
           delete nextCrns[comp];
-          if (Object.keys(nextCrns).length === 0) return [];
-          return [{ ...entry, selectedCrns: nextCrns }];
+          return { ...entry, selectedCrns: nextCrns };
         }),
       );
       showToast(
-        `Removed ${block.courseCode}${comp ? ` (${comp})` : ""} from schedule`,
+        `Removed ${block.courseCode}${comp ? ` (${comp})` : ""} from timetable`,
       );
     },
-    [markDirty, showToast],
+    [pushUndoSnapshot, markDirty, showToast],
   );
 
   const handleAddCustomBlock = useCallback(
@@ -1353,10 +1779,11 @@ export function ScheduleContainer({
 
   const handleUpdateBlockedSlots = useCallback(
     (updater: (prev: BlockedTimeSlot[]) => BlockedTimeSlot[]) => {
+      pushUndoSnapshot();
       markDirty();
       setBlockedSlots((prev) => mergeBlockedSlots(updater(prev)));
     },
-    [markDirty],
+    [pushUndoSnapshot, markDirty],
   );
 
   const handleCreateBlockedSlot = useCallback(
@@ -1397,25 +1824,26 @@ export function ScheduleContainer({
 
   const handleRemoveBlockedSlot = useCallback(
     (id: string) => {
+      pushUndoSnapshot();
       markDirty();
       setBlockedSlots((prev) => prev.filter((s) => s.id !== id));
     },
-    [markDirty],
+    [pushUndoSnapshot, markDirty],
   );
 
   const handleClearSchedule = useCallback(() => {
     pushUndoSnapshot();
     markDirty();
-    setPlannedCourses([]);
+    setPlannedCourses((prev) =>
+      prev.map((entry) => ({ ...entry, selectedCrns: {} })),
+    );
     setCustomBlocks([]);
     setBlockedSlots([]);
     setHoverPreviewSection(null);
     setGridSectionPickers([]);
-    setHiddenUnplannedCodes(new Set());
-    setDismissedTempCompleted(new Set());
-    setTermPlannedCodesMap((prev) => ({ ...prev, [activeTerm]: [] }));
-    showToast("Cleared schedule and blocked times.");
-  }, [activeTerm, pushUndoSnapshot, markDirty, showToast]);
+    autoFitUnselectedTargetsRef.current.clear();
+    showToast("Cleared classes and blocked times from timetable.");
+  }, [pushUndoSnapshot, markDirty, showToast]);
 
   const handleClearPlanner = useCallback(() => {
     pushUndoSnapshot();
@@ -1482,6 +1910,7 @@ export function ScheduleContainer({
     }
 
     setPlannedCourses((prev) => [...prev, ...imported]);
+    setPlannedTabTrigger((t) => t + 1);
 
     showToast(
       `Imported ${imported.length} course${imported.length === 1 ? "" : "s"} and prerequisites from ${plan.label}`,
@@ -1566,10 +1995,10 @@ export function ScheduleContainer({
       </div>
 
       {/* Main 2/3 Left Schedule + 1/3 Right Course Lookup Grid */}
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-start">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-stretch">
         {/* Left 2/3: Schedule & Controls */}
         <section
-          className={`space-y-3.5 lg:col-span-8 ${
+          className={`space-y-3.5 lg:col-span-8 lg:flex lg:flex-col ${
             mobileTab === "schedule" ? "block" : "hidden lg:block"
           }`}
         >
@@ -1651,35 +2080,67 @@ export function ScheduleContainer({
 
             <div className="flex flex-wrap items-center gap-1.5">
               {/* Edit Schedule Toggle */}
-              <button
-                type="button"
-                aria-pressed={isEditMode}
-                aria-label={isEditMode ? "Done editing" : "Edit schedule"}
-                title={
-                  isEditMode
-                    ? "Done editing schedule"
-                    : "Edit schedule"
-                }
-                onClick={() => {
-                  setIsEditMode((prev) => {
-                    const next = !prev;
-                    if (!next) {
-                      setIsBlockingMode(false);
-                      setIsCustomBlockDragMode(false);
-                      setBlockMenuOpen(false);
-                      setImportMenuOpen(false);
+              {(() => {
+                const editKeyLabel = formatShortcutDisplay(
+                  shortcuts["schedule.toggleEdit"],
+                ).toLowerCase();
+                return (
+                  <button
+                    type="button"
+                    aria-pressed={isEditMode}
+                    aria-label={isEditMode ? "Done editing" : "Edit schedule"}
+                    title={
+                      isEditMode
+                        ? `Done editing schedule (${editKeyLabel})`
+                        : `Edit schedule (${editKeyLabel})`
                     }
-                    return next;
-                  });
-                }}
-                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  isEditMode
-                    ? "border-accent bg-accent text-accent-fg hover:bg-accent-hover"
-                    : "border-line bg-surface text-ink-secondary hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
-                }`}
-              >
-                <span>{isEditMode ? "Done editing" : "Edit schedule"}</span>
-              </button>
+                    onClick={toggleEditMode}
+                    className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                      isEditMode
+                        ? "border-accent bg-accent text-accent-fg hover:bg-accent-hover"
+                        : "border-line bg-surface text-ink-secondary hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
+                    }`}
+                  >
+                    <span>
+                      {isEditMode
+                        ? `Done editing (${editKeyLabel})`
+                        : `Edit schedule (${editKeyLabel})`}
+                    </span>
+                  </button>
+                );
+              })()}
+
+              {hasUnsavedChanges && (
+                <>
+                  {canUndo && (
+                    <button
+                      type="button"
+                      disabled={syncStatus === "saving"}
+                      onClick={handleUndo}
+                      title={`Undo last change (${formatShortcutDisplay(shortcuts["schedule.undo"])})`}
+                      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      <span>Undo</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={syncStatus === "saving"}
+                    onClick={() => void handleSaveSchedule()}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-positive px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span>{syncStatus === "saving" ? "Saving..." : "Save changes"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncStatus === "saving"}
+                    onClick={handleDiscardChanges}
+                    className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-danger-line bg-danger-soft px-2.5 py-1.5 text-xs font-medium text-danger transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span>Discard</span>
+                  </button>
+                </>
+              )}
 
               {/* Export to Add/Drop (Banner) */}
               <button
@@ -1710,267 +2171,6 @@ export function ScheduleContainer({
               </button>
             </div>
           </div>
-
-          {isEditMode && (
-            <div className="flex flex-wrap items-center justify-end gap-2">
-                  {/* Block Times Menu */}
-                  <div className="relative" ref={blockMenuRef}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setImportMenuOpen(false);
-                        setBlockMenuOpen((v) => !v);
-                      }}
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                        isBlockingMode || blockedSlots.length > 0
-                          ? "border-danger-line bg-danger-soft text-danger"
-                          : "border-line bg-surface text-ink-secondary hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
-                      }`}
-                    >
-                      <span>Block Times</span>
-                      {blockedSlots.length > 0 && (
-                        <span className="rounded-md bg-danger px-1.5 font-mono text-[10px] font-medium text-white tabular-nums">
-                          {blockedSlots.length}
-                        </span>
-                      )}
-                    </button>
-
-                    {blockMenuOpen && (
-                      <div className="absolute left-0 z-40 mt-2 w-72 max-w-[calc(100vw-2rem)] rounded-xl border border-line bg-surface p-3 text-xs shadow-[var(--shadow-lg)]">
-                        <div className="flex items-center justify-between border-b border-line-subtle pb-2">
-                          <span className="font-medium text-ink">
-                            Block unavailable times
-                          </span>
-                          {blockedSlots.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                markDirty();
-                                setBlockedSlots([]);
-                              }}
-                              className="text-xs text-danger hover:underline"
-                            >
-                              Clear all
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Grid drag-to-block toggle */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsBlockingMode((v) => {
-                              const next = !v;
-                              if (next) setIsCustomBlockDragMode(false);
-                              return next;
-                            });
-                            setBlockMenuOpen(false);
-                          }}
-                          className={`mt-2 w-full rounded-lg border px-2.5 py-1.5 text-left font-medium transition-colors ${
-                            isBlockingMode
-                              ? "border-danger-line bg-danger-soft text-danger"
-                              : "border-line bg-surface-subtle text-ink-secondary hover:border-line-strong hover:text-ink"
-                          }`}
-                        >
-                          {isBlockingMode
-                            ? "Drag-to-block grid mode active"
-                            : "Drag on grid to block times"}
-                        </button>
-
-                        {/* Quick Presets */}
-                        <div className="mt-2.5 space-y-1">
-                          <p className="text-[11px] font-medium text-ink-muted">
-                            Quick presets
-                          </p>
-                          {TIME_BLOCK_PRESETS.map((preset) => (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              onClick={() => handleApplyBlockPreset(preset)}
-                              className="block w-full rounded-md px-2 py-1 text-left text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
-                            >
-                              + {preset.label}
-                            </button>
-                          ))}
-                        </div>
-
-                        {/* Custom Time Block Form */}
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            handleCreateBlockedSlot(
-                              blkDay,
-                              blkStart,
-                              blkEnd,
-                              blkLabel.trim() || "Blocked",
-                            );
-                            setBlockMenuOpen(false);
-                          }}
-                          className="mt-3 space-y-2 border-t border-line-subtle pt-2.5"
-                        >
-                          <p className="text-[11px] font-medium text-ink-muted">
-                            Custom block
-                          </p>
-                          <div className="grid grid-cols-2 gap-1.5">
-                            <select
-                              value={blkDay}
-                              onChange={(e) =>
-                                setBlkDay(e.target.value as DayOfWeek)
-                              }
-                              className="rounded-lg border border-line bg-surface px-2 py-1 text-ink focus:border-accent focus:outline-none"
-                            >
-                              {DAYS_OF_WEEK.map((d) => (
-                                <option key={d.key} value={d.key}>
-                                  {d.fullLabel}
-                                </option>
-                              ))}
-                            </select>
-                            <input
-                              type="text"
-                              value={blkLabel}
-                              onChange={(e) => setBlkLabel(e.target.value)}
-                              placeholder="Reason (Work)"
-                              className="rounded-lg border border-line bg-surface px-2 py-1 text-ink placeholder:text-ink-muted focus:border-accent focus:outline-none"
-                            />
-                          </div>
-                          <div className="grid grid-cols-2 gap-1.5">
-                            <input
-                              type="time"
-                              value={blkStart}
-                              onChange={(e) => setBlkStart(e.target.value)}
-                              className="rounded-lg border border-line bg-surface px-2 py-1 text-ink focus:border-accent focus:outline-none"
-                            />
-                            <input
-                              type="time"
-                              value={blkEnd}
-                              onChange={(e) => setBlkEnd(e.target.value)}
-                              className="rounded-lg border border-line bg-surface px-2 py-1 text-ink focus:border-accent focus:outline-none"
-                            />
-                          </div>
-                          <button
-                            type="submit"
-                            className="w-full rounded-lg bg-danger py-1.5 font-medium text-white transition-opacity hover:opacity-90"
-                          >
-                            Add time block
-                          </button>
-                        </form>
-                      </div>
-                    )}
-                  </div>
-
-                  {isBlockingMode && (
-                    <button
-                      type="button"
-                      onClick={() => setIsBlockingMode(false)}
-                      className="rounded-lg bg-danger px-2.5 py-1.5 text-xs font-medium text-white transition-opacity hover:opacity-90"
-                    >
-                      Done Blocking
-                    </button>
-                  )}
-
-                  {isCustomBlockDragMode && (
-                    <button
-                      type="button"
-                      onClick={() => setIsCustomBlockDragMode(false)}
-                      className="rounded-lg bg-accent px-2.5 py-1.5 text-xs font-medium text-accent-fg transition-colors hover:bg-accent-hover"
-                    >
-                      Done Custom Block
-                    </button>
-                  )}
-
-                  {/* Import from Degree Plan Picker */}
-                  {degreePlanOptions.length > 0 && (
-                    <div className="relative" ref={importMenuRef}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setBlockMenuOpen(false);
-                          setImportMenuOpen((v) => !v);
-                        }}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
-                        title={`Choose a saved Degree Plan to import courses for ${catalog.termLabel}`}
-                      >
-                        <span>Import Degree Plan</span>
-                        <span className="rounded-md bg-accent-soft px-1.5 font-mono text-[10px] font-medium text-accent-ink tabular-nums">
-                          {degreePlanOptions.length}
-                        </span>
-                      </button>
-
-                      {importMenuOpen && (
-                        <div className="absolute right-0 z-40 mt-2 max-h-80 w-80 max-w-[calc(100vw-2rem)] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)]">
-                          <div className="border-b border-line-subtle px-3 py-2">
-                            <p className="text-xs font-medium text-ink">
-                              Import Degree Plan ({degreePlanOptions.length})
-                            </p>
-                            <p className="text-[11px] text-ink-muted">
-                              Pick a plan to import {catalog.termLabel} courses
-                            </p>
-                          </div>
-
-                          <div className="divide-y divide-line-subtle">
-                            {degreePlanOptions.map((plan) => (
-                              <button
-                                key={plan.id}
-                                type="button"
-                                onClick={() => handleImportFromDegreePlan(plan)}
-                                className="flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors hover:bg-surface-subtle"
-                              >
-                                <div className="flex items-start justify-between gap-2">
-                                  <span className="text-xs font-medium text-ink">
-                                    {plan.label}
-                                  </span>
-                                  <span
-                                    className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                                      plan.termCourseCodes.length > 0
-                                        ? "bg-positive-soft text-positive"
-                                        : "bg-surface-subtle text-ink-muted"
-                                    }`}
-                                  >
-                                    {plan.termCourseCodes.length} in{" "}
-                                    {catalog.termLabel}
-                                  </span>
-                                </div>
-
-                                <span className="text-[11px] text-ink-muted">
-                                  {plan.catalogYear
-                                    ? `${plan.catalogYear} plan · `
-                                    : ""}
-                                  Start {plan.startYear} · {plan.totalCourseCount}{" "}
-                                  total{" "}
-                                  {plan.totalCourseCount === 1
-                                    ? "course"
-                                    : "courses"}
-                                </span>
-
-                                <span className="line-clamp-2 text-[11px] text-ink-secondary">
-                                  {plan.termCourseCodes.length > 0
-                                    ? plan.termCourseCodes.join(", ")
-                                    : `No courses scheduled for ${catalog.termLabel}`}
-                                </span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Clear Schedule */}
-                  <button
-                    type="button"
-                    onClick={handleClearSchedule}
-                    disabled={
-                      plannedCourses.length === 0 &&
-                      customBlocks.length === 0 &&
-                      blockedSlots.length === 0
-                    }
-                    className="rounded-lg border border-danger-line bg-surface px-2.5 py-1.5 text-xs font-medium text-danger transition-colors hover:bg-danger-soft disabled:opacity-40"
-                    title="Clear all courses, custom blocks, and blocked times from this semester schedule"
-                  >
-                    Clear Schedule
-                  </button>
-            </div>
-          )}
 
           {!catalog.hasOfficialCourses &&
             (catalog.isPreview ||
@@ -2031,20 +2231,20 @@ export function ScheduleContainer({
             )}
 
           {/* Status & Summary Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3.5 py-2 text-xs shadow-[var(--shadow-sm)]">
+          <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3.5 py-1.5 text-xs shadow-[var(--shadow-sm)]">
             <div className="flex flex-wrap items-center gap-3">
-              <span className="font-medium text-ink tabular-nums">
+              <span className="font-medium leading-5 text-ink tabular-nums">
                 {plannedCourses.filter((c) => c.mode === "planned").length}{" "}
                 planned ({totalPlannedCredits} cr)
               </span>
               {plannedCourses.some((c) => c.mode === "exploring") && (
-                <span className="rounded-md border border-dashed border-warning-line bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning">
+                <span className="rounded-md border border-dashed border-warning-line bg-warning-soft px-2 py-0.5 text-[11px] font-medium leading-4 text-warning">
                   {plannedCourses.filter((c) => c.mode === "exploring").length}{" "}
                   exploring (tentative)
                 </span>
               )}
               {conflictCount > 0 && (
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-danger-soft px-2 py-0.5 text-[11px] font-medium text-danger">
+                <span className="inline-flex items-center gap-1.5 rounded-md bg-danger-soft px-2 py-0.5 text-[11px] font-medium leading-4 text-danger">
                   <span className="h-1.5 w-1.5 rounded-full bg-danger" />
                   {conflictCount} conflicting{" "}
                   {conflictCount === 1 ? "block" : "blocks"}
@@ -2062,7 +2262,7 @@ export function ScheduleContainer({
   return (
                   <span
                     title={`0 seats available: ${fullCourses.join(", ")}`}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-warning-line bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-warning-line bg-warning-soft px-2 py-0.5 text-[11px] font-medium leading-4 text-warning tabular-nums"
                   >
                     <span className="h-1.5 w-1.5 rounded-full bg-warning" />
                     {fullCourses.length}{" "}
@@ -2072,21 +2272,146 @@ export function ScheduleContainer({
               })()}
             </div>
 
-            <div className="flex items-center gap-2 text-[11px] text-ink-muted">
-              {loadingTerm && <span>Loading {activeTerm}...</span>}
-              {syncStatus === "saving" && <span>Saving to account...</span>}
-              {syncStatus === "saved" && (
-                <span className="text-positive">
-                  Saved to DB
-                </span>
-              )}
-              {syncStatus === "local" && (
-                <span>Saved locally (sign in for DB &amp; live sync)</span>
-              )}
-              {syncStatus === "error" && (
-                <span className="text-danger">Sync error (saved locally)</span>
-              )}
-            </div>
+            {isEditMode && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {/* Block Times (direct drag-to-block toggle) */}
+                <div className="relative" ref={blockMenuRef}>
+                  <button
+                    type="button"
+                    aria-pressed={isBlockingMode}
+                    onClick={() => {
+                      setImportMenuOpen(false);
+                      setBlockMenuOpen(false);
+                      setIsBlockingMode((v) => {
+                        const next = !v;
+                        if (next) setIsCustomBlockDragMode(false);
+                        return next;
+                      });
+                    }}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      isBlockingMode
+                        ? "border-danger bg-danger text-white hover:opacity-90"
+                        : blockedSlots.length > 0
+                          ? "border-danger-line bg-danger-soft text-danger"
+                          : "border-line bg-surface text-ink-secondary hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
+                    }`}
+                  >
+                    <span>
+                      {isBlockingMode ? "Done Blocking" : "Block Times"}
+                    </span>
+                    {!isBlockingMode && blockedSlots.length > 0 && (
+                      <span className="rounded-md bg-danger px-1.5 font-mono text-[10px] font-medium text-white tabular-nums">
+                        {blockedSlots.length}
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                {isCustomBlockDragMode && (
+                  <button
+                    type="button"
+                    onClick={() => setIsCustomBlockDragMode(false)}
+                    className="rounded-lg bg-accent px-2.5 py-1 text-xs font-medium text-accent-fg transition-colors hover:bg-accent-hover"
+                  >
+                    Done Custom Block
+                  </button>
+                )}
+
+                {/* Import from Degree Plan Picker */}
+                {degreePlanOptions.length > 0 && (
+                  <div className="relative" ref={importMenuRef}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBlockMenuOpen(false);
+                        setImportMenuOpen((v) => !v);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink"
+                      title={`Choose a saved Degree Plan to import courses for ${catalog.termLabel}`}
+                    >
+                      <span>Import Degree Plan</span>
+                      <span className="rounded-md bg-accent-soft px-1.5 font-mono text-[10px] font-medium text-accent-ink tabular-nums">
+                        {degreePlanOptions.length}
+                      </span>
+                    </button>
+
+                    {importMenuOpen && (
+                      <div className="absolute right-0 z-40 mt-2 max-h-80 w-80 max-w-[calc(100vw-2rem)] overflow-auto rounded-xl border border-line bg-surface shadow-[var(--shadow-lg)]">
+                        <div className="border-b border-line-subtle px-3 py-2">
+                          <p className="text-xs font-medium text-ink">
+                            Import Degree Plan ({degreePlanOptions.length})
+                          </p>
+                          <p className="text-[11px] text-ink-muted">
+                            Pick a plan to import {catalog.termLabel} courses
+                          </p>
+                        </div>
+
+                        <div className="divide-y divide-line-subtle">
+                          {degreePlanOptions.map((plan) => (
+                            <button
+                              key={plan.id}
+                              type="button"
+                              onClick={() => handleImportFromDegreePlan(plan)}
+                              className="flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors hover:bg-surface-subtle"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="text-xs font-medium text-ink">
+                                  {plan.label}
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                    plan.termCourseCodes.length > 0
+                                      ? "bg-positive-soft text-positive"
+                                      : "bg-surface-subtle text-ink-muted"
+                                  }`}
+                                >
+                                  {plan.termCourseCodes.length} in{" "}
+                                  {catalog.termLabel}
+                                </span>
+                              </div>
+
+                              <span className="text-[11px] text-ink-muted">
+                                {plan.catalogYear
+                                  ? `${plan.catalogYear} plan · `
+                                  : ""}
+                                Start {plan.startYear} · {plan.totalCourseCount}{" "}
+                                total{" "}
+                                {plan.totalCourseCount === 1
+                                  ? "course"
+                                  : "courses"}
+                              </span>
+
+                              <span className="line-clamp-2 text-[11px] text-ink-secondary">
+                                {plan.termCourseCodes.length > 0
+                                  ? plan.termCourseCodes.join(", ")
+                                  : `No courses scheduled for ${catalog.termLabel}`}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Clear Schedule */}
+                <button
+                  type="button"
+                  onClick={handleClearSchedule}
+                  disabled={
+                    !plannedCourses.some(
+                      (c) => Object.keys(c.selectedCrns).length > 0,
+                    ) &&
+                    customBlocks.length === 0 &&
+                    blockedSlots.length === 0
+                  }
+                  className="rounded-lg border border-danger-line bg-surface px-2.5 py-1 text-xs font-medium text-danger transition-colors hover:bg-danger-soft disabled:opacity-40"
+                  title="Clear all scheduled class times, custom blocks, and blocked times from the timetable (keeps your courses in My Courses)"
+                >
+                  Clear Schedule
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Async / Unscheduled Sections Bar */}
@@ -2150,10 +2475,13 @@ export function ScheduleContainer({
             onChangeGridSectionPickers={(updater) =>
               handleChangeGridSectionPickers(updater, false)
             }
+            onCommitGridPicker={handleCommitGridPicker}
+            onRevertGridPicker={handleRevertGridPicker}
             hiddenCourseCodes={hiddenCourseCodes}
             onToggleCourseVisibility={handleToggleCourseVisibility}
             isEditMode={isEditMode}
             showRmp={showRmp}
+            salariesByRmpId={catalog.salariesByRmpId}
             fitToHeight={true}
             isBlockingMode={isBlockingMode}
             onCreateBlockedSlot={(d, s, e, l) =>
@@ -2168,6 +2496,7 @@ export function ScheduleContainer({
             onRemoveBlock={handleRemoveBlockFromGrid}
             onSelectSection={handleSelectSection}
             onEnableEditModeAndSelectSection={handleEnableEditModeAndSelectSection}
+            onEnableEditMode={() => setIsEditMode(true)}
             onPromoteCourse={(code) => handleSetCourseMode(code, "planned")}
             onInspectCourse={(code) => {
               setFocusedCourseCode(code);
@@ -2209,7 +2538,7 @@ export function ScheduleContainer({
 
         {/* Right 1/3: Combined Course Lookup, Exploration & Section Planner */}
         <div
-          className={`lg:col-span-4 lg:sticky lg:top-[calc(var(--site-nav-height,2.75rem)+5.25rem)] ${
+          className={`lg:col-span-4 lg:h-[calc(100dvh-var(--site-nav-height,2.75rem)-var(--site-footer-height,2.5rem)-2.75rem)] lg:min-h-[580px] lg:max-h-[860px] ${
             mobileTab === "lookup" ? "block" : "hidden lg:block"
           }`}
         >
@@ -2241,6 +2570,7 @@ export function ScheduleContainer({
             onToggleAllCoursesVisibility={handleToggleAllCoursesVisibility}
             onChangeCourseColor={handleChangeCourseColor}
             onAutoFitAll={handleAutoFitAll}
+            onAutoFitUnselected={handleAutoFitUnselected}
             onAddCustomBlock={handleAddCustomBlock}
             onRemoveCustomBlock={handleRemoveCustomBlock}
             onClearCustomBlocks={handleClearCustomBlocks}
@@ -2259,6 +2589,7 @@ export function ScheduleContainer({
             showRmp={showRmp}
             defaultYearOfStudy={userYearOfStudy}
             searchTabTrigger={lookupTabTrigger}
+            plannedTabTrigger={plannedTabTrigger}
             onSelectPreviewTerm={(pt) => void handlePreviewTermChange(pt)}
             loadingPreviewTerm={loadingTerm}
           />
@@ -2284,6 +2615,117 @@ export function ScheduleContainer({
         userId={user?.id ?? null}
         activeCrns={activeCrns}
       />
+
+      {/* Unsaved Changes Leave Confirmation Modal */}
+      {pendingLeaveAction && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="unsaved-leave-title"
+          onClick={() => setPendingLeaveAction(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-line bg-surface p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h2
+              id="unsaved-leave-title"
+              className="text-base font-semibold text-ink"
+            >
+              Unsaved schedule changes
+            </h2>
+            <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
+              You have unsaved changes to your schedule. Do you want to save
+              them before leaving, or discard them?
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingLeaveAction(null)}
+                className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
+              >
+                Stay
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = pendingLeaveAction;
+                  handleDiscardChanges();
+                  setPendingLeaveAction(null);
+                  if (action.type === "navigate") {
+                    router.push(action.href);
+                  } else {
+                    void performTermChange(action.nextTerm);
+                  }
+                }}
+                className="rounded-lg border border-danger-line bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:opacity-90"
+              >
+                Discard &amp; leave
+              </button>
+              <button
+                type="button"
+                disabled={syncStatus === "saving"}
+                onClick={async () => {
+                  const action = pendingLeaveAction;
+                  const saved = await handleSaveSchedule();
+                  if (!saved) return;
+                  setPendingLeaveAction(null);
+                  if (action.type === "navigate") {
+                    router.push(action.href);
+                  } else {
+                    void performTermChange(action.nextTerm);
+                  }
+                }}
+                className="rounded-lg bg-brand px-3 py-1.5 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {syncStatus === "saving" ? "Saving..." : "Save & leave"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Top Transaction-Style Sync Status Popup */}
+      <div
+        aria-live="polite"
+        className={`pointer-events-none fixed top-3.5 left-1/2 z-50 -translate-x-1/2 transition-all duration-300 ease-out ${
+          syncPillVisible
+            ? "translate-y-0 scale-100 opacity-100"
+            : "-translate-y-2.5 scale-95 opacity-0"
+        }`}
+      >
+        <div className="inline-flex items-center gap-2 rounded-full border border-line bg-surface/95 px-3.5 py-1.5 text-xs font-medium shadow-lg backdrop-blur-md">
+          <span
+            className={`h-2 w-2 rounded-full ${
+              loadingTerm || syncStatus === "saving"
+                ? "animate-pulse bg-sky-500"
+                : syncStatus === "unsaved"
+                  ? "bg-warning"
+                  : syncStatus === "error"
+                    ? "bg-danger"
+                    : syncStatus === "saved"
+                      ? "bg-positive"
+                      : "bg-ink-muted"
+            }`}
+          />
+          <span className="text-ink">
+            {loadingTerm
+              ? `Loading ${activeTerm}...`
+              : syncStatus === "unsaved"
+                ? "Unsaved changes"
+                : syncStatus === "saving"
+                  ? "Saving to DB..."
+                  : syncStatus === "saved"
+                    ? "Saved to DB"
+                    : syncStatus === "local"
+                      ? "Saved locally"
+                      : syncStatus === "error"
+                        ? "Sync error (saved locally)"
+                        : ""}
+          </span>
+        </div>
+      </div>
 
       {/* Toast Notification */}
       {toastMsg && (

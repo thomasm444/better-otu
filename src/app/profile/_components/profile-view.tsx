@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import React, { useEffect, useMemo, useState } from "react";
 
 import { ProfilePreferencesCard } from "@/components/profile-preferences-card";
+import { ShortcutsSettingsCard } from "@/components/shortcuts-settings-card";
 import {
   mergeProgramsPreferringCatalogYear,
   ProgramCombobox,
@@ -515,8 +516,9 @@ export function ProfileView({
             </p>
           </header>
 
-          <div className="mt-6">
+          <div className="mt-6 space-y-6">
             <ProfilePreferencesCard />
+            <ShortcutsSettingsCard />
           </div>
         </>
       )}

@@ -690,6 +690,7 @@ export async function getTermScheduleCatalog(
       hoursLecture: cat?.hours_lecture ?? null,
       hoursLaboratory: cat?.hours_laboratory ?? null,
       hoursTutorial: cat?.hours_tutorial ?? null,
+      calendarUrl: cat?.calendar_url ?? null,
       sections,
       requiredComponents,
       isLectureOnly,

@@ -145,6 +145,7 @@ export interface ScheduleCourseGroup {
   hoursLecture: string | null;
   hoursLaboratory: string | null;
   hoursTutorial: string | null;
+  calendarUrl: string | null;
   sections: ScheduleSection[];
   requiredComponents: CourseComponentType[];
   isLectureOnly: boolean;
@@ -426,6 +427,13 @@ export interface WeekScheduleProps {
       | SectionGridPickerTarget[]
       | ((prev: SectionGridPickerTarget[]) => SectionGridPickerTarget[]),
   ) => void;
+  /** Commit current grid picker selections (called on Enter / Ctrl+Click) */
+  onCommitGridPicker?: (
+    courseCode?: string,
+    component?: CourseComponentType,
+  ) => void;
+  /** Revert unconfirmed grid picker selections (called on Escape / Cancel) */
+  onRevertGridPicker?: (courseCode?: string) => void;
   /** Set of course codes currently hidden from the timetable grid */
   hiddenCourseCodes?: Set<string>;
   /** Callback to toggle a course's visibility (Hide / Show) on the grid */
@@ -434,6 +442,8 @@ export interface WeekScheduleProps {
   isEditMode?: boolean;
   /** Whether RateMyProfessors ratings are shown (default: false) */
   showRmp?: boolean;
+  /** Professor salary records keyed by RMP legacyId or full name */
+  salariesByRmpId?: Record<string, ProfessorSalaryRecord[]>;
   /** Earliest start hour on the grid (default: 8 = 8:00 AM) */
   startHour?: number;
   /** Latest end hour on the grid (default: 22 = 10:00 PM) */
@@ -445,6 +455,7 @@ export interface WeekScheduleProps {
     courseCode: string,
     component: CourseComponentType,
     crn: string,
+    forceSelect?: boolean,
   ) => void;
   /** Callback when user confirms adding a section from View Mode (enables Edit Mode + selects section) */
   onEnableEditModeAndSelectSection?: (
@@ -452,6 +463,8 @@ export interface WeekScheduleProps {
     component: CourseComponentType,
     crn: string,
   ) => void;
+  /** Callback to enter Edit Mode (e.g. double-tapping the schedule in View Mode) */
+  onEnableEditMode?: () => void;
   /** Callback to promote an exploring course to planned */
   onPromoteCourse?: (courseCode: string) => void;
   /** Callback to focus a course in the right-hand lookup panel */
@@ -950,14 +963,53 @@ export function findValidSectionComboForCourse(
   return out;
 }
 
+function shuffleInPlace<T>(arr: T[]): T[] {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
 export function autoFitPlannedCourses(
   entries: PlannedCourseEntry[],
   courseMap: Map<string, ScheduleCourseGroup>,
   blockedSlots: BlockedTimeSlot[],
   customBlocks: ScheduleBlock[] = [],
+  options?: {
+    randomize?: boolean;
+    lockedCourseCodes?: Set<string>;
+  },
 ): Record<string, Record<string, string>> | null {
+  const randomize = Boolean(options?.randomize);
+  const lockedCourseCodes = options?.lockedCourseCodes;
+
   const activeEntries = entries.filter((e) => !e.hidden);
-  const resolved = activeEntries
+  const runningBlocks: ScheduleBlock[] = customBlocks.filter(
+    (b) => b.mode !== "preview",
+  );
+
+  const unlockedEntries: PlannedCourseEntry[] = [];
+  for (const entry of activeEntries) {
+    if (lockedCourseCodes?.has(entry.courseCode)) {
+      const course = courseMap.get(entry.courseCode);
+      if (course) {
+        for (const crn of Object.values(entry.selectedCrns)) {
+          if (!crn) continue;
+          const sec = course.sections.find((s) => s.crn === crn);
+          if (sec) {
+            runningBlocks.push(
+              ...convertScheduleSectionToBlocks(sec, entry.color, entry.mode),
+            );
+          }
+        }
+      }
+    } else {
+      unlockedEntries.push(entry);
+    }
+  }
+
+  const resolved = unlockedEntries
     .map((entry) => ({
       entry,
       course: courseMap.get(entry.courseCode),
@@ -975,9 +1027,6 @@ export function autoFitPlannedCourses(
   });
 
   const assignments: Record<string, Record<string, string>> = {};
-  const runningBlocks: ScheduleBlock[] = customBlocks.filter(
-    (b) => b.mode !== "preview",
-  );
 
   // Keep exploring entries' fixed CRNs as constraints or solve necessary ones first
   const search = (idx: number, currentBlocks: ScheduleBlock[]): boolean => {
@@ -1006,13 +1055,18 @@ export function autoFitPlannedCourses(
       }
       const comp = comps[cIdx];
       const preferred = entry.selectedCrns[comp];
-      const pool = (byComp.get(comp) ?? []).slice().sort((a, b) => {
-        if (preferred) {
-          if (a.crn === preferred) return -1;
-          if (b.crn === preferred) return 1;
-        }
-        return (b.seatsAvailable ?? 0) - (a.seatsAvailable ?? 0);
-      });
+      const pool = (byComp.get(comp) ?? []).slice();
+      if (randomize) {
+        shuffleInPlace(pool);
+      } else {
+        pool.sort((a, b) => {
+          if (preferred) {
+            if (a.crn === preferred) return -1;
+            if (b.crn === preferred) return 1;
+          }
+          return (b.seatsAvailable ?? 0) - (a.seatsAvailable ?? 0);
+        });
+      }
 
       for (const sec of pool) {
         const fit = checkSectionFit(
@@ -1030,6 +1084,9 @@ export function autoFitPlannedCourses(
     };
 
     collectCombos(0, []);
+    if (randomize && combos.length > 1) {
+      shuffleInPlace(combos);
+    }
 
     for (const combo of combos) {
       assignments[course.courseCode] = combo.map;

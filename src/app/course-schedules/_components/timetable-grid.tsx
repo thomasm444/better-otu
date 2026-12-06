@@ -21,7 +21,13 @@ import {
   type WeekScheduleProps,
 } from "../types";
 import { RmpStarBadge } from "./rmp-badge";
+import {
+  InstructorProfilePopover,
+  buildProfProfileAnchor,
+  type InstructorProfileState,
+} from "./instructor-profile-popover";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import { matchesShortcutEvent, useShortcuts } from "@/lib/shortcuts";
 
 interface PositionedBlock {
   block: ScheduleBlock;
@@ -526,15 +532,19 @@ export function WeekScheduleGrid({
   courseMap,
   gridSectionPickers = [],
   onChangeGridSectionPickers,
+  onCommitGridPicker,
+  onRevertGridPicker,
   hiddenCourseCodes,
   onToggleCourseVisibility,
   isEditMode = false,
   showRmp = false,
+  salariesByRmpId,
   startHour = 8,
   endHour = 22,
   onRemoveBlock,
   onSelectSection,
   onEnableEditModeAndSelectSection,
+  onEnableEditMode,
   onPromoteCourse,
   onInspectCourse,
   onRemoveBlockedSlot,
@@ -548,6 +558,7 @@ export function WeekScheduleGrid({
   badgeLabel,
   fitToHeight = true,
 }: WeekScheduleProps) {
+  const shortcuts = useShortcuts();
   const [selectedCourse, setSelectedCourse] = useState<ScheduleBlock | null>(
     null,
   );
@@ -562,13 +573,75 @@ export function WeekScheduleGrid({
   const pendingRemovalBackdropProps = useBackdropClose(() =>
     setPendingRemoval(null),
   );
+  const [editingBlockedSlot, setEditingBlockedSlot] =
+    useState<BlockedTimeSlot | null>(null);
+  const [editBlkDay, setEditBlkDay] = useState<DayOfWeek>("monday");
+  const [editBlkStart, setEditBlkStart] = useState("12:00");
+  const [editBlkEnd, setEditBlkEnd] = useState("13:00");
+  const [editBlkLabel, setEditBlkLabel] = useState("Blocked");
+  const [editBlkError, setEditBlkError] = useState<string | null>(null);
+  const editingBlockedBackdropProps = useBackdropClose(() =>
+    setEditingBlockedSlot(null),
+  );
+
+  const openEditBlockedSlot = (slot: BlockedTimeSlot) => {
+    setEditBlkDay(slot.day);
+    setEditBlkStart(slot.startTime);
+    setEditBlkEnd(slot.endTime);
+    setEditBlkLabel(slot.label || "Blocked");
+    setEditBlkError(null);
+    setEditingBlockedSlot(slot);
+  };
   const [confirmViewModeAdd, setConfirmViewModeAdd] = useState(false);
+  const [profProfile, setProfProfile] =
+    useState<InstructorProfileState | null>(null);
 
   useEffect(() => {
     setConfirmViewModeAdd(false);
+    setProfProfile(null);
   }, [selectedCourse]);
   const [dragCourse, setDragCourse] = useState<CourseDragState | null>(null);
   const [hoveredPickerCrn, setHoveredPickerCrn] = useState<string | null>(null);
+  const [isPickerMenuOpen, setIsPickerMenuOpen] = useState(true);
+  const scheduleCardRef = useRef<HTMLDivElement>(null);
+  const [popoutBounds, setPopoutBounds] = useState<{
+    centerX: number;
+    maxWidth: number;
+  } | null>(null);
+  const prevPickerCountRef = useRef(0);
+  useEffect(() => {
+    const prev = prevPickerCountRef.current;
+    prevPickerCountRef.current = gridSectionPickers.length;
+    if (prev === 0 && gridSectionPickers.length > 0) {
+      setIsPickerMenuOpen(true);
+    }
+  }, [gridSectionPickers.length]);
+
+  useEffect(() => {
+    if (gridSectionPickers.length === 0) return;
+    const updateBounds = () => {
+      const el = scheduleCardRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      setPopoutBounds({
+        centerX: rect.left + rect.width / 2,
+        maxWidth: Math.max(280, Math.min(rect.width - 16, 864)),
+      });
+    };
+    updateBounds();
+    window.addEventListener("resize", updateBounds);
+    const ro =
+      typeof ResizeObserver !== "undefined" && scheduleCardRef.current
+        ? new ResizeObserver(updateBounds)
+        : null;
+    if (ro && scheduleCardRef.current) {
+      ro.observe(scheduleCardRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", updateBounds);
+      ro?.disconnect();
+    };
+  }, [gridSectionPickers.length]);
   const [dragBlockedPreviews, setDragBlockedPreviews] = useState<
     BlockedTimeSlot[]
   >([]);
@@ -621,17 +694,49 @@ export function WeekScheduleGrid({
     });
   };
 
+  const pickGhostAndCloseComponent = (g: GhostTargetSlot) => {
+    onSelectSection?.(g.courseCode, g.component, g.crn, true);
+    onCommitGridPicker?.(g.courseCode, g.component);
+    setHoveredPickerCrn(null);
+    const reqComps =
+      courseMap?.get(g.courseCode)?.requiredComponents ?? [];
+    onChangeGridSectionPickers?.((prev) =>
+      prev.flatMap((item) => {
+        if (item.courseCode !== g.courseCode) {
+          return [item];
+        }
+        if (item.component === g.component) {
+          return [];
+        }
+        const remaining = reqComps.filter((c) => c !== g.component);
+        if (remaining.length === 0) return [];
+        if (remaining.length === 1) {
+          return [{ ...item, component: remaining[0] }];
+        }
+        return [item];
+      }),
+    );
+  };
+
   useEffect(() => {
     const activePendingRemoval = isEditMode ? pendingRemoval : null;
+    const activeEditingBlocked = isEditMode ? editingBlockedSlot : null;
     if (
       gridSectionPickers.length === 0 &&
       !selectedCourse &&
       !activePendingRemoval &&
+      !activeEditingBlocked &&
       !slotGroupPicker
     )
       return;
+    const cancelBinding = shortcuts["schedule.cancelGrid"];
+    const commitBinding = shortcuts["schedule.commitGrid"];
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (matchesShortcutEvent(e, cancelBinding)) {
+        if (activeEditingBlocked) {
+          setEditingBlockedSlot(null);
+          return;
+        }
         if (activePendingRemoval) {
           setPendingRemoval(null);
           return;
@@ -641,16 +746,23 @@ export function WeekScheduleGrid({
           return;
         }
         if (selectedCourse) {
+          if (profProfile) {
+            setProfProfile(null);
+            return;
+          }
           setSelectedCourse(null);
           return;
         }
         setHoveredPickerCrn(null);
+        onRevertGridPicker?.();
         onChangeGridSectionPickers?.([]);
         return;
       }
       if (
-        e.key === "Enter" &&
+        matchesShortcutEvent(e, commitBinding) &&
+        !activeEditingBlocked &&
         !activePendingRemoval &&
+        !slotGroupPicker &&
         !selectedCourse &&
         gridSectionPickers.length > 0
       ) {
@@ -664,6 +776,7 @@ export function WeekScheduleGrid({
         if (!isInteractive) {
           e.preventDefault();
           setHoveredPickerCrn(null);
+          onCommitGridPicker?.();
           onChangeGridSectionPickers?.([]);
         }
       }
@@ -674,8 +787,11 @@ export function WeekScheduleGrid({
     gridSectionPickers.length,
     isEditMode,
     pendingRemoval,
+    editingBlockedSlot,
+    profProfile,
     selectedCourse,
     slotGroupPicker,
+    shortcuts,
     onChangeGridSectionPickers,
   ]);
 
@@ -909,6 +1025,37 @@ export function WeekScheduleGrid({
       return;
     if ((e.target as HTMLElement).closest("[data-no-drag='true']")) return;
 
+    const comp =
+      block.component ?? (block.type as CourseComponentType | undefined);
+
+    if (
+      isEditMode &&
+      !block.isCustom &&
+      (e.ctrlKey || e.metaKey) &&
+      onChangeGridSectionPickers
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      setSelectedCourse(null);
+      setHoveredPickerCrn(null);
+      const nextComp = comp ?? "ALL";
+      onChangeGridSectionPickers((prev) => {
+        const exists = prev.some((p) => p.courseCode === block.courseCode);
+        if (exists) {
+          return prev.map((p) =>
+            p.courseCode === block.courseCode
+              ? { ...p, component: nextComp }
+              : p,
+          );
+        }
+        return [
+          ...prev,
+          { courseCode: block.courseCode, component: nextComp },
+        ];
+      });
+      return;
+    }
+
     const pointerId = e.pointerId;
     const blockEl = e.currentTarget;
     const startX = e.clientX;
@@ -916,8 +1063,6 @@ export function WeekScheduleGrid({
     const startScrollX = window.scrollX;
     const startScrollY = window.scrollY;
     const moveThreshold = e.pointerType === "touch" ? 10 : 6;
-    const comp =
-      block.component ?? (block.type as CourseComponentType | undefined);
     const course = courseMap?.get(block.courseCode);
     const canDrag =
       isEditMode &&
@@ -1368,7 +1513,12 @@ export function WeekScheduleGrid({
       cleanup();
       setHiddenBlockedId(null);
       setDragBlockedPreviews([]);
-      if (!isDragging) return;
+      if (!isDragging) {
+        if (mode === "move") {
+          openEditBlockedSlot(slot);
+        }
+        return;
+      }
       onUpdateBlockedSlots?.((prev) =>
         mergeBlockedSlots(
           prev.map((s) => (s.id === slot.id ? nextSlot : s)),
@@ -1531,7 +1681,11 @@ export function WeekScheduleGrid({
   );
 
   return (
-    <div className="flex flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[var(--shadow-sm)]">
+    <>
+    <div
+      ref={scheduleCardRef}
+      className="flex flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[var(--shadow-sm)]"
+    >
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle/50 px-4 py-2.5">
         <div className="flex items-center gap-2.5">
@@ -1574,9 +1728,801 @@ export function WeekScheduleGrid({
         </div>
       </div>
 
-      {/* Click-to-Schedule / Compare All Sections Banners (one green row per course) */}
+      {/* Spreadsheet Container */}
+      <div
+        onClick={(ev) => {
+          if (!isEditMode && (ev.ctrlKey || ev.metaKey) && onEnableEditMode) {
+            ev.preventDefault();
+            setSelectedCourse(null);
+            onEnableEditMode();
+            return;
+          }
+          if (
+            hasGridPickers &&
+            !dragCourse &&
+            !selectedCourse &&
+            !slotGroupPicker &&
+            onChangeGridSectionPickers
+          ) {
+            setHoveredPickerCrn(null);
+            onCommitGridPicker?.();
+            onChangeGridSectionPickers([]);
+          }
+        }}
+        className={`relative flex flex-1 flex-col overflow-hidden text-xs ${
+          fitToHeight ? "min-h-[560px]" : "min-h-[820px]"
+        }`}
+      >
+        {/* Top Days Header */}
+        <DayHeaderStrip position="top" days={visibleDays} />
+
+        <div className="relative flex flex-1 select-none">
+          {/* Times Column on the Left */}
+          <div className="flex w-12 flex-shrink-0 flex-col border-r border-line-subtle bg-surface-subtle/40 font-mono text-[10px] text-ink-muted sm:w-14">
+            {hours.map((hour) => (
+              <div
+                key={hour}
+                className="relative flex flex-1 items-start justify-end border-b border-line-subtle pr-1.5 pt-0.5"
+              >
+                <span>{formatHourLabel(hour)}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Visible Day Columns */}
+          <div
+            ref={gridBodyRef}
+            onPointerDown={startCreateBlockedDrag}
+            className={`isolate grid flex-1 ${getGridColsClass(visibleDays.length)} divide-x divide-line-subtle ${
+              isEditMode && (isBlockingMode || isCustomBlockDragMode)
+                ? "touch-none select-none"
+                : ""
+            }`}
+          >
+            {visibleDays.map((day) => {
+              const dayBlocks = positionedByDay[day.key];
+              const dayBlocked = blockedByDay[day.key];
+              const dayGhosts = ghostsByDay[day.key];
+
+              return (
+                <div key={day.key} className="relative flex flex-1 flex-col">
+                  {/* Background Hour Cells */}
+                  <div className="absolute inset-0 flex flex-col">
+                    {hours.map((hour) => (
+                      <div
+                        key={hour}
+                        className={`flex-1 border-b border-slate-100 dark:border-slate-800/55 ${
+                          isEditMode && isBlockingMode
+                            ? "cursor-crosshair hover:bg-rose-500/10"
+                            : isEditMode && isCustomBlockDragMode
+                              ? "cursor-crosshair hover:bg-teal-500/10"
+                              : "pointer-events-none"
+                        }`}
+                      />
+                    ))}
+                  </div>
+
+                  {/* Blocked Time Overlays (Draggable & Resizable in Edit Mode) */}
+                  <div className="pointer-events-none absolute inset-0 z-10">
+                    {dayBlocked.map((slot) => {
+                      const sMin = parseTimeToMinutes(slot.startTime);
+                      const eMin = parseTimeToMinutes(slot.endTime);
+                      const clampedStart = Math.max(sMin, startMinutes);
+                      const clampedEnd = Math.min(eMin, endMinutesLimit);
+                      if (clampedEnd <= clampedStart) return null;
+
+                      const topPercent =
+                        ((clampedStart - startMinutes) / totalMinutes) * 100;
+                      const heightPercent =
+                        ((clampedEnd - clampedStart) / totalMinutes) * 100;
+                      const isDraftBlocked = slot.id.startsWith("__draft_block__");
+
+                      return (
+                        <div
+                          key={slot.id}
+                          data-blocked-slot="true"
+                          onPointerDown={(ev) =>
+                            startBlockedSlotDrag(ev, slot, "move")
+                          }
+                          onMouseDown={(ev) => {
+                            if (
+                              ev.button === 1 &&
+                              isEditMode &&
+                              !isDraftBlocked &&
+                              onRemoveBlockedSlot
+                            ) {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                            }
+                          }}
+                          onAuxClick={(ev) => {
+                            if (
+                              ev.button === 1 &&
+                              isEditMode &&
+                              !isDraftBlocked &&
+                              onRemoveBlockedSlot
+                            ) {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                              onRemoveBlockedSlot(slot.id);
+                            }
+                          }}
+                          style={{
+                            top: `${topPercent}%`,
+                            height: `${heightPercent}%`,
+                            backgroundImage: isDraggingAny
+                              ? "repeating-linear-gradient(135deg, rgba(161,161,170,0.08), rgba(161,161,170,0.08) 6px, rgba(161,161,170,0.16) 6px, rgba(161,161,170,0.16) 12px)"
+                              : "repeating-linear-gradient(135deg, rgba(244,63,94,0.08), rgba(244,63,94,0.08) 6px, rgba(244,63,94,0.16) 6px, rgba(244,63,94,0.16) 12px)",
+                          }}
+                          className={`pointer-events-auto group absolute left-0.5 right-0.5 flex flex-col justify-between overflow-hidden rounded border border-dashed px-1 py-0.5 text-[10px] ${
+                            isDraggingAny
+                              ? "border-zinc-300/80 bg-zinc-200/40 text-zinc-500 opacity-40 grayscale dark:border-zinc-700/70 dark:bg-zinc-800/40 dark:text-zinc-400"
+                              : "border-rose-300/90 text-rose-800 dark:border-rose-700/70 dark:text-rose-200"
+                          } ${
+                            isEditMode
+                              ? "cursor-grab active:cursor-grabbing touch-none select-none"
+                              : ""
+                          } ${isDraftBlocked ? "ring-2 ring-rose-500" : ""}`}
+                        >
+                          {isEditMode && !isDraftBlocked && (
+                            <div
+                              data-resize-handle="top"
+                              onPointerDown={(ev) =>
+                                startBlockedSlotDrag(ev, slot, "resize-top")
+                              }
+                              className="absolute inset-x-0 top-0 h-1.5 touch-none cursor-ns-resize"
+                              title="Drag to adjust start time"
+                            />
+                          )}
+
+                          <div className="flex items-center justify-between gap-0.5">
+                            <span className="truncate font-medium">
+                              {slot.label || "Blocked"}
+                            </span>
+                            {isEditMode &&
+                              !isDraftBlocked &&
+                              onRemoveBlockedSlot && (
+                                <button
+                                  type="button"
+                                  data-no-drag="true"
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onRemoveBlockedSlot(slot.id);
+                                  }}
+                                  className="shrink-0 rounded px-1 text-[11px] font-bold text-rose-600 hover:bg-rose-200/70 dark:text-rose-300 dark:hover:bg-rose-900/60"
+                                  title="Remove blocked time"
+                                >
+                                  &times;
+                                </button>
+                              )}
+                          </div>
+                          <span className="truncate text-[9px] opacity-75 tabular-nums">
+                            {formatTimeDisplay(slot.startTime)}–
+                            {formatTimeDisplay(slot.endTime)}
+                          </span>
+
+                          {isEditMode && !isDraftBlocked && (
+                            <div
+                              data-resize-handle="bottom"
+                              onPointerDown={(ev) =>
+                                startBlockedSlotDrag(ev, slot, "resize-bottom")
+                              }
+                              className="absolute inset-x-0 bottom-0 h-1.5 touch-none cursor-ns-resize"
+                              title="Drag to adjust end time"
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Course Blocks */}
+                  <div className="pointer-events-none relative z-20 h-full w-full">
+                    {dayBlocks.map(({ block, leftPercent, widthPercent }) => {
+                      const cStart = parseTimeToMinutes(block.startTime);
+                      const cEnd = parseTimeToMinutes(block.endTime);
+                      const clampedStart = Math.max(cStart, startMinutes);
+                      const clampedEnd = Math.min(cEnd, endMinutesLimit);
+                      if (clampedEnd <= clampedStart) return null;
+
+                      const topPercent =
+                        ((clampedStart - startMinutes) / totalMinutes) * 100;
+                      const heightPercent =
+                        ((clampedEnd - clampedStart) / totalMinutes) * 100;
+
+                      const style = THEME_STYLES[block.color || "blue"];
+                      const isPreview = block.mode === "preview";
+                      const isDraftCustom =
+                        block.id.startsWith("__draft_custom__");
+                      const isExploring = block.mode === "exploring";
+                      const isConflict = Boolean(block.isConflict);
+                      const blockDuration = clampedEnd - clampedStart;
+                      const isShortBlock = blockDuration <= 65;
+                      const isVeryShortBlock = blockDuration <= 45;
+                      const isHalfWidth = widthPercent <= 55;
+                      const blockComp =
+                        block.component ??
+                        (block.type as CourseComponentType | undefined);
+                      const matchedOverlayTarget = dragCourse
+                        ? dragCourse.sourceBlock.courseCode === block.courseCode
+                          ? {
+                              courseCode: dragCourse.sourceBlock.courseCode,
+                              component: dragCourse.component,
+                            }
+                          : undefined
+                        : pickerByCourseCode.get(block.courseCode);
+                      const isCurrentOverlayBlock =
+                        isDraggingAny &&
+                        hasActiveGhosts &&
+                        Boolean(matchedOverlayTarget) &&
+                        !block.isCustom &&
+                        block.mode !== "preview" &&
+                        (matchedOverlayTarget!.component === "ALL" ||
+                          blockComp === matchedOverlayTarget!.component);
+                      const isCorrelatedComponent =
+                        isDraggingAny &&
+                        !isMultiCoursePicker &&
+                        Boolean(matchedOverlayTarget) &&
+                        !block.isCustom &&
+                        block.mode !== "preview" &&
+                        matchedOverlayTarget!.component !== "ALL" &&
+                        blockComp !== matchedOverlayTarget!.component;
+
+                      return (
+                        <div
+                          key={block.id}
+                          data-custom-block={block.isCustom ? "true" : undefined}
+                          onPointerDown={(ev) =>
+                            block.isCustom && isEditMode
+                              ? startCustomBlockDrag(ev, block, "move")
+                              : startCoursePointerDown(ev, block)
+                          }
+                          onMouseDown={(ev) => {
+                            if (
+                              ev.button === 1 &&
+                              isEditMode &&
+                              !isPreview &&
+                              !isDraftCustom &&
+                              onRemoveBlock
+                            ) {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                            }
+                          }}
+                          onAuxClick={(ev) => {
+                            if (
+                              ev.button === 1 &&
+                              isEditMode &&
+                              !isPreview &&
+                              !isDraftCustom &&
+                              onRemoveBlock
+                            ) {
+                              ev.preventDefault();
+                              ev.stopPropagation();
+                              onRemoveBlock(block);
+                            }
+                          }}
+                          style={{
+                            top: `${topPercent}%`,
+                            height: `${heightPercent}%`,
+                            left: `calc(${leftPercent}% + 2px)`,
+                            width: `calc(${widthPercent}% - 4px)`,
+                          }}
+                          className={`pointer-events-auto group absolute overflow-hidden rounded-md ${
+                            isShortBlock ? "px-1 py-0.5" : "p-1"
+                          } text-[10.5px] transition-all ${
+                            isDraggingAny
+                              ? isCurrentOverlayBlock
+                                ? "opacity-0 pointer-events-none"
+                                : isCorrelatedComponent
+                                  ? "z-30 border-2 border-blue-500 bg-blue-100/95 text-blue-950 shadow-sm dark:border-blue-400 dark:bg-blue-950/90 dark:text-blue-100"
+                                  : "border border-zinc-300 bg-zinc-200/70 text-zinc-500 opacity-40 grayscale dark:border-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-400"
+                              : isPreview
+                                ? "z-40 animate-pulse border-2 border-dashed border-blue-500 bg-blue-500/20 text-blue-950 shadow-md dark:text-blue-50"
+                                : isConflict
+                                  ? "z-30 border-2 border-rose-500 bg-rose-50/95 text-rose-950 shadow-sm hover:z-40 dark:bg-rose-950/90 dark:text-rose-100"
+                                  : isExploring
+                                    ? `border-2 border-dashed ${style.border} ${style.bg} ${style.text} opacity-90 hover:z-30 hover:opacity-100 hover:shadow-md`
+                                    : `border ${style.bg} ${style.border} ${style.text} ${style.hoverBg} hover:z-30 hover:shadow-md`
+                          } ${isDraftCustom ? "z-40 ring-2 ring-teal-500" : ""} ${
+                            isEditMode && !isPreview
+                              ? "cursor-grab active:cursor-grabbing touch-none select-none"
+                              : !isPreview
+                                ? "cursor-pointer"
+                                : ""
+                          }`}
+                          title={`${block.courseCode} — ${block.title} (${formatTimeDisplay(
+                            block.startTime,
+                          )} – ${formatTimeDisplay(block.endTime)})${
+                            block.weekPattern !== "both"
+                              ? ` [${block.weekPattern === "week1" ? "Week 1" : "Week 2"}]`
+                              : ""
+                          }${isExploring ? " • Exploring" : ""}${
+                            block.isFull ? " • Warning: Class may be full" : ""
+                          }${
+                            isConflict
+                              ? ` • Conflicts with ${block.conflictWith?.join(", ")}`
+                              : ""
+                          }`}
+                        >
+                          {isEditMode && block.isCustom && !isDraftCustom && (
+                            <div
+                              data-resize-handle="top"
+                              onPointerDown={(ev) =>
+                                startCustomBlockDrag(ev, block, "resize-top")
+                              }
+                              className="absolute inset-x-0 top-0 z-10 h-1.5 touch-none cursor-ns-resize"
+                              title="Drag to adjust start time"
+                            />
+                          )}
+
+                          <div className="flex h-full flex-col justify-between leading-tight">
+                            <div>
+                              <div className="flex items-start justify-between gap-0.5">
+                                <span className="font-code truncate font-black tracking-tight">
+                                  {block.courseCode}
+                                </span>
+                                <div className="flex shrink-0 items-center gap-0.5">
+                                  {block.weekPattern !== "both" && (
+                                    <span
+                                      className={`rounded px-1 text-[8px] font-bold uppercase ${
+                                        block.weekPattern === "week1"
+                                          ? "bg-blue-600/20 text-blue-900 dark:bg-blue-400/25 dark:text-blue-100"
+                                          : "bg-purple-600/20 text-purple-900 dark:bg-purple-400/25 dark:text-purple-100"
+                                      }`}
+                                    >
+                                      {block.weekPattern === "week1"
+                                        ? "W1"
+                                        : "W2"}
+                                    </span>
+                                  )}
+                                  {block.type && !isHalfWidth && (
+                                    <span className="rounded bg-black/10 px-1 text-[8.5px] font-medium dark:bg-white/10">
+                                      {block.type}
+                                    </span>
+                                  )}
+                                  {isEditMode &&
+                                    !isPreview &&
+                                    !isDraftCustom &&
+                                    onRemoveBlock && (
+                                      <button
+                                        type="button"
+                                        data-no-drag="true"
+                                        onPointerDown={(e) => e.stopPropagation()}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onRemoveBlock(block);
+                                        }}
+                                        className="rounded px-1 text-[11px] font-bold leading-none text-zinc-600 hover:bg-rose-500 hover:text-white dark:text-zinc-300"
+                                        title={`Remove ${block.courseCode} ${block.type ?? ""}`}
+                                      >
+                                        &times;
+                                      </button>
+                                    )}
+                                </div>
+                              </div>
+                              {(!isVeryShortBlock || isConflict || block.isFull) && (
+                                <p className="line-clamp-1 text-[9.5px] leading-tight opacity-80">
+                                  {isConflict ? (
+                                    "⚠ Conflict"
+                                  ) : block.isFull ? (
+                                    <span className="font-semibold text-amber-600 dark:text-amber-400">
+                                      ⚠ May be full
+                                    </span>
+                                  ) : isExploring ? (
+                                    `Exploring • ${block.type || ""}`
+                                  ) : (
+                                    block.title
+                                  )}
+                                </p>
+                              )}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-1 text-[9px]">
+                              <span className="truncate opacity-75">
+                                {block.room || "TBA"}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {!isHalfWidth && (!showRmp || !block.rmp) && (
+                                  <span className="shrink-0 tabular-nums opacity-75">
+                                    {formatTimeDisplay(block.startTime)}
+                                  </span>
+                                )}
+                                {showRmp && (
+                                  <RmpStarBadge rmp={block.rmp} compact />
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          {isEditMode && block.isCustom && !isDraftCustom && (
+                            <div
+                              data-resize-handle="bottom"
+                              onPointerDown={(ev) =>
+                                startCustomBlockDrag(ev, block, "resize-bottom")
+                              }
+                              className="absolute inset-x-0 bottom-0 z-10 h-1.5 touch-none cursor-ns-resize"
+                              title="Drag to adjust end time"
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Ghost Snap Target Slots during Course Block Drag or Click-to-Schedule */}
+                  {(dragCourse || hasGridPickers) && dayGhosts.length > 0 && (
+                    <div className="pointer-events-none absolute inset-0">
+                      {dayGhosts.map(({ ghost: g, leftPercent, widthPercent }, idx) => {
+                        const clampedStart = Math.max(
+                          g.startMinutes,
+                          startMinutes,
+                        );
+                        const clampedEnd = Math.min(
+                          g.endMinutes,
+                          endMinutesLimit,
+                        );
+                        if (clampedEnd <= clampedStart) return null;
+
+                        const ghostDuration = clampedEnd - clampedStart;
+                        const isShortGhost = ghostDuration <= 65;
+                        const isVeryShortGhost = ghostDuration <= 45;
+                        const topPercent =
+                          ((clampedStart - startMinutes) / totalMinutes) * 100;
+                        const heightPercent =
+                          (ghostDuration / totalMinutes) * 100;
+                        const isHovered = dragCourse
+                          ? dragCourse.hoveredCrn === g.crn
+                          : hoveredPickerCrn === g.crn;
+                        const showComponentInHeader =
+                          isMultiCoursePicker ||
+                          pickerByCourseCode.get(g.courseCode)?.component ===
+                            "ALL";
+
+                        const handleGhostActivate = (
+                          ev?: React.SyntheticEvent<HTMLElement>,
+                        ) => {
+                          if (!hasGridPickers) return;
+                          if (
+                            canPickOnGrid &&
+                            g.groupedOptions &&
+                            g.groupedOptions.length > 1 &&
+                            !g.isCurrent
+                          ) {
+                            const rect =
+                              ev?.currentTarget.getBoundingClientRect();
+                            const spaceBelow = rect
+                              ? window.innerHeight - rect.bottom
+                              : 300;
+                            const placeBelow =
+                              !rect || spaceBelow >= 240 || spaceBelow >= rect.top;
+                            const left = rect
+                              ? Math.max(
+                                  12,
+                                  Math.min(rect.left, window.innerWidth - 300),
+                                )
+                              : 16;
+                            setSlotGroupPicker({
+                              options: g.groupedOptions,
+                              anchor: rect
+                                ? placeBelow
+                                  ? { left, top: rect.bottom + 6 }
+                                  : {
+                                      left,
+                                      bottom: window.innerHeight - rect.top + 6,
+                                    }
+                                : { left: 16, top: 80 },
+                            });
+                            return;
+                          }
+                          if (canPickOnGrid) {
+                            onSelectSection?.(
+                              g.courseCode,
+                              g.component,
+                              g.crn,
+                              !g.isCurrent,
+                            );
+                            return;
+                          }
+                          openGhostDetails(g);
+                        };
+                        const compAlreadySelected =
+                          isPickerOverlay &&
+                          !g.isCurrent &&
+                          componentsWithCurrent.has(
+                            `${g.courseCode}:${g.component}`,
+                          );
+
+                        return (
+                          <div
+                            key={`${g.id}-${idx}`}
+                            data-ghost-crn={g.crn}
+                            role={isPickerOverlay ? "button" : undefined}
+                            tabIndex={isPickerOverlay ? 0 : undefined}
+                            onMouseEnter={
+                              isPickerOverlay
+                                ? () => setHoveredPickerCrn(g.crn)
+                                : undefined
+                            }
+                            onMouseLeave={
+                              isPickerOverlay
+                                ? () => setHoveredPickerCrn(null)
+                                : undefined
+                            }
+                            onClick={
+                              isPickerOverlay
+                                ? (ev) => {
+                                    ev.stopPropagation();
+                                    if (
+                                      canPickOnGrid &&
+                                      (ev.ctrlKey || ev.metaKey) &&
+                                      onChangeGridSectionPickers &&
+                                      !(
+                                        g.groupedOptions &&
+                                        g.groupedOptions.length > 1 &&
+                                        !g.isCurrent
+                                      )
+                                    ) {
+                                      ev.preventDefault();
+                                      pickGhostAndCloseComponent(g);
+                                      return;
+                                    }
+                                    handleGhostActivate(ev);
+                                  }
+                                : undefined
+                            }
+                            onKeyDown={
+                              isPickerOverlay
+                                ? (ev) => {
+                                    if (ev.key === "Enter" || ev.key === " ") {
+                                      ev.preventDefault();
+                                      ev.stopPropagation();
+                                      if (
+                                        ev.key === "Enter" &&
+                                        canPickOnGrid &&
+                                        onChangeGridSectionPickers &&
+                                        !(
+                                          g.groupedOptions &&
+                                          g.groupedOptions.length > 1 &&
+                                          !g.isCurrent
+                                        )
+                                      ) {
+                                        onSelectSection?.(
+                                          g.courseCode,
+                                          g.component,
+                                          g.crn,
+                                          true,
+                                        );
+                                        setHoveredPickerCrn(null);
+                                        onCommitGridPicker?.();
+                                        onChangeGridSectionPickers([]);
+                                        return;
+                                      }
+                                      handleGhostActivate(ev);
+                                    }
+                                  }
+                                : undefined
+                            }
+                            style={{
+                              top: `${topPercent}%`,
+                              height: `${heightPercent}%`,
+                              left: `calc(${leftPercent}% + 2px)`,
+                              width: `calc(${widthPercent}% - 4px)`,
+                            }}
+                            title={
+                              isPickerOverlay
+                                ? canPickOnGrid
+                                  ? `Click to schedule ${g.label} (${formatTimeDisplay(g.startTime)}–${formatTimeDisplay(g.endTime)} • ${g.room})`
+                                  : `Click to view ${g.label} (${formatTimeDisplay(g.startTime)}–${formatTimeDisplay(g.endTime)} • ${g.room})`
+                                : undefined
+                            }
+                            className={`absolute flex ${
+                              isVeryShortGhost
+                                ? "flex-row items-center justify-between gap-1 px-1 py-0 text-[9px] leading-none"
+                                : `flex-col justify-between leading-tight ${
+                                    isShortGhost ? "px-1 py-0.5 text-[9.5px]" : "p-1 text-[10px]"
+                                  }`
+                            } overflow-hidden rounded-md border-2 border-dashed transition ${
+                              isPickerOverlay
+                                ? "pointer-events-auto cursor-pointer"
+                                : ""
+                            } ${
+                              g.isCurrent
+                                ? "z-40 "
+                                : g.fits
+                                  ? "z-30 "
+                                  : "z-[15] "
+                            }${
+                              g.fits
+                                ? getFittingGhostClasses(
+                                    g.component,
+                                    isHovered,
+                                    g.multiColorIndex,
+                                    compAlreadySelected,
+                                    isMultiCoursePicker,
+                                  )
+                                : compAlreadySelected
+                                  ? isHovered
+                                    ? "border-rose-500 bg-rose-500/30 text-rose-950 ring-2 ring-rose-400 shadow-md dark:border-rose-400 dark:bg-rose-900/75 dark:text-rose-50"
+                                    : isMultiCoursePicker
+                                      ? "border-rose-700/55 bg-rose-950/15 text-rose-900/70 opacity-45 dark:border-rose-700/50 dark:bg-rose-950/35 dark:text-rose-300/65"
+                                      : "border-rose-400/70 bg-rose-500/10 text-rose-900/75 opacity-60 dark:border-rose-500/60 dark:bg-rose-950/45 dark:text-rose-200/80"
+                                  : isHovered
+                                    ? "border-rose-600 bg-rose-500/35 text-rose-950 ring-2 ring-rose-500 shadow-md dark:border-rose-400 dark:bg-rose-900/80 dark:text-rose-50"
+                                    : "border-rose-500 bg-rose-500/20 text-rose-950 dark:border-rose-400 dark:bg-rose-950/75 dark:text-rose-100"
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center justify-between gap-1 font-semibold">
+                              <span className="truncate">
+                                {g.groupedOptions &&
+                                g.groupedOptions.length > 1 &&
+                                !g.isCurrent
+                                  ? (() => {
+                                      const noun =
+                                        g.component === "TUT"
+                                          ? "Tutorials"
+                                          : g.component === "LAB"
+                                            ? "Labs"
+                                            : g.component === "LEC"
+                                              ? "Lectures"
+                                              : g.component === "SEM"
+                                                ? "Seminars"
+                                                : "Sections";
+                                      return isMultiCoursePicker
+                                        ? `${g.courseCode} · ${g.groupedOptions.length} ${noun}`
+                                        : `${g.groupedOptions.length} ${noun}`;
+                                    })()
+                                  : isMultiCoursePicker
+                                    ? `${g.courseCode} ${g.component}`
+                                    : showComponentInHeader
+                                      ? `${g.component} ${g.crn}`
+                                      : `CRN ${g.crn}`}
+                              </span>
+                              {(!g.groupedOptions ||
+                                g.groupedOptions.length === 1 ||
+                                g.isCurrent) &&
+                                g.weekPattern !== "both" && (
+                                  <span className="shrink-0 rounded bg-black/15 px-1 text-[8px] uppercase">
+                                    {g.weekPattern === "week1" ? "W1" : "W2"}
+                                  </span>
+                                )}
+                            </div>
+                            <span
+                              className={`truncate opacity-85 ${
+                                isVeryShortGhost
+                                  ? "shrink-0 text-[8.5px]"
+                                  : isShortGhost
+                                    ? "text-[8.5px]"
+                                    : "text-[9px]"
+                              }`}
+                            >
+                              {g.isCurrent
+                                ? `✓ Current ${g.component}`
+                                : g.groupedOptions &&
+                                    g.groupedOptions.length > 1
+                                  ? isVeryShortGhost
+                                    ? `(${g.groupedOptions.length})`
+                                    : `Click to choose (${g.groupedOptions.length})`
+                                  : isVeryShortGhost
+                                    ? g.fits
+                                      ? compAlreadySelected
+                                        ? "Switch"
+                                        : "Fits"
+                                      : "Conflict"
+                                    : compAlreadySelected
+                                      ? `${g.room} • ${g.fits ? "Switch" : "Conflict"}`
+                                      : g.fits
+                                        ? `${g.room} • Fits`
+                                        : `${g.room} • Conflict`}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Bottom Days Header */}
+        <DayHeaderStrip position="bottom" days={visibleDays} />
+      </div>
+    </div>
+
+      {/* Floating Popout Menu for Grid Section Pickers at bottom of screen, centered over the schedule */}
       {hasGridPickers && (
-        <div className="divide-y divide-emerald-200/80 border-b border-emerald-200 bg-emerald-50/75 text-xs dark:divide-emerald-900/50 dark:border-emerald-900/60 dark:bg-emerald-950/35">
+        <div
+          style={
+            popoutBounds
+              ? {
+                  left: `${popoutBounds.centerX}px`,
+                  width: `${popoutBounds.maxWidth}px`,
+                }
+              : undefined
+          }
+          className={`fixed bottom-[calc(var(--site-footer-height,2.5rem)+0.75rem)] z-40 -translate-x-1/2 overflow-hidden rounded-2xl border border-emerald-300/90 bg-emerald-50/95 text-xs shadow-2xl backdrop-blur-md dark:border-emerald-800/80 dark:bg-emerald-950/95 ${
+            popoutBounds ? "" : "left-1/2 w-[min(94vw,54rem)]"
+          }`}
+        >
+          <div
+            onClick={() => setIsPickerMenuOpen((v) => !v)}
+            className="flex cursor-pointer select-none items-center justify-between gap-2 px-3.5 py-2"
+          >
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-emerald-500" />
+              <span className="font-semibold text-emerald-950 dark:text-emerald-100">
+                Showing on Grid ({gridSectionPickers.length}{" "}
+                {gridSectionPickers.length === 1 ? "course" : "courses"})
+              </span>
+              <span className="hidden text-[11px] text-emerald-800/80 sm:inline dark:text-emerald-300/80">
+                {isEditMode
+                  ? "Click to schedule · Ctrl/Cmd+Click to pick & close"
+                  : "Click any slot for details"}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHoveredPickerCrn(null);
+                  onRevertGridPicker?.();
+                  onChangeGridSectionPickers?.([]);
+                }}
+                className="rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1 text-[11px] font-medium text-rose-800 transition hover:bg-rose-100 dark:border-rose-800/80 dark:bg-rose-950/60 dark:text-rose-200 dark:hover:bg-rose-900/70"
+                title="Discard unconfirmed grid selections and clear (Esc)"
+              >
+                Clear all (Esc)
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHoveredPickerCrn(null);
+                  onCommitGridPicker?.();
+                  onChangeGridSectionPickers?.([]);
+                }}
+                className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-emerald-700"
+                title="Keep selected sections and close grid picker (Enter)"
+              >
+                Done (Enter)
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setIsPickerMenuOpen((v) => !v);
+                }}
+                aria-expanded={isPickerMenuOpen}
+                aria-label={
+                  isPickerMenuOpen ? "Hide grid options" : "Show grid options"
+                }
+                title={isPickerMenuOpen ? "Hide" : "Show"}
+                className="inline-flex items-center justify-center rounded-lg border border-emerald-300 bg-white p-1.5 text-emerald-900 transition hover:bg-emerald-100 dark:border-emerald-800 dark:bg-zinc-900 dark:text-emerald-200 dark:hover:bg-zinc-800"
+              >
+                <svg
+                  className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                    isPickerMenuOpen ? "rotate-0" : "rotate-180"
+                  }`}
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <path
+                    fillRule="evenodd"
+                    d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          {isPickerMenuOpen && (
+            <div className="divide-y divide-emerald-200/80 border-t border-emerald-200/80 dark:divide-emerald-900/50 dark:border-emerald-900/50">
           {gridSectionPickers.map((target, targetIdx) => {
             const targetCourse = courseMap?.get(target.courseCode) ?? null;
             const isCourseHidden = Boolean(
@@ -1779,6 +2725,7 @@ export function WeekScheduleGrid({
                     type="button"
                     onClick={() => {
                       setHoveredPickerCrn(null);
+                      onRevertGridPicker?.(target.courseCode);
                       onChangeGridSectionPickers?.((prev) =>
                         prev.filter(
                           (item) => item.courseCode !== target.courseCode,
@@ -1794,608 +2741,10 @@ export function WeekScheduleGrid({
               </div>
             );
           })}
+            </div>
+          )}
         </div>
       )}
-
-      {/* Spreadsheet Container */}
-      <div
-        className={`relative flex flex-1 flex-col overflow-hidden text-xs ${
-          fitToHeight ? "min-h-[560px] max-h-[700px]" : "min-h-[820px]"
-        }`}
-      >
-        {/* Top Days Header */}
-        <DayHeaderStrip position="top" days={visibleDays} />
-
-        <div className="relative flex flex-1 select-none">
-          {/* Times Column on the Left */}
-          <div className="flex w-12 flex-shrink-0 flex-col border-r border-line-subtle bg-surface-subtle/40 font-mono text-[10px] text-ink-muted sm:w-14">
-            {hours.map((hour) => (
-              <div
-                key={hour}
-                className="relative flex flex-1 items-start justify-end border-b border-line-subtle pr-1.5 pt-0.5"
-              >
-                <span>{formatHourLabel(hour)}</span>
-              </div>
-            ))}
-          </div>
-
-          {/* Visible Day Columns */}
-          <div
-            ref={gridBodyRef}
-            onPointerDown={startCreateBlockedDrag}
-            className={`isolate grid flex-1 ${getGridColsClass(visibleDays.length)} divide-x divide-line-subtle ${
-              isEditMode && (isBlockingMode || isCustomBlockDragMode)
-                ? "touch-none select-none"
-                : ""
-            }`}
-          >
-            {visibleDays.map((day) => {
-              const dayBlocks = positionedByDay[day.key];
-              const dayBlocked = blockedByDay[day.key];
-              const dayGhosts = ghostsByDay[day.key];
-
-              return (
-                <div key={day.key} className="relative flex flex-1 flex-col">
-                  {/* Background Hour Cells */}
-                  <div className="absolute inset-0 flex flex-col">
-                    {hours.map((hour) => (
-                      <div
-                        key={hour}
-                        className={`flex-1 border-b border-slate-100 dark:border-slate-800/55 ${
-                          isEditMode && isBlockingMode
-                            ? "cursor-crosshair hover:bg-rose-500/10"
-                            : isEditMode && isCustomBlockDragMode
-                              ? "cursor-crosshair hover:bg-teal-500/10"
-                              : "pointer-events-none"
-                        }`}
-                      />
-                    ))}
-                  </div>
-
-                  {/* Blocked Time Overlays (Draggable & Resizable in Edit Mode) */}
-                  <div className="pointer-events-none absolute inset-0 z-10">
-                    {dayBlocked.map((slot) => {
-                      const sMin = parseTimeToMinutes(slot.startTime);
-                      const eMin = parseTimeToMinutes(slot.endTime);
-                      const clampedStart = Math.max(sMin, startMinutes);
-                      const clampedEnd = Math.min(eMin, endMinutesLimit);
-                      if (clampedEnd <= clampedStart) return null;
-
-                      const topPercent =
-                        ((clampedStart - startMinutes) / totalMinutes) * 100;
-                      const heightPercent =
-                        ((clampedEnd - clampedStart) / totalMinutes) * 100;
-                      const isDraftBlocked = slot.id.startsWith("__draft_block__");
-
-                      return (
-                        <div
-                          key={slot.id}
-                          data-blocked-slot="true"
-                          onPointerDown={(ev) =>
-                            startBlockedSlotDrag(ev, slot, "move")
-                          }
-                          style={{
-                            top: `${topPercent}%`,
-                            height: `${heightPercent}%`,
-                            backgroundImage: isDraggingAny
-                              ? "repeating-linear-gradient(135deg, rgba(161,161,170,0.08), rgba(161,161,170,0.08) 6px, rgba(161,161,170,0.16) 6px, rgba(161,161,170,0.16) 12px)"
-                              : "repeating-linear-gradient(135deg, rgba(244,63,94,0.08), rgba(244,63,94,0.08) 6px, rgba(244,63,94,0.16) 6px, rgba(244,63,94,0.16) 12px)",
-                          }}
-                          className={`pointer-events-auto group absolute left-0.5 right-0.5 flex flex-col justify-between overflow-hidden rounded border border-dashed px-1 py-0.5 text-[10px] ${
-                            isDraggingAny
-                              ? "border-zinc-300/80 bg-zinc-200/40 text-zinc-500 opacity-40 grayscale dark:border-zinc-700/70 dark:bg-zinc-800/40 dark:text-zinc-400"
-                              : "border-rose-300/90 text-rose-800 dark:border-rose-700/70 dark:text-rose-200"
-                          } ${
-                            isEditMode
-                              ? "cursor-grab active:cursor-grabbing touch-none select-none"
-                              : ""
-                          } ${isDraftBlocked ? "ring-2 ring-rose-500" : ""}`}
-                        >
-                          {isEditMode && !isDraftBlocked && (
-                            <div
-                              data-resize-handle="top"
-                              onPointerDown={(ev) =>
-                                startBlockedSlotDrag(ev, slot, "resize-top")
-                              }
-                              className="absolute inset-x-0 top-0 h-1.5 touch-none cursor-ns-resize"
-                              title="Drag to adjust start time"
-                            />
-                          )}
-
-                          <div className="flex items-center justify-between gap-0.5">
-                            <span className="truncate font-medium">
-                              {slot.label || "Blocked"}
-                            </span>
-                            {isEditMode &&
-                              !isDraftBlocked &&
-                              onRemoveBlockedSlot && (
-                                <button
-                                  type="button"
-                                  data-no-drag="true"
-                                  onPointerDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setPendingRemoval({
-                                      kind: "blockedSlot",
-                                      slot,
-                                    });
-                                  }}
-                                  className="shrink-0 rounded px-1 text-[11px] font-bold text-rose-600 hover:bg-rose-200/70 dark:text-rose-300 dark:hover:bg-rose-900/60"
-                                  title="Remove blocked time"
-                                >
-                                  &times;
-                                </button>
-                              )}
-                          </div>
-                          <span className="truncate text-[9px] opacity-75 tabular-nums">
-                            {formatTimeDisplay(slot.startTime)}–
-                            {formatTimeDisplay(slot.endTime)}
-                          </span>
-
-                          {isEditMode && !isDraftBlocked && (
-                            <div
-                              data-resize-handle="bottom"
-                              onPointerDown={(ev) =>
-                                startBlockedSlotDrag(ev, slot, "resize-bottom")
-                              }
-                              className="absolute inset-x-0 bottom-0 h-1.5 touch-none cursor-ns-resize"
-                              title="Drag to adjust end time"
-                            />
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Course Blocks */}
-                  <div className="pointer-events-none relative z-20 h-full w-full">
-                    {dayBlocks.map(({ block, leftPercent, widthPercent }) => {
-                      const cStart = parseTimeToMinutes(block.startTime);
-                      const cEnd = parseTimeToMinutes(block.endTime);
-                      const clampedStart = Math.max(cStart, startMinutes);
-                      const clampedEnd = Math.min(cEnd, endMinutesLimit);
-                      if (clampedEnd <= clampedStart) return null;
-
-                      const topPercent =
-                        ((clampedStart - startMinutes) / totalMinutes) * 100;
-                      const heightPercent =
-                        ((clampedEnd - clampedStart) / totalMinutes) * 100;
-
-                      const style = THEME_STYLES[block.color || "blue"];
-                      const isPreview = block.mode === "preview";
-                      const isDraftCustom =
-                        block.id.startsWith("__draft_custom__");
-                      const isExploring = block.mode === "exploring";
-                      const isConflict = Boolean(block.isConflict);
-                      const blockDuration = clampedEnd - clampedStart;
-                      const isShortBlock = blockDuration <= 65;
-                      const isVeryShortBlock = blockDuration <= 45;
-                      const isHalfWidth = widthPercent <= 55;
-                      const blockComp =
-                        block.component ??
-                        (block.type as CourseComponentType | undefined);
-                      const matchedOverlayTarget = dragCourse
-                        ? dragCourse.sourceBlock.courseCode === block.courseCode
-                          ? {
-                              courseCode: dragCourse.sourceBlock.courseCode,
-                              component: dragCourse.component,
-                            }
-                          : undefined
-                        : pickerByCourseCode.get(block.courseCode);
-                      const isCurrentOverlayBlock =
-                        isDraggingAny &&
-                        hasActiveGhosts &&
-                        Boolean(matchedOverlayTarget) &&
-                        !block.isCustom &&
-                        block.mode !== "preview" &&
-                        (matchedOverlayTarget!.component === "ALL" ||
-                          blockComp === matchedOverlayTarget!.component);
-                      const isCorrelatedComponent =
-                        isDraggingAny &&
-                        !isMultiCoursePicker &&
-                        Boolean(matchedOverlayTarget) &&
-                        !block.isCustom &&
-                        block.mode !== "preview" &&
-                        matchedOverlayTarget!.component !== "ALL" &&
-                        blockComp !== matchedOverlayTarget!.component;
-
-                      return (
-                        <div
-                          key={block.id}
-                          data-custom-block={block.isCustom ? "true" : undefined}
-                          onPointerDown={(ev) =>
-                            block.isCustom && isEditMode
-                              ? startCustomBlockDrag(ev, block, "move")
-                              : startCoursePointerDown(ev, block)
-                          }
-                          style={{
-                            top: `${topPercent}%`,
-                            height: `${heightPercent}%`,
-                            left: `calc(${leftPercent}% + 2px)`,
-                            width: `calc(${widthPercent}% - 4px)`,
-                          }}
-                          className={`pointer-events-auto group absolute overflow-hidden rounded-md ${
-                            isShortBlock ? "px-1 py-0.5" : "p-1"
-                          } text-[10.5px] transition-all ${
-                            isDraggingAny
-                              ? isCurrentOverlayBlock
-                                ? "opacity-0 pointer-events-none"
-                                : isCorrelatedComponent
-                                  ? "z-30 border-2 border-blue-500 bg-blue-100/95 text-blue-950 shadow-sm dark:border-blue-400 dark:bg-blue-950/90 dark:text-blue-100"
-                                  : "border border-zinc-300 bg-zinc-200/70 text-zinc-500 opacity-40 grayscale dark:border-zinc-700 dark:bg-zinc-800/60 dark:text-zinc-400"
-                              : isPreview
-                                ? "z-40 animate-pulse border-2 border-dashed border-blue-500 bg-blue-500/20 text-blue-950 shadow-md dark:text-blue-50"
-                                : isConflict
-                                  ? "z-30 border-2 border-rose-500 bg-rose-50/95 text-rose-950 shadow-sm hover:z-40 dark:bg-rose-950/90 dark:text-rose-100"
-                                  : isExploring
-                                    ? `border-2 border-dashed ${style.border} ${style.bg} ${style.text} opacity-90 hover:z-30 hover:opacity-100 hover:shadow-md`
-                                    : `border ${style.bg} ${style.border} ${style.text} ${style.hoverBg} hover:z-30 hover:shadow-md`
-                          } ${isDraftCustom ? "z-40 ring-2 ring-teal-500" : ""} ${
-                            isEditMode && !isPreview
-                              ? "cursor-grab active:cursor-grabbing touch-none select-none"
-                              : !isPreview
-                                ? "cursor-pointer"
-                                : ""
-                          }`}
-                          title={`${block.courseCode} — ${block.title} (${formatTimeDisplay(
-                            block.startTime,
-                          )} – ${formatTimeDisplay(block.endTime)})${
-                            block.weekPattern !== "both"
-                              ? ` [${block.weekPattern === "week1" ? "Week 1" : "Week 2"}]`
-                              : ""
-                          }${isExploring ? " • Exploring" : ""}${
-                            block.isFull ? " • Warning: Class may be full" : ""
-                          }${
-                            isConflict
-                              ? ` • Conflicts with ${block.conflictWith?.join(", ")}`
-                              : ""
-                          }`}
-                        >
-                          {isEditMode && block.isCustom && !isDraftCustom && (
-                            <div
-                              data-resize-handle="top"
-                              onPointerDown={(ev) =>
-                                startCustomBlockDrag(ev, block, "resize-top")
-                              }
-                              className="absolute inset-x-0 top-0 z-10 h-1.5 touch-none cursor-ns-resize"
-                              title="Drag to adjust start time"
-                            />
-                          )}
-
-                          <div className="flex h-full flex-col justify-between leading-tight">
-                            <div>
-                              <div className="flex items-start justify-between gap-0.5">
-                                <span className="font-code truncate font-black tracking-tight">
-                                  {block.courseCode}
-                                </span>
-                                <div className="flex shrink-0 items-center gap-0.5">
-                                  {block.weekPattern !== "both" && (
-                                    <span
-                                      className={`rounded px-1 text-[8px] font-bold uppercase ${
-                                        block.weekPattern === "week1"
-                                          ? "bg-blue-600/20 text-blue-900 dark:bg-blue-400/25 dark:text-blue-100"
-                                          : "bg-purple-600/20 text-purple-900 dark:bg-purple-400/25 dark:text-purple-100"
-                                      }`}
-                                    >
-                                      {block.weekPattern === "week1"
-                                        ? "W1"
-                                        : "W2"}
-                                    </span>
-                                  )}
-                                  {block.type && !isHalfWidth && (
-                                    <span className="rounded bg-black/10 px-1 text-[8.5px] font-medium dark:bg-white/10">
-                                      {block.type}
-                                    </span>
-                                  )}
-                                  {isEditMode &&
-                                    !isPreview &&
-                                    !isDraftCustom &&
-                                    onRemoveBlock && (
-                                      <button
-                                        type="button"
-                                        data-no-drag="true"
-                                        onPointerDown={(e) => e.stopPropagation()}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setPendingRemoval({
-                                            kind: "block",
-                                            block,
-                                          });
-                                        }}
-                                        className="rounded px-1 text-[11px] font-bold leading-none text-zinc-600 hover:bg-rose-500 hover:text-white dark:text-zinc-300"
-                                        title={`Remove ${block.courseCode} ${block.type ?? ""}`}
-                                      >
-                                        &times;
-                                      </button>
-                                    )}
-                                </div>
-                              </div>
-                              {(!isVeryShortBlock || isConflict || block.isFull) && (
-                                <p className="line-clamp-1 text-[9.5px] leading-tight opacity-80">
-                                  {isConflict ? (
-                                    "⚠ Conflict"
-                                  ) : block.isFull ? (
-                                    <span className="font-semibold text-amber-600 dark:text-amber-400">
-                                      ⚠ May be full
-                                    </span>
-                                  ) : isExploring ? (
-                                    `Exploring • ${block.type || ""}`
-                                  ) : (
-                                    block.title
-                                  )}
-                                </p>
-                              )}
-                            </div>
-
-                            <div className="flex items-center justify-between gap-1 text-[9px]">
-                              <span className="truncate opacity-75">
-                                {block.room || "TBA"}
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1">
-                                {!isHalfWidth && (!showRmp || !block.rmp) && (
-                                  <span className="shrink-0 tabular-nums opacity-75">
-                                    {formatTimeDisplay(block.startTime)}
-                                  </span>
-                                )}
-                                {showRmp && (
-                                  <RmpStarBadge rmp={block.rmp} compact />
-                                )}
-                              </div>
-                            </div>
-                          </div>
-
-                          {isEditMode && block.isCustom && !isDraftCustom && (
-                            <div
-                              data-resize-handle="bottom"
-                              onPointerDown={(ev) =>
-                                startCustomBlockDrag(ev, block, "resize-bottom")
-                              }
-                              className="absolute inset-x-0 bottom-0 z-10 h-1.5 touch-none cursor-ns-resize"
-                              title="Drag to adjust end time"
-                            />
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Ghost Snap Target Slots during Course Block Drag or Click-to-Schedule */}
-                  {(dragCourse || hasGridPickers) && dayGhosts.length > 0 && (
-                    <div
-                      className={`${
-                        isPickerOverlay
-                          ? "pointer-events-auto"
-                          : "pointer-events-none"
-                      } absolute inset-0 z-40`}
-                    >
-                      {dayGhosts.map(({ ghost: g, leftPercent, widthPercent }, idx) => {
-                        const clampedStart = Math.max(
-                          g.startMinutes,
-                          startMinutes,
-                        );
-                        const clampedEnd = Math.min(
-                          g.endMinutes,
-                          endMinutesLimit,
-                        );
-                        if (clampedEnd <= clampedStart) return null;
-
-                        const ghostDuration = clampedEnd - clampedStart;
-                        const isShortGhost = ghostDuration <= 65;
-                        const isVeryShortGhost = ghostDuration <= 45;
-                        const topPercent =
-                          ((clampedStart - startMinutes) / totalMinutes) * 100;
-                        const heightPercent =
-                          (ghostDuration / totalMinutes) * 100;
-                        const isHovered = dragCourse
-                          ? dragCourse.hoveredCrn === g.crn
-                          : hoveredPickerCrn === g.crn;
-                        const showComponentInHeader =
-                          isMultiCoursePicker ||
-                          pickerByCourseCode.get(g.courseCode)?.component ===
-                            "ALL";
-
-                        const handleGhostActivate = (
-                          ev?: React.SyntheticEvent<HTMLElement>,
-                        ) => {
-                          if (!hasGridPickers) return;
-                          if (
-                            canPickOnGrid &&
-                            g.groupedOptions &&
-                            g.groupedOptions.length > 1 &&
-                            !g.isCurrent
-                          ) {
-                            const rect =
-                              ev?.currentTarget.getBoundingClientRect();
-                            const spaceBelow = rect
-                              ? window.innerHeight - rect.bottom
-                              : 300;
-                            const placeBelow =
-                              !rect || spaceBelow >= 240 || spaceBelow >= rect.top;
-                            const left = rect
-                              ? Math.max(
-                                  12,
-                                  Math.min(rect.left, window.innerWidth - 300),
-                                )
-                              : 16;
-                            setSlotGroupPicker({
-                              options: g.groupedOptions,
-                              anchor: rect
-                                ? placeBelow
-                                  ? { left, top: rect.bottom + 6 }
-                                  : {
-                                      left,
-                                      bottom: window.innerHeight - rect.top + 6,
-                                    }
-                                : { left: 16, top: 80 },
-                            });
-                            return;
-                          }
-                          if (canPickOnGrid) {
-                            onSelectSection?.(g.courseCode, g.component, g.crn);
-                            return;
-                          }
-                          openGhostDetails(g);
-                        };
-                        const compAlreadySelected =
-                          isPickerOverlay &&
-                          !g.isCurrent &&
-                          componentsWithCurrent.has(
-                            `${g.courseCode}:${g.component}`,
-                          );
-
-                        return (
-                          <div
-                            key={`${g.id}-${idx}`}
-                            data-ghost-crn={g.crn}
-                            role={isPickerOverlay ? "button" : undefined}
-                            tabIndex={isPickerOverlay ? 0 : undefined}
-                            onMouseEnter={
-                              isPickerOverlay
-                                ? () => setHoveredPickerCrn(g.crn)
-                                : undefined
-                            }
-                            onMouseLeave={
-                              isPickerOverlay
-                                ? () => setHoveredPickerCrn(null)
-                                : undefined
-                            }
-                            onClick={
-                              isPickerOverlay
-                                ? (ev) => {
-                                    ev.stopPropagation();
-                                    handleGhostActivate(ev);
-                                  }
-                                : undefined
-                            }
-                            onKeyDown={
-                              isPickerOverlay
-                                ? (ev) => {
-                                    if (ev.key === "Enter" || ev.key === " ") {
-                                      ev.preventDefault();
-                                      ev.stopPropagation();
-                                      handleGhostActivate(ev);
-                                    }
-                                  }
-                                : undefined
-                            }
-                            style={{
-                              top: `${topPercent}%`,
-                              height: `${heightPercent}%`,
-                              left: `calc(${leftPercent}% + 2px)`,
-                              width: `calc(${widthPercent}% - 4px)`,
-                            }}
-                            title={
-                              isPickerOverlay
-                                ? canPickOnGrid
-                                  ? `Click to schedule ${g.label} (${formatTimeDisplay(g.startTime)}–${formatTimeDisplay(g.endTime)} • ${g.room})`
-                                  : `Click to view ${g.label} (${formatTimeDisplay(g.startTime)}–${formatTimeDisplay(g.endTime)} • ${g.room})`
-                                : undefined
-                            }
-                            className={`absolute flex ${
-                              isVeryShortGhost
-                                ? "flex-row items-center justify-between gap-1 px-1 py-0 text-[9px] leading-none"
-                                : `flex-col justify-between leading-tight ${
-                                    isShortGhost ? "px-1 py-0.5 text-[9.5px]" : "p-1 text-[10px]"
-                                  }`
-                            } overflow-hidden rounded-md border-2 border-dashed transition ${
-                              isPickerOverlay ? "cursor-pointer" : ""
-                            } ${g.isCurrent ? "z-40 " : ""}${
-                              g.fits
-                                ? getFittingGhostClasses(
-                                    g.component,
-                                    isHovered,
-                                    g.multiColorIndex,
-                                    compAlreadySelected,
-                                    isMultiCoursePicker,
-                                  )
-                                : compAlreadySelected
-                                  ? isHovered
-                                    ? "z-50 border-rose-500 bg-rose-500/30 text-rose-950 ring-2 ring-rose-400 shadow-md dark:border-rose-400 dark:bg-rose-900/75 dark:text-rose-50"
-                                    : isMultiCoursePicker
-                                      ? "border-rose-700/55 bg-rose-950/15 text-rose-900/70 opacity-45 dark:border-rose-700/50 dark:bg-rose-950/35 dark:text-rose-300/65"
-                                      : "border-rose-400/70 bg-rose-500/10 text-rose-900/75 opacity-60 dark:border-rose-500/60 dark:bg-rose-950/45 dark:text-rose-200/80"
-                                  : isHovered
-                                    ? "z-50 border-rose-600 bg-rose-500/35 text-rose-950 ring-2 ring-rose-500 shadow-md dark:border-rose-400 dark:bg-rose-900/80 dark:text-rose-50"
-                                    : "border-rose-500 bg-rose-500/20 text-rose-950 dark:border-rose-400 dark:bg-rose-950/75 dark:text-rose-100"
-                            }`}
-                          >
-                            <div className="flex min-w-0 items-center justify-between gap-1 font-semibold">
-                              <span className="truncate">
-                                {g.groupedOptions &&
-                                g.groupedOptions.length > 1 &&
-                                !g.isCurrent
-                                  ? (() => {
-                                      const noun =
-                                        g.component === "TUT"
-                                          ? "Tutorials"
-                                          : g.component === "LAB"
-                                            ? "Labs"
-                                            : g.component === "LEC"
-                                              ? "Lectures"
-                                              : g.component === "SEM"
-                                                ? "Seminars"
-                                                : "Sections";
-                                      return isMultiCoursePicker
-                                        ? `${g.courseCode} · ${g.groupedOptions.length} ${noun}`
-                                        : `${g.groupedOptions.length} ${noun}`;
-                                    })()
-                                  : isMultiCoursePicker
-                                    ? `${g.courseCode} ${g.component}`
-                                    : showComponentInHeader
-                                      ? `${g.component} ${g.crn}`
-                                      : `CRN ${g.crn}`}
-                              </span>
-                              {(!g.groupedOptions ||
-                                g.groupedOptions.length === 1 ||
-                                g.isCurrent) &&
-                                g.weekPattern !== "both" && (
-                                  <span className="shrink-0 rounded bg-black/15 px-1 text-[8px] uppercase">
-                                    {g.weekPattern === "week1" ? "W1" : "W2"}
-                                  </span>
-                                )}
-                            </div>
-                            <span
-                              className={`truncate opacity-85 ${
-                                isVeryShortGhost
-                                  ? "shrink-0 text-[8.5px]"
-                                  : isShortGhost
-                                    ? "text-[8.5px]"
-                                    : "text-[9px]"
-                              }`}
-                            >
-                              {g.isCurrent
-                                ? `✓ Current ${g.component}`
-                                : g.groupedOptions &&
-                                    g.groupedOptions.length > 1
-                                  ? isVeryShortGhost
-                                    ? `(${g.groupedOptions.length})`
-                                    : `Click to choose (${g.groupedOptions.length})`
-                                  : isVeryShortGhost
-                                    ? g.fits
-                                      ? compAlreadySelected
-                                        ? "Switch"
-                                        : "Fits"
-                                      : "Conflict"
-                                    : compAlreadySelected
-                                      ? `${g.room} • ${g.fits ? "Switch" : "Conflict"}`
-                                      : g.fits
-                                        ? `${g.room} • Fits`
-                                        : `${g.room} • Conflict`}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Bottom Days Header */}
-        <DayHeaderStrip position="bottom" days={visibleDays} />
-      </div>
 
       {/* Confirm Remove Block Modal */}
       {isEditMode &&
@@ -2510,6 +2859,175 @@ export function WeekScheduleGrid({
           );
         })()}
 
+      {/* Edit Blocked Time Modal */}
+      {isEditMode && editingBlockedSlot && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-blocked-slot-title"
+          {...editingBlockedBackdropProps}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl dark:border-slate-800 dark:bg-slate-900"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3
+                  id="edit-blocked-slot-title"
+                  className="text-sm font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  Edit blocked time
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  Adjust day, label, or exact start and end times.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingBlockedSlot(null)}
+                aria-label="Close"
+                className="rounded-xl p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                &times;
+              </button>
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const startMins = parseTimeToMinutes(editBlkStart);
+                const endMins = parseTimeToMinutes(editBlkEnd);
+                if (!editBlkStart || !editBlkEnd || endMins <= startMins) {
+                  setEditBlkError("End time must be after start time.");
+                  return;
+                }
+                const nextSlot: BlockedTimeSlot = {
+                  ...editingBlockedSlot,
+                  day: editBlkDay,
+                  startTime: editBlkStart,
+                  endTime: editBlkEnd,
+                  label: editBlkLabel.trim() || "Blocked",
+                };
+                onUpdateBlockedSlots?.((prev) =>
+                  mergeBlockedSlots(
+                    prev.map((s) =>
+                      s.id === editingBlockedSlot.id ? nextSlot : s,
+                    ),
+                  ),
+                );
+                setEditingBlockedSlot(null);
+              }}
+              className="mt-4 space-y-3 text-xs"
+            >
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Day
+                  </span>
+                  <select
+                    value={editBlkDay}
+                    onChange={(e) => setEditBlkDay(e.target.value as DayOfWeek)}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    {DAYS_OF_WEEK.map((d) => (
+                      <option key={d.key} value={d.key}>
+                        {d.fullLabel}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Label
+                  </span>
+                  <input
+                    type="text"
+                    value={editBlkLabel}
+                    onChange={(e) => setEditBlkLabel(e.target.value)}
+                    placeholder="Blocked"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    Start time
+                  </span>
+                  <input
+                    type="time"
+                    value={editBlkStart}
+                    onChange={(e) => {
+                      setEditBlkStart(e.target.value);
+                      setEditBlkError(null);
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  />
+                </label>
+
+                <label className="space-y-1">
+                  <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                    End time
+                  </span>
+                  <input
+                    type="time"
+                    value={editBlkEnd}
+                    onChange={(e) => {
+                      setEditBlkEnd(e.target.value);
+                      setEditBlkError(null);
+                    }}
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 tabular-nums focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  />
+                </label>
+              </div>
+
+              {editBlkError && (
+                <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                  {editBlkError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                {onRemoveBlockedSlot ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onRemoveBlockedSlot(editingBlockedSlot.id);
+                      setEditingBlockedSlot(null);
+                    }}
+                    className="rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-100 dark:border-rose-800/70 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950/70"
+                  >
+                    Remove
+                  </button>
+                ) : (
+                  <span />
+                )}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingBlockedSlot(null)}
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-xl bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-sky-700"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Selected Block Inspector Modal */}
       {selectedCourse && (
         <div
@@ -2545,7 +3063,7 @@ export function WeekScheduleGrid({
             selectedModalBackdropUpRef.current = false;
           }}
         >
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+          <div className="max-h-[85vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200/90 bg-white p-5 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
             <div className="flex items-start justify-between">
               <div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -2620,12 +3138,59 @@ export function WeekScheduleGrid({
                   <span className="text-slate-500 dark:text-slate-400">
                     Instructor
                   </span>
-                  <div className="flex items-center gap-1.5">
-                    <span className="font-medium text-slate-800 dark:text-slate-200">
-                      {selectedCourse.instructor}
-                    </span>
-                    {showRmp && <RmpStarBadge rmp={selectedCourse.rmp} />}
-                  </div>
+                  {showRmp ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        const courseInfo = !selectedCourse.isCustom
+                          ? courseMap?.get(selectedCourse.courseCode)
+                          : undefined;
+                        const sec =
+                          courseInfo && selectedCourse.crn
+                            ? courseInfo.sections.find(
+                                (s) => s.crn === selectedCourse.crn,
+                              )
+                            : undefined;
+                        const resolvedRmp =
+                          sec?.rmp ?? selectedCourse.rmp ?? null;
+                        const resolvedSalaries =
+                          (resolvedRmp
+                            ? salariesByRmpId?.[
+                                String(
+                                  resolvedRmp.legacyId ?? resolvedRmp.fullName,
+                                )
+                              ]
+                            : undefined) ??
+                          sec?.salaries ??
+                          [];
+                        setProfProfile({
+                          name: selectedCourse.instructor!,
+                          courseCode: selectedCourse.courseCode,
+                          rmp: resolvedRmp,
+                          salaries: resolvedSalaries,
+                          anchor: buildProfProfileAnchor(
+                            e.currentTarget.getBoundingClientRect(),
+                          ),
+                        });
+                      }}
+                      title="View instructor rating & salary history"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 font-medium text-slate-800 transition-colors hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <span className="underline decoration-dotted underline-offset-2">
+                        {selectedCourse.instructor}
+                      </span>
+                      <RmpStarBadge
+                        rmp={selectedCourse.rmp}
+                        interactive={false}
+                      />
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-slate-800 dark:text-slate-200">
+                        {selectedCourse.instructor}
+                      </span>
+                    </div>
+                  )}
                 </div>
               )}
               {selectedCourse.crn && (
@@ -2639,6 +3204,50 @@ export function WeekScheduleGrid({
                 </div>
               )}
             </div>
+
+            {!selectedCourse.isCustom &&
+              (() => {
+                const courseInfo = courseMap?.get(selectedCourse.courseCode);
+                if (!courseInfo) return null;
+                const metaParts = [
+                  `${courseInfo.creditHours} cr`,
+                  courseInfo.subjectName || courseInfo.subject,
+                  courseInfo.level ? `${courseInfo.level}-level` : null,
+                ].filter(Boolean);
+
+                return (
+                  <div className="mt-3 space-y-2 border-t border-slate-100 pt-3 text-xs dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {metaParts.join(" · ")}
+                      </span>
+                      {courseInfo.calendarUrl && (
+                        <a
+                          href={courseInfo.calendarUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] font-medium text-sky-600 hover:underline dark:text-sky-400"
+                        >
+                          Academic Calendar ↗
+                        </a>
+                      )}
+                    </div>
+                    {courseInfo.description && (
+                      <p className="text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300">
+                        {courseInfo.description}
+                      </p>
+                    )}
+                    {courseInfo.prerequisiteText && (
+                      <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                        <span className="font-medium text-slate-700 dark:text-slate-200">
+                          Prerequisites:{" "}
+                        </span>
+                        {courseInfo.prerequisiteText}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
 
             {confirmViewModeAdd &&
               !isEditMode &&
@@ -2917,6 +3526,12 @@ export function WeekScheduleGrid({
           </>
         );
       })()}
-    </div>
+      {showRmp && (
+        <InstructorProfilePopover
+          profile={profProfile}
+          onClose={() => setProfProfile(null)}
+        />
+      )}
+    </>
   );
 }
