@@ -11,7 +11,7 @@ import {
 } from "@/lib/onboarding";
 import type { RawSearchParams } from "@/lib/queries";
 import type { StudentProfile } from "@/lib/student-courses";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getVerifiedServerUser } from "@/lib/supabase/server";
 
 import { OnboardingFlow } from "./_components/onboarding-flow";
 
@@ -60,11 +60,9 @@ async function OnboardingContent({
   const nextPath = getSafeNextPath(rawNext);
 
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getVerifiedServerUser(supabase);
 
-  const email = user?.email?.toLowerCase().trim() ?? "";
+  const email = user?.email ?? "";
   if (!user || !email.endsWith("@ontariotechu.net")) {
     redirect("/login?next=%2Fonboarding");
   }

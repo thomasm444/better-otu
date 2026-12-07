@@ -1,6 +1,7 @@
 "use client";
 
 import type { User } from "@supabase/supabase-js";
+import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import React, {
   useCallback,
@@ -25,8 +26,9 @@ import {
 import { fetchStudentProfileWithPrograms } from "@/lib/student-courses";
 import {
   formatShortcutDisplay,
-  loadShortcutsFromProfile,
   matchesShortcutEvent,
+  mergeWithDefaultShortcuts,
+  setStoredShortcuts,
   useShortcuts,
 } from "@/lib/shortcuts";
 import { useAuth } from "@/components/auth-provider";
@@ -54,10 +56,20 @@ import {
   type SectionGridPickerTarget,
   type TermScheduleCatalog,
 } from "../types";
-import { BannerExportModal } from "./banner-export-modal";
-import { CalendarExportModal } from "./calendar-export-modal";
 import { CourseLookupPanel } from "./course-lookup-panel";
 import { WeekScheduleGrid } from "./timetable-grid";
+
+const BannerExportModal = dynamic(
+  () =>
+    import("./banner-export-modal").then((m) => m.BannerExportModal),
+  { ssr: false },
+);
+
+const CalendarExportModal = dynamic(
+  () =>
+    import("./calendar-export-modal").then((m) => m.CalendarExportModal),
+  { ssr: false },
+);
 
 interface ScheduleContainerProps {
   initialCatalog: TermScheduleCatalog;
@@ -137,11 +149,6 @@ export function ScheduleContainer({
   const router = useRouter();
   const { user, authReady } = useAuth();
   const shortcuts = useShortcuts();
-
-  useEffect(() => {
-    if (!authReady || !user?.id) return;
-    void loadShortcutsFromProfile(supabase, user.id).catch(() => {});
-  }, [authReady, user?.id, supabase]);
 
   const [viewMode, setViewMode] = useState<ScheduleViewMode>("combined");
   const [showRmp, setShowRmp] = useState(false);
@@ -298,6 +305,8 @@ export function ScheduleContainer({
 
   const [isCalendarModalOpen, setIsCalendarModalOpen] = useState(false);
   const [isBannerModalOpen, setIsBannerModalOpen] = useState(false);
+  const [hasOpenedBannerModal, setHasOpenedBannerModal] = useState(false);
+  const [hasOpenedCalendarModal, setHasOpenedCalendarModal] = useState(false);
   const bannerExportTriggerRef = useRef<HTMLButtonElement>(null);
   const [syncStatus, setSyncStatus] = useState<
     "idle" | "unsaved" | "saving" | "saved" | "local" | "error"
@@ -395,6 +404,9 @@ export function ScheduleContainer({
       .then((profile) => {
         if (!active) return;
         setUserYearOfStudy(profile?.year_of_study ?? null);
+        if (profile?.shortcuts) {
+          setStoredShortcuts(mergeWithDefaultShortcuts(profile.shortcuts));
+        }
       })
       .catch(() => {
         if (!active) return;
@@ -2152,7 +2164,10 @@ export function ScheduleContainer({
                     ? "Select at least one course section with a 5-digit CRN to export"
                     : `Export ${exportBannerCrns.length} CRN${exportBannerCrns.length === 1 ? "" : "s"} to Banner Add/Drop`
                 }
-                onClick={() => setIsBannerModalOpen(true)}
+                onClick={() => {
+                  setHasOpenedBannerModal(true);
+                  setIsBannerModalOpen(true);
+                }}
                 className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-surface-subtle hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <span>Export to Add/Drop</span>
@@ -2164,7 +2179,10 @@ export function ScheduleContainer({
               {/* Calendar Export */}
               <button
                 type="button"
-                onClick={() => setIsCalendarModalOpen(true)}
+                onClick={() => {
+                  setHasOpenedCalendarModal(true);
+                  setIsCalendarModalOpen(true);
+                }}
                 className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg bg-brand px-2.5 py-1.5 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover"
               >
                 <span>Export / Sync Calendar</span>
@@ -2597,24 +2615,34 @@ export function ScheduleContainer({
       </div>
 
       {/* Banner Add/Drop Export Modal */}
-      <BannerExportModal
-        isOpen={isBannerModalOpen}
-        onClose={() => setIsBannerModalOpen(false)}
-        term={activeTerm}
-        termLabel={activeTermLabel}
-        crns={exportBannerCrns}
-        triggerRef={bannerExportTriggerRef}
-      />
+      {(isBannerModalOpen || hasOpenedBannerModal) && (
+        <BannerExportModal
+          isOpen={isBannerModalOpen}
+          onClose={() => {
+            setHasOpenedBannerModal(true);
+            setIsBannerModalOpen(false);
+          }}
+          term={activeTerm}
+          termLabel={activeTermLabel}
+          crns={exportBannerCrns}
+          triggerRef={bannerExportTriggerRef}
+        />
+      )}
 
       {/* Calendar Export Modal */}
-      <CalendarExportModal
-        isOpen={isCalendarModalOpen}
-        onClose={() => setIsCalendarModalOpen(false)}
-        term={activeTerm}
-        termLabel={catalog.termLabel}
-        userId={user?.id ?? null}
-        activeCrns={activeCrns}
-      />
+      {(isCalendarModalOpen || hasOpenedCalendarModal) && (
+        <CalendarExportModal
+          isOpen={isCalendarModalOpen}
+          onClose={() => {
+            setHasOpenedCalendarModal(true);
+            setIsCalendarModalOpen(false);
+          }}
+          term={activeTerm}
+          termLabel={catalog.termLabel}
+          userId={user?.id ?? null}
+          activeCrns={activeCrns}
+        />
+      )}
 
       {/* Unsaved Changes Leave Confirmation Modal */}
       {pendingLeaveAction && (

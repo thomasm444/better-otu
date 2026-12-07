@@ -1,13 +1,19 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAuth } from "@/components/auth-provider";
-import { ProfileDrawer } from "@/components/profile-drawer";
 import { signInWithOntarioTechGoogle, signOut } from "@/lib/auth";
+import { invalidateDegreePlansCache } from "@/lib/degree-plan-storage";
 import { invalidateStudentProfileCache } from "@/lib/student-courses";
+
+const ProfileDrawer = dynamic(
+  () => import("@/components/profile-drawer").then((m) => m.ProfileDrawer),
+  { ssr: false },
+);
 
 const emptySubscribe = () => () => {};
 const getClientSnapshot = () => true;
@@ -51,6 +57,7 @@ export function AuthButton({
   const loading = !isHydrated || !authReady;
   const [submitting, setSubmitting] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [hasOpenedProfile, setHasOpenedProfile] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -104,6 +111,7 @@ export function AuthButton({
     setSubmitting(true);
     try {
       invalidateStudentProfileCache();
+      invalidateDegreePlansCache();
       await signOut();
       router.replace("/login");
       router.refresh();
@@ -135,7 +143,10 @@ export function AuthButton({
               <button
                 ref={profileTriggerRef}
                 type="button"
-                onClick={() => setProfileOpen(true)}
+                onClick={() => {
+                  setHasOpenedProfile(true);
+                  setProfileOpen(true);
+                }}
                 aria-expanded={profileOpen}
                 className={`inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium leading-none transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none ${
                   profileOpen || isProfileActive
@@ -194,7 +205,7 @@ export function AuthButton({
             </button>
           </div>
         )}
-        {user && (
+        {user && (profileOpen || hasOpenedProfile) && (
           <ProfileDrawer
             isOpen={profileOpen}
             onClose={() => setProfileOpen(false)}
@@ -228,7 +239,10 @@ export function AuthButton({
           <button
             ref={profileTriggerRef}
             type="button"
-            onClick={() => setProfileOpen(true)}
+            onClick={() => {
+              setHasOpenedProfile(true);
+              setProfileOpen(true);
+            }}
             aria-expanded={profileOpen}
             className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
           >

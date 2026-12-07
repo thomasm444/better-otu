@@ -79,7 +79,6 @@ export interface NormalizedMeetingSlot {
   building: string | null;
   location: string;
   weekPattern: WeekPattern;
-  dates: string[];
 }
 
 export interface ProfessorSalaryRecord {
@@ -107,19 +106,19 @@ export interface ScheduleSection {
   courseCode: string;
   title: string;
   sequenceNumber: string | null;
-  scheduleTypeDescription: string | null;
+  scheduleTypeDescription?: string | null;
   component: CourseComponentType;
   linkIdentifier: string | null;
   linkGroup: string | null;
-  instructionalMethod: string | null;
-  instructionalMethodDescription: string | null;
-  campusDescription: string | null;
+  instructionalMethod?: string | null;
+  instructionalMethodDescription?: string | null;
+  campusDescription?: string | null;
   deliveryMode: DeliveryMode;
   isOnline: boolean;
   isAsync: boolean;
   seatsAvailable: number | null;
   maximumEnrollment: number | null;
-  openSection: boolean;
+  openSection?: boolean;
   creditHours: number | null;
   instructor: string | null;
   rmp?: SectionRmpInfo | null;
@@ -587,11 +586,16 @@ export const THEME_STYLES: Record<
   },
 };
 
+const parsedTimeCache = new Map<string, number>();
+
 /**
  * Converts a string like "08:10", "08:10:00", or "8:10 AM" into total minutes from midnight.
  */
 export function parseTimeToMinutes(timeStr: string): number {
   if (!timeStr) return 0;
+
+  const cached = parsedTimeCache.get(timeStr);
+  if (cached !== undefined) return cached;
 
   const trimmed = timeStr.trim().toLowerCase();
   const isPM = trimmed.includes("pm");
@@ -604,7 +608,11 @@ export function parseTimeToMinutes(timeStr: string): number {
   if (isPM && hours < 12) hours += 12;
   if (isAM && hours === 12) hours = 0;
 
-  return hours * 60 + minutes;
+  const result = hours * 60 + minutes;
+  if (parsedTimeCache.size < 2000) {
+    parsedTimeCache.set(timeStr, result);
+  }
+  return result;
 }
 
 export function minutesToTimeString(minutes: number): string {

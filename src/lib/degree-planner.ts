@@ -1,3 +1,8 @@
+import {
+  DEFAULT_START_YEAR,
+  MAX_START_YEAR,
+  MIN_START_YEAR,
+} from "@/lib/onboarding";
 import type {
   BannerRestrictions,
   CatalogCourse,
@@ -67,9 +72,7 @@ export function normalizeTermSlots(
   }
   return next;
 }
-export const DEFAULT_START_YEAR = 2026;
-export const MIN_START_YEAR = 2008;
-export const MAX_START_YEAR = 2027;
+export { DEFAULT_START_YEAR, MAX_START_YEAR, MIN_START_YEAR };
 export const MIN_PLAN_CATALOG_YEAR = "2021-22";
 
 /**

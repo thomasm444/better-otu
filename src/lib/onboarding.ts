@@ -1,4 +1,6 @@
-import { MAX_START_YEAR, MIN_START_YEAR } from "@/lib/degree-planner";
+export const DEFAULT_START_YEAR = 2026;
+export const MIN_START_YEAR = 2008;
+export const MAX_START_YEAR = 2027;
 
 export const ONBOARDING_COOKIE_NAME = "better_otu_onboarded";
 export const AUTH_NEXT_COOKIE_NAME = "better_otu_auth_next";

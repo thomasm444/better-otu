@@ -16,6 +16,10 @@ import {
   termCalendarYear,
 } from "@/lib/degree-planner";
 import type { PlannerTerm } from "@/lib/degree-types";
+import {
+  fetchStudentCourses,
+  invalidateStudentCoursesCache,
+} from "@/lib/student-courses";
 
 const SCHEDULE_STORAGE_PREFIX = "otu-schedule-v2:";
 const BLOCKED_ROW_CODE = "__BLOCKED__";
@@ -169,22 +173,17 @@ export async function loadUserTermScheduleFromDb(
   customBlocks: ScheduleBlock[];
   hasAnyRows: boolean;
 }> {
-  const { data, error } = await supabase
-    .from("student_courses")
-    .select("course_code, selected_crn, status, updated_at")
-    .eq("user_id", userId)
-    .eq("semester", term)
-    .order("created_at", { ascending: true });
+  const allRows = await fetchStudentCourses(supabase, term, userId);
+  const rows = allRows
+    .slice()
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
-  if (error) throw error;
-
-  const rows = (data ?? []) as StudentCourseTermRow[];
   return parseTermScheduleRows(rows, courseMap);
 }
 
 /**
- * Fetches all `student_courses` rows for a user in a single query and derives
- * the active term's schedule, completed courses, and Fall/Winter planned codes.
+ * Fetches all `student_courses` rows for a user (via unified session cache)
+ * and derives the active term's schedule, completed courses, and Fall/Winter planned codes.
  */
 export async function loadUserScheduleHydrationFromDb(
   supabase: SupabaseClient,
@@ -200,17 +199,10 @@ export async function loadUserScheduleHydrationFromDb(
   fallCodes: string[];
   winterCodes: string[];
 }> {
-  const { data, error } = await supabase
-    .from("student_courses")
-    .select("course_code, selected_crn, semester, status, updated_at")
-    .eq("user_id", userId)
-    .order("created_at", { ascending: true });
-
-  if (error) throw error;
-
-  const rows = (data ?? []) as Array<
-    StudentCourseTermRow & { semester: string }
-  >;
+  const allRows = await fetchStudentCourses(supabase, undefined, userId);
+  const rows = allRows
+    .slice()
+    .sort((a, b) => a.created_at.localeCompare(b.created_at));
 
   const termRows: StudentCourseTermRow[] = [];
   const completedCourses: string[] = [];
@@ -317,6 +309,7 @@ export async function syncUserTermScheduleToDb(
 
   const { error: delErr } = await deleteQuery;
   if (delErr) throw delErr;
+  invalidateStudentCoursesCache(userId);
 }
 
 export function loadLocalDegreePlans(): Array<{

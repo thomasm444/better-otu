@@ -5,7 +5,7 @@ import {
   GoogleLogoIcon,
   GoogleMeetIcon,
   GoogleServiceIcon,
-} from "@/app/_components/google-shortcuts-modal";
+} from "@/app/_components/google-icons";
 import type { ColorTheme } from "@/app/course-schedules/types";
 import type { DegreePlanRecord } from "@/lib/degree-plan-storage";
 import {
@@ -385,6 +385,7 @@ export function ClassicPortalView({
         {/* 1. Course Schedules Card */}
         <Link
           href="/course-schedules"
+          prefetch={true}
           className="group relative flex flex-col justify-between overflow-hidden rounded-2xl border border-line bg-surface p-5 shadow-[var(--shadow-sm)] transition-all duration-300 ease-[var(--ease-standard)] will-change-transform hover:-translate-y-2 hover:scale-[1.02] hover:border-accent-line hover:ring-2 hover:ring-accent/15 hover:shadow-[var(--shadow-lg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
         >
           <div
@@ -439,6 +440,7 @@ export function ClassicPortalView({
         {/* 2. Campus Map Card */}
         <Link
           href="/campus-map"
+          prefetch={true}
           className="group relative flex cursor-pointer flex-col justify-between overflow-hidden rounded-2xl border border-line bg-surface p-5 shadow-[var(--shadow-sm)] transition-all duration-300 ease-[var(--ease-standard)] will-change-transform hover:-translate-y-2 hover:scale-[1.02] hover:border-positive-line hover:ring-2 hover:ring-positive/15 hover:shadow-[var(--shadow-lg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
         >
           <div
@@ -487,6 +489,7 @@ export function ClassicPortalView({
         {/* 3. Degree Planner Card */}
         <Link
           href="/degree-planner"
+          prefetch={true}
           className="group relative flex flex-col justify-between overflow-hidden rounded-2xl border border-line bg-surface p-5 shadow-[var(--shadow-sm)] transition-all duration-300 ease-[var(--ease-standard)] will-change-transform hover:-translate-y-2 hover:scale-[1.02] hover:border-accent-line hover:ring-2 hover:ring-accent/15 hover:shadow-[var(--shadow-lg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
         >
           <div

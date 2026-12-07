@@ -1,5 +1,7 @@
 import "server-only";
 
+import fs from "node:fs/promises";
+import path from "node:path";
 import { cacheLife, cacheTag } from "next/cache";
 
 import {
@@ -442,20 +444,20 @@ export type CampusMapFeature = {
     coordinates: number[][][] | number[][][][];
   };
   properties: {
-    name: string | null;
-    externalId: string | null;
-    floor: string | null;
-    floorName: string | null;
-    building: string | null;
-    venue: string | null;
-    type: string | null;
-    capacity: number | null;
-    minCapacity: number | null;
-    capacitySource: string | null;
-    configType: string | null;
-    isBuildingContainer: boolean;
-    hasSchedule: boolean;
-    isLibraryRoom: boolean;
+    name?: string | null;
+    externalId?: string | null;
+    floor?: string | null;
+    floorName?: string | null;
+    building?: string | null;
+    venue?: string | null;
+    type?: string | null;
+    capacity?: number | null;
+    minCapacity?: number | null;
+    capacitySource?: string | null;
+    configType?: string | null;
+    isBuildingContainer?: boolean;
+    hasSchedule?: boolean;
+    isLibraryRoom?: boolean;
     isBookable?: boolean;
     bookingUuid?: string | null;
     rooms?: string[];
@@ -476,6 +478,8 @@ export type CampusMapData = {
   features: CampusMapFeature[];
   unmappedDetailedRes: CampusMapUnmappedSpace[];
   buildingNames?: Record<string, string>;
+  campusBuildings?: { north: string[]; downtown: string[] };
+  isPartialScheduledOnly?: boolean;
 };
 
 export type CampusMapWeekData = {
@@ -724,6 +728,97 @@ function getContainerSubRooms(externalId: string | null, dbSubRooms: string[] | 
 }
 
 /**
+ * Reads static campus_spaces metadata from `public/data/campus-map.json` on disk
+ * so server-side lookups avoid scanning 7,508 rows from Supabase.
+ */
+async function getCampusMapStaticSpaceMeta(): Promise<{
+  extIds: string[];
+  subRoomIds: string[];
+  scheduledRooms: ScheduledRoomMeta[];
+} | null> {
+  "use cache";
+  cacheLife("max");
+  cacheTag("campus-map-base");
+
+  try {
+    const filePath = path.join(process.cwd(), "public", "data", "campus-map.json");
+    const raw = await fs.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<CampusMapData>;
+    if (!Array.isArray(parsed.features) || parsed.features.length === 0) {
+      return null;
+    }
+
+    const extSet = new Set<string>(
+      Object.values(SPACE_PATCHES).map((patch) => patch.externalId),
+    );
+    const subRoomSet = new Set<string>([
+      ...U5_EXTRA_SUB_ROOMS,
+      ...UP_EXTRA_SUB_ROOMS,
+    ]);
+    const scheduledRooms: ScheduledRoomMeta[] = [];
+
+    for (const feat of parsed.features) {
+      const p = feat.properties;
+      if (!p) continue;
+      const eid = getEffectiveExternalId(feat.id, p.externalId ?? null);
+      if (eid) extSet.add(eid);
+      if (p.isBuildingContainer && Array.isArray(p.rooms)) {
+        for (const sr of p.rooms) subRoomSet.add(sr);
+      }
+
+      const hasSchedule = Boolean(
+        p.hasSchedule || p.isLibraryRoom || p.isBookable,
+      );
+      if (!hasSchedule) continue;
+
+      const rooms = p.isBuildingContainer
+        ? getContainerSubRooms(eid ?? null, p.rooms ?? null)
+        : (p.rooms ?? null);
+
+      scheduledRooms.push({
+        externalId: eid ?? null,
+        isBuildingContainer: Boolean(p.isBuildingContainer),
+        rooms,
+      });
+    }
+
+    return {
+      extIds: Array.from(extSet),
+      subRoomIds: Array.from(subRoomSet),
+      scheduledRooms,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function getRoomBookingDetailsMeta(): Promise<{
+  rbdBuildingMap: Record<string, string>;
+  rbdRooms: string[];
+}> {
+  "use cache: remote";
+  cacheLife("weeks");
+  cacheTag("campus-map-base");
+
+  const supabase = getPublicClient();
+  const { data, error } = await supabase
+    .from("room_booking_details")
+    .select("room, building");
+
+  if (error) {
+    throw new Error(`getRoomBookingDetailsMeta failed: ${error.message}`);
+  }
+
+  const rbdBuildingMap: Record<string, string> = {};
+  const rbdRooms: string[] = [];
+  for (const r of (data ?? []) as Array<{ room: string; building: string | null }>) {
+    rbdRooms.push(r.room);
+    if (r.building) rbdBuildingMap[r.room] = r.building;
+  }
+  return { rbdBuildingMap, rbdRooms };
+}
+
+/**
  * Lightweight cached room-ID lookup for weekly schedule normalization.
  */
 async function getCampusMapRoomLookup(): Promise<RoomLookupData> {
@@ -731,24 +826,30 @@ async function getCampusMapRoomLookup(): Promise<RoomLookupData> {
   cacheLife("weeks");
   cacheTag("campus-map-base");
 
-  const supabase = getPublicClient();
-  const [spaceIdsRaw, rbdRes] = await Promise.all([
-    collectPagesById<string>((lastId, limit) => {
-      let query = supabase
-        .from("campus_spaces")
-        .select("id, external_id, is_building_container, sub_rooms")
-        .or("external_id.not.is.null,is_building_container.eq.true")
-        .order("id", { ascending: true })
-        .limit(limit);
-      if (lastId !== null) query = query.gt("id", lastId);
-      return query;
-    }),
-    supabase.from("room_booking_details").select("room, building"),
+  const [staticMeta, rbdMeta] = await Promise.all([
+    getCampusMapStaticSpaceMeta(),
+    getRoomBookingDetailsMeta(),
   ]);
 
-  if (rbdRes.error) {
-    throw new Error(`getCampusMapRoomLookup failed: ${rbdRes.error.message}`);
+  if (staticMeta) {
+    return {
+      extIds: staticMeta.extIds,
+      rbdBuildingMap: rbdMeta.rbdBuildingMap,
+      subRoomIds: staticMeta.subRoomIds,
+    };
   }
+
+  const supabase = getPublicClient();
+  const spaceIdsRaw = await collectPagesById<string>((lastId, limit) => {
+    let query = supabase
+      .from("campus_spaces")
+      .select("id, external_id, is_building_container, sub_rooms")
+      .or("external_id.not.is.null,is_building_container.eq.true")
+      .order("id", { ascending: true })
+      .limit(limit);
+    if (lastId !== null) query = query.gt("id", lastId);
+    return query;
+  });
 
   const extSet = new Set<string>(
     Object.values(SPACE_PATCHES).map((patch) => patch.externalId),
@@ -768,16 +869,9 @@ async function getCampusMapRoomLookup(): Promise<RoomLookupData> {
     }
   }
 
-  const rbdBuildingMap: Record<string, string> = {};
-  for (const row of (rbdRes.data ?? []) as Array<{ room: string; building: string | null }>) {
-    if (row.room && row.building) {
-      rbdBuildingMap[row.room] = row.building;
-    }
-  }
-
   return {
     extIds: Array.from(extSet),
-    rbdBuildingMap,
+    rbdBuildingMap: rbdMeta.rbdBuildingMap,
     subRoomIds: Array.from(subRoomSet),
   };
 }
@@ -994,6 +1088,192 @@ export async function getCampusMapData(
   };
 }
 
+type CachedMapCourseMeeting = {
+  term: string;
+  start: number;
+  end: number;
+  start_date: string;
+  end_date: string;
+  room: string;
+  subject: string;
+  courseNum: string;
+  schedType: string;
+  crn: string | null;
+  monday: boolean;
+  tuesday: boolean;
+  wednesday: boolean;
+  thursday: boolean;
+  friday: boolean;
+  saturday: boolean;
+  sunday: boolean;
+};
+
+type CachedMapExamRow = {
+  subject_code: string | null;
+  course_code: string | null;
+  exam_date: string;
+  start: number;
+  end: number;
+  room: string;
+  crn: string | null;
+};
+
+async function getTermMapCourseMeetings(
+  term: string,
+): Promise<CachedMapCourseMeeting[]> {
+  "use cache: remote";
+  cacheLife("days");
+  cacheTag("sections", `campus-map-meetings-${term}`);
+
+  const supabase = getPublicClient();
+  const rows = await collectPagesById<number>((lastId, limit) => {
+    let query = supabase
+      .from("course_meetings")
+      .select(
+        `
+        id,
+        term,
+        begin_time,
+        end_time,
+        start_date,
+        end_date,
+        room,
+        meeting_schedule_type,
+        monday,
+        tuesday,
+        wednesday,
+        thursday,
+        friday,
+        saturday,
+        sunday,
+        courses!inner ( subject, course_number, schedule_type_description, crn )
+      `,
+      )
+      .eq("term", term)
+      .not("room", "is", null)
+      .not("begin_time", "is", null)
+      .not("end_time", "is", null)
+      .order("id", { ascending: true })
+      .limit(limit);
+    if (lastId !== null) query = query.gt("id", lastId);
+    return query;
+  });
+
+  type CourseMeetingJoinedRow = {
+    term: string;
+    begin_time: string;
+    end_time: string;
+    start_date: string | null;
+    end_date: string | null;
+    room: string;
+    meeting_schedule_type: string | null;
+    monday: boolean;
+    tuesday: boolean;
+    wednesday: boolean;
+    thursday: boolean;
+    friday: boolean;
+    saturday: boolean;
+    sunday: boolean;
+    courses:
+      | {
+          subject: string | null;
+          course_number: string | null;
+          schedule_type_description: string | null;
+          crn: string | null;
+        }
+      | Array<{
+          subject: string | null;
+          course_number: string | null;
+          schedule_type_description: string | null;
+          crn: string | null;
+        }>;
+  };
+
+  const out: CachedMapCourseMeeting[] = [];
+  for (const m of rows as CourseMeetingJoinedRow[]) {
+    if (!m.start_date || !m.end_date) continue;
+    const roomTrimmed = (m.room ?? "").trim();
+    if (!roomTrimmed || VIRTUAL_ROOM_CODES.has(roomTrimmed.toUpperCase())) {
+      continue;
+    }
+    const start = parseTimeToMins(m.begin_time);
+    const end = parseTimeToMins(m.end_time);
+    if (start < 0 || end <= start) continue;
+
+    const course = Array.isArray(m.courses) ? m.courses[0] : m.courses;
+    if (!course) continue;
+
+    out.push({
+      term: m.term,
+      start,
+      end,
+      start_date: m.start_date,
+      end_date: m.end_date,
+      room: roomTrimmed,
+      subject: (course.subject ?? "").trim(),
+      courseNum: (course.course_number ?? "").trim(),
+      schedType:
+        m.meeting_schedule_type || course.schedule_type_description || "",
+      crn: course.crn,
+      monday: Boolean(m.monday),
+      tuesday: Boolean(m.tuesday),
+      wednesday: Boolean(m.wednesday),
+      thursday: Boolean(m.thursday),
+      friday: Boolean(m.friday),
+      saturday: Boolean(m.saturday),
+      sunday: Boolean(m.sunday),
+    });
+  }
+  return out;
+}
+
+async function getMapExamSchedules(): Promise<CachedMapExamRow[]> {
+  "use cache: remote";
+  cacheLife("days");
+  cacheTag("exam-schedules");
+
+  const supabase = getPublicClient();
+  const rows = await collectPagesById<number>((lastId, limit) => {
+    let query = supabase
+      .from("exam_schedules")
+      .select("id, subject_code, course_code, exam_date, exam_time, duration, room, crn")
+      .order("id", { ascending: true })
+      .limit(limit);
+    if (lastId !== null) query = query.gt("id", lastId);
+    return query;
+  });
+
+  const out: CachedMapExamRow[] = [];
+  for (const ex of rows as Array<{
+    subject_code: string | null;
+    course_code: string | null;
+    exam_date: string | null;
+    exam_time: string | null;
+    duration: string | null;
+    room: string | null;
+    crn: string | null;
+  }>) {
+    if (!ex.exam_date) continue;
+    const roomTrimmed = (ex.room ?? "").trim();
+    if (!roomTrimmed || VIRTUAL_ROOM_CODES.has(roomTrimmed.toUpperCase())) {
+      continue;
+    }
+    const start = parseTimeToMins(ex.exam_time);
+    if (start < 0) continue;
+    const end = start + parseDurationToMins(ex.duration);
+    out.push({
+      subject_code: ex.subject_code,
+      course_code: ex.course_code,
+      exam_date: ex.exam_date,
+      start,
+      end,
+      room: roomTrimmed,
+      crn: ex.crn,
+    });
+  }
+  return out;
+}
+
 /**
  * Fetches and accurately merges live week-by-week schedules for `[weekStart .. weekStart+6]`
  * (clamped to 2026-09-01 .. 2027-04-30) from `course_meetings`, `exam_schedules`,
@@ -1044,68 +1324,24 @@ export async function getCampusMapWeekSchedule(
 
   const supabase = getPublicClient();
 
-  const [lookup, courseRowsRaw, reservationRowsRaw, examRowsRaw, libraryRes] = await Promise.all([
-    getCampusMapRoomLookup(),
-    terms.length > 0
-      ? collectPagesById<number>((lastId, limit) => {
-          let query = supabase
-            .from("course_meetings")
-            .select(
-              `
-              id,
-              term,
-              begin_time,
-              end_time,
-              start_date,
-              end_date,
-              room,
-              meeting_schedule_type,
-              monday,
-              tuesday,
-              wednesday,
-              thursday,
-              friday,
-              saturday,
-              sunday,
-              courses!inner ( subject, course_number, schedule_type_description, crn )
-            `,
-            )
-            .in("term", terms)
-            .lte("start_date", activeEnd)
-            .gte("end_date", courseQueryMinEndDate)
-            .not("room", "is", null)
-            .not("begin_time", "is", null)
-            .not("end_time", "is", null)
-            .order("id", { ascending: true })
-            .limit(limit);
-          if (lastId !== null) query = query.gt("id", lastId);
-          return query;
-        })
-      : Promise.resolve([]),
-    collectPagesById<number>((lastId, limit) => {
-      let query = supabase
-        .from("room_detailed_reservations")
-        .select("id, room_id, booking_date, start_time, end_time, title, type")
-        .gte("booking_date", activeStart)
-        .lte("booking_date", activeEnd)
-        .order("id", { ascending: true })
-        .limit(limit);
-      if (lastId !== null) query = query.gt("id", lastId);
-      return query;
-    }),
-    collectPagesById<number>((lastId, limit) => {
-      let query = supabase
-        .from("exam_schedules")
-        .select("id, subject_code, course_code, exam_date, exam_time, duration, room, crn")
-        .gte("exam_date", activeStart)
-        .lte("exam_date", activeEnd)
-        .order("id", { ascending: true })
-        .limit(limit);
-      if (lastId !== null) query = query.gt("id", lastId);
-      return query;
-    }),
-    supabase.from("library_study_rooms").select("room_id, bookings"),
-  ]);
+  const [lookup, termMeetingLists, allExamRows, reservationRowsRaw, libraryRes] =
+    await Promise.all([
+      getCampusMapRoomLookup(),
+      Promise.all(terms.map((t) => getTermMapCourseMeetings(t))),
+      getMapExamSchedules(),
+      collectPagesById<number>((lastId, limit) => {
+        let query = supabase
+          .from("room_detailed_reservations")
+          .select("id, room_id, booking_date, start_time, end_time, title, type")
+          .gte("booking_date", activeStart)
+          .lte("booking_date", activeEnd)
+          .order("id", { ascending: true })
+          .limit(limit);
+        if (lastId !== null) query = query.gt("id", lastId);
+        return query;
+      }),
+      supabase.from("library_study_rooms").select("room_id, bookings"),
+    ]);
 
   if (libraryRes.error) {
     throw new Error(`getCampusMapWeekSchedule library failed: ${libraryRes.error.message}`);
@@ -1158,109 +1394,76 @@ export async function getCampusMapWeekSchedule(
     set.add(code);
   };
 
-  type CourseMeetingJoinedRow = {
-    term: string;
-    begin_time: string;
-    end_time: string;
-    start_date: string;
-    end_date: string;
-    room: string;
-    meeting_schedule_type: string | null;
-    monday: boolean;
-    tuesday: boolean;
-    wednesday: boolean;
-    thursday: boolean;
-    friday: boolean;
-    saturday: boolean;
-    sunday: boolean;
-    courses:
-      | {
-          subject: string | null;
-          course_number: string | null;
-          schedule_type_description: string | null;
-          crn: string | null;
-        }
-      | Array<{
-          subject: string | null;
-          course_number: string | null;
-          schedule_type_description: string | null;
-          crn: string | null;
-        }>;
-  };
-
   // 1. Live Banner course meetings (respecting single-day biweekly dates, holidays, Reading Week, and Apr 12 Friday makeup)
-  for (const m of courseRowsRaw as CourseMeetingJoinedRow[]) {
-    const start = parseTimeToMins(m.begin_time);
-    const end = parseTimeToMins(m.end_time);
-    if (start < 0 || end <= start) continue;
-
-    const course = Array.isArray(m.courses) ? m.courses[0] : m.courses;
-    if (!course) continue;
-    const subject = (course.subject ?? "").trim();
-    const courseNum = (course.course_number ?? "").trim();
-    const code = `${subject} ${courseNum}`.trim();
-    const schedType = m.meeting_schedule_type || course.schedule_type_description || "";
-    const resolved = resolveRoomTarget(m.room, extSet, lookup.rbdBuildingMap, subRoomSet);
-    if (resolved.kind === "virtual") continue;
-
-    const isEducOrCurs = subject === "EDUC" || subject === "CURS";
-
-    for (const dayInfo of inBoundDays) {
-      const date = dayInfo.date;
-      if (m.term === "202609" && date > "2026-12-20") continue;
-      if (m.term === "202701" && date < "2027-01-01") continue;
-
-      const status = getAcademicDayStatus(date);
-      if (status.isHoliday || status.isFallExamOrStudy) continue;
-
-      let matchesDate = false;
-      if (status.isMakeupFriday) {
-        if (
-          m.term === "202701" &&
-          m.friday &&
-          m.start_date <= date &&
-          (m.end_date >= date || (m.start_date !== m.end_date && m.end_date === "2027-04-09"))
-        ) {
-          matchesDate = true;
-        }
-      } else {
-        const wcol = ALL_WEEKDAYS[dayInfo.dayIndex - 1];
-        if (m[wcol] && m.start_date <= date && date <= m.end_date) {
-          if (!status.isReadingWeek || isEducOrCurs) {
-            matchesDate = true;
-          }
-        }
+  for (const termMeetings of termMeetingLists) {
+    for (const m of termMeetings) {
+      if (m.start_date > activeEnd || m.end_date < courseQueryMinEndDate) {
+        continue;
       }
 
-      if (!matchesDate) continue;
+      const code = `${m.subject} ${m.courseNum}`.trim();
+      const resolved = resolveRoomTarget(m.room, extSet, lookup.rbdBuildingMap, subRoomSet);
+      if (resolved.kind === "virtual") continue;
 
-      for (const targetRoomId of resolved.ids) {
-        const rangeKey = `${resolved.kind}:${targetRoomId}:${date}`;
-        const list = bannerRanges.get(rangeKey) ?? [];
-        list.push({ start, end });
-        bannerRanges.set(rangeKey, list);
+      const isEducOrCurs = m.subject === "EDUC" || m.subject === "CURS";
 
-        const groupKey = `${rangeKey}:${start}:${end}`;
-        let group = courseGroups.get(groupKey);
-        if (!group) {
-          group = {
-            bucket: resolved.kind,
-            roomId: targetRoomId,
-            dayIndex: dayInfo.dayIndex,
-            start,
-            end,
-            codes: new Set(),
-            schedTypes: new Set(),
-            crns: new Set(),
-          };
-          courseGroups.set(groupKey, group);
+      for (const dayInfo of inBoundDays) {
+        const date = dayInfo.date;
+        if (m.term === "202609" && date > "2026-12-20") continue;
+        if (m.term === "202701" && date < "2027-01-01") continue;
+
+        const status = getAcademicDayStatus(date);
+        if (status.isHoliday || status.isFallExamOrStudy) continue;
+
+        let matchesDate = false;
+        if (status.isMakeupFriday) {
+          if (
+            m.term === "202701" &&
+            m.friday &&
+            m.start_date <= date &&
+            (m.end_date >= date || (m.start_date !== m.end_date && m.end_date === "2027-04-09"))
+          ) {
+            matchesDate = true;
+          }
+        } else {
+          const wcol = ALL_WEEKDAYS[dayInfo.dayIndex - 1];
+          if (m[wcol] && m.start_date <= date && date <= m.end_date) {
+            if (!status.isReadingWeek || isEducOrCurs) {
+              matchesDate = true;
+            }
+          }
         }
-        if (code) {
-          group.codes.add(code);
-          recordCourseSearchCode(resolved.kind, targetRoomId, code);
+
+        if (!matchesDate) continue;
+
+        for (const targetRoomId of resolved.ids) {
+          const rangeKey = `${resolved.kind}:${targetRoomId}:${date}`;
+          const list = bannerRanges.get(rangeKey) ?? [];
+          list.push({ start: m.start, end: m.end });
+          bannerRanges.set(rangeKey, list);
+
+          const groupKey = `${rangeKey}:${m.start}:${m.end}`;
+          let group = courseGroups.get(groupKey);
+          if (!group) {
+            group = {
+              bucket: resolved.kind,
+              roomId: targetRoomId,
+              dayIndex: dayInfo.dayIndex,
+              start: m.start,
+              end: m.end,
+              codes: new Set(),
+              schedTypes: new Set(),
+              crns: new Set(),
+            };
+            courseGroups.set(groupKey, group);
+          }
+          if (code) {
+            group.codes.add(code);
+            recordCourseSearchCode(resolved.kind, targetRoomId, code);
+          }
+          if (m.schedType) group.schedTypes.add(m.schedType);
+          if (m.crn) group.crns.add(m.crn);
         }
-        if (schedType) group.schedTypes.add(schedType);
-        if (course.crn) group.crns.add(course.crn);
       }
     }
   }
@@ -1298,34 +1501,24 @@ export async function getCampusMapWeekSchedule(
   }
 
   // 2. Live exam schedules (`exam_schedules`)
-  for (const ex of examRowsRaw as Array<{
-    subject_code: string | null;
-    course_code: string | null;
-    exam_date: string;
-    exam_time: string | null;
-    duration: string | null;
-    room: string | null;
-    crn: string | null;
-  }>) {
+  for (const ex of allExamRows) {
+    if (ex.exam_date < activeStart || ex.exam_date > activeEnd) continue;
     const dayIndex = inBoundDateToDayIndex.get(ex.exam_date);
     if (!dayIndex) continue;
-    const start = parseTimeToMins(ex.exam_time);
-    if (start < 0) continue;
-    const end = start + parseDurationToMins(ex.duration);
     const resolved = resolveRoomTarget(ex.room, extSet, lookup.rbdBuildingMap, subRoomSet);
     if (resolved.kind === "virtual") continue;
 
     const code = `${(ex.subject_code ?? "").trim()} ${(ex.course_code ?? "").trim()}`.trim();
     for (const targetRoomId of resolved.ids) {
-      const groupKey = `${resolved.kind}:${targetRoomId}:${ex.exam_date}:${start}:${end}`;
+      const groupKey = `${resolved.kind}:${targetRoomId}:${ex.exam_date}:${ex.start}:${ex.end}`;
       let group = examGroups.get(groupKey);
       if (!group) {
         group = {
           bucket: resolved.kind,
           roomId: targetRoomId,
           dayIndex,
-          start,
-          end,
+          start: ex.start,
+          end: ex.end,
           codes: new Set(),
           crns: new Set(),
         };
@@ -1473,9 +1666,14 @@ async function getCampusScheduledRoomsMeta(): Promise<ScheduledRoomMeta[]> {
   cacheLife("weeks");
   cacheTag("campus-map-base");
 
+  const staticMeta = await getCampusMapStaticSpaceMeta();
+  if (staticMeta) {
+    return staticMeta.scheduledRooms;
+  }
+
   const supabase = getPublicClient();
 
-  const [spacesRaw, rbdRes, libRes] = await Promise.all([
+  const [spacesRaw, rbdMeta, libRes] = await Promise.all([
     collectPagesById<string>((lastId, limit) => {
       let query = supabase
         .from("campus_spaces")
@@ -1488,15 +1686,10 @@ async function getCampusScheduledRoomsMeta(): Promise<ScheduledRoomMeta[]> {
       if (lastId !== null) query = query.gt("id", lastId);
       return query;
     }, 1000),
-    supabase.from("room_booking_details").select("room, building"),
+    getRoomBookingDetailsMeta(),
     supabase.from("library_study_rooms").select("room_id"),
   ]);
 
-  if (rbdRes.error) {
-    throw new Error(
-      `getCampusScheduledRoomsMeta rbd failed: ${rbdRes.error.message}`,
-    );
-  }
   if (libRes.error) {
     throw new Error(
       `getCampusScheduledRoomsMeta library failed: ${libRes.error.message}`,
@@ -1513,15 +1706,7 @@ async function getCampusScheduledRoomsMeta(): Promise<ScheduledRoomMeta[]> {
     sub_rooms: string[] | null;
   }>;
 
-  const rbdBuildingMap: Record<string, string> = {};
-  const rbdRooms: string[] = [];
-  for (const r of (rbdRes.data ?? []) as Array<{
-    room: string;
-    building: string | null;
-  }>) {
-    rbdRooms.push(r.room);
-    if (r.building) rbdBuildingMap[r.room] = r.building;
-  }
+  const { rbdBuildingMap, rbdRooms } = rbdMeta;
 
   const libRoomIds = new Set<string>(
     ((libRes.data ?? []) as Array<{ room_id: string }>).map((l) => l.room_id),
@@ -1789,7 +1974,8 @@ const GITHUB_ACTIONS_URL = `https://github.com/${GITHUB_ACTIONS_REPO}/actions`;
  */
 export async function getLastUpdatedInfo(): Promise<LastUpdatedInfo | null> {
   "use cache: remote";
-  cacheLife("minutes");
+  cacheLife("hours");
+  cacheTag("last-updated");
 
   try {
     const headers: Record<string, string> = {
@@ -1838,17 +2024,7 @@ export async function getLastUpdatedInfo(): Promise<LastUpdatedInfo | null> {
         .order("updated_at", { ascending: false })
         .limit(1),
       supabase
-        .from("room_detailed_reservations")
-        .select("updated_at")
-        .order("updated_at", { ascending: false })
-        .limit(1),
-      supabase
-        .from("courses")
-        .select("updated_at")
-        .order("updated_at", { ascending: false })
-        .limit(1),
-      supabase
-        .from("exam_schedules")
+        .from("course_offerings_summary_cache")
         .select("updated_at")
         .order("updated_at", { ascending: false })
         .limit(1),

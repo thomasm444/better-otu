@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
 
 import {
@@ -257,6 +257,7 @@ export function CoursePickerModal({
   const [query, setQuery] = useState(() =>
     initialSubjectCode ? "" : (picker.initialQuery ?? ""),
   );
+  const deferredQuery = useDeferredValue(query);
   const [subjectFilter, setSubjectFilter] = useState(initialSubjectCode);
   const [selectedTermIndex, setSelectedTermIndex] = useState(
     () => picker.termIndex,
@@ -280,6 +281,7 @@ export function CoursePickerModal({
   const [txCredits, setTxCredits] = useState("3");
   const [txNote, setTxNote] = useState("");
   const [txEquivQuery, setTxEquivQuery] = useState("");
+  const deferredTxEquivQuery = useDeferredValue(txEquivQuery);
   const [txEquivCourse, setTxEquivCourse] = useState<CatalogCourse | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -581,14 +583,14 @@ export function CoursePickerModal({
       const key = coopVariantKey(c);
       return !(key && coopSuccessorByKey.has(key));
     });
-    const list = txEquivQuery.trim()
-      ? deduped.filter((c) => matchesCourseQuery(c, txEquivQuery))
+    const list = deferredTxEquivQuery.trim()
+      ? deduped.filter((c) => matchesCourseQuery(c, deferredTxEquivQuery))
       : deduped;
     return list.slice(0, 40);
   }, [
     initialTransferMode,
     transferKind,
-    txEquivQuery,
+    deferredTxEquivQuery,
     visibleCatalogCourses,
     coopSuccessorByKey,
   ]);
@@ -763,9 +765,9 @@ export function CoursePickerModal({
     if (selectedCategory) {
       rows = rows.filter((c) => selectedCategory.matches(c));
     }
-    if (query.trim()) {
+    if (deferredQuery.trim()) {
       rows = rows.filter((c) =>
-        matchesCourseQuery(c, query, equivMap?.get(c.code)),
+        matchesCourseQuery(c, deferredQuery, equivMap?.get(c.code)),
       );
     }
     if (filterPrereq) {
@@ -834,7 +836,7 @@ export function CoursePickerModal({
     filterOffered,
     filterTerm,
     selectedCategory,
-    query,
+    deferredQuery,
     filterPrereq,
     offeringsMap,
     offeringContext,
@@ -972,7 +974,7 @@ export function CoursePickerModal({
       return a.code.localeCompare(b.code);
     });
 
-    const isBrowsing = !subjectFilter && !query.trim();
+    const isBrowsing = !subjectFilter && !deferredQuery.trim();
     if (!isBrowsing) {
       return {
         recommendedRows: [] as CatalogCourse[],
@@ -1029,7 +1031,7 @@ export function CoursePickerModal({
     term,
     baseRows,
     subjectFilter,
-    query,
+    deferredQuery,
     recommender,
     offeringsMap,
     offeringContext,

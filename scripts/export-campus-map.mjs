@@ -11,6 +11,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createClient } from "@supabase/supabase-js";
+import { buildOptimizedCampusMapOutputs } from "./optimize-campus-map-static.mjs";
 
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -379,13 +380,24 @@ async function main() {
     buildingNames,
   };
 
-  const outPath = path.join(process.cwd(), "public", "data", "campus-map.json");
-  await fs.mkdir(path.dirname(outPath), { recursive: true });
-  const json = JSON.stringify(output);
-  await fs.writeFile(outPath, json, "utf8");
+  const { fullOutput, scheduledOutput } = buildOptimizedCampusMapOutputs(output);
+
+  const outDir = path.join(process.cwd(), "public", "data");
+  const outPath = path.join(outDir, "campus-map.json");
+  const scheduledPath = path.join(outDir, "campus-map-scheduled.json");
+  await fs.mkdir(outDir, { recursive: true });
+  const json = JSON.stringify(fullOutput);
+  const scheduledJson = JSON.stringify(scheduledOutput);
+  await Promise.all([
+    fs.writeFile(outPath, json, "utf8"),
+    fs.writeFile(scheduledPath, scheduledJson, "utf8"),
+  ]);
 
   console.log(
-    `Wrote ${features.length} features (${(Buffer.byteLength(json) / (1024 * 1024)).toFixed(2)} MB) to ${outPath}`,
+    `Wrote ${fullOutput.features.length} features (${(Buffer.byteLength(json) / (1024 * 1024)).toFixed(2)} MB) to ${outPath}`,
+  );
+  console.log(
+    `Wrote ${scheduledOutput.features.length} scheduled features (${(Buffer.byteLength(scheduledJson) / 1024).toFixed(1)} KB) to ${scheduledPath}`,
   );
 }
 

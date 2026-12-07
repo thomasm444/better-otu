@@ -100,6 +100,7 @@ function NavChrome({
                     <Link
                       key={item.href}
                       href={item.href}
+                      prefetch={true}
                       aria-current={active ? "page" : undefined}
                       className={`inline-flex h-7 shrink-0 items-center rounded-md px-2 text-xs font-medium leading-none whitespace-nowrap transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none sm:px-2.5 sm:text-[13px] ${
                         active

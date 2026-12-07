@@ -1,6 +1,7 @@
 "use client";
 
 import type { User } from "@supabase/supabase-js";
+import dynamic from "next/dynamic";
 import React, {
   useCallback,
   useEffect,
@@ -77,12 +78,10 @@ import {
   prereqFlag,
   resolveCatalogYearForStartYear,
   resolveCourseCodeForTerm,
-  sanitizeMergedCoursePrerequisites,
   seasonsOf,
   SLOTS_PER_TERM,
   startYearToCatalogYear,
   STORE_PREFIX,
-  symmetrizeCreditRestrictions,
   termCalendarYear,
   termCredits,
   transferCodes,
@@ -103,7 +102,11 @@ import type {
   UnscheduledItem,
 } from "@/lib/degree-types";
 
-import { CoursePickerModal } from "./course-picker-modal";
+const CoursePickerModal = dynamic(
+  () =>
+    import("./course-picker-modal").then((m) => m.CoursePickerModal),
+  { ssr: false },
+);
 import { RequirementsSidebar } from "./requirements-sidebar";
 
 type DegreePlannerClientProps = {
@@ -213,13 +216,7 @@ export function DegreePlannerClient({
   bootstrap,
   initialProgram,
 }: DegreePlannerClientProps) {
-  const catalogCourses = useMemo(
-    () =>
-      sanitizeMergedCoursePrerequisites(
-        symmetrizeCreditRestrictions(bootstrap.courses),
-      ),
-    [bootstrap.courses],
-  );
+  const catalogCourses = bootstrap.courses;
 
   const catalogMap = useMemo(() => {
     const map = new Map<string, CatalogCourse>();

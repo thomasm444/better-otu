@@ -1,10 +1,9 @@
-import { connection } from "next/server";
 import { Suspense } from "react";
 
 import type { RawSearchParams } from "@/lib/queries";
 import {
   SCHEDULE_TERMS,
-  getDefaultScheduleTerm,
+  getCachedDefaultScheduleTerm,
   getTermScheduleCatalog,
 } from "@/lib/schedule-queries";
 
@@ -42,14 +41,13 @@ async function ScheduleLoader({
 }: {
   searchParams: Promise<RawSearchParams>;
 }) {
-  await connection();
   const params = await searchParams;
   const rawTerm = Array.isArray(params.term) ? params.term[0] : params.term;
   const requested = rawTerm?.trim();
   const defaultTerm =
     requested && VALID_TERMS.has(requested)
       ? requested
-      : getDefaultScheduleTerm();
+      : await getCachedDefaultScheduleTerm();
 
   const initialCatalog = await getTermScheduleCatalog(defaultTerm);
 

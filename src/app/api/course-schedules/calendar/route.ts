@@ -6,9 +6,14 @@ import {
   getAcademicDayStatus,
   getDayOfWeekMon1,
 } from "@/lib/campus-map-dates";
-import { inferTeachingWeekParity, SCHEDULE_TERMS } from "@/lib/schedule-queries";
+import {
+  getCalendarCoursesAndExams,
+  inferTeachingWeekParity,
+  SCHEDULE_TERMS,
+  type CalendarCourseRow as CourseRow,
+  type CalendarExamRow as ExamRow,
+} from "@/lib/schedule-queries";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getPublicClient } from "@/lib/supabase/public";
 import { createClient } from "@/lib/supabase/server";
 
 const UUID_REGEX =
@@ -23,48 +28,6 @@ const DAY_COLUMNS = [
   { key: "saturday", monIndex: 6, byDay: "SA" },
   { key: "sunday", monIndex: 7, byDay: "SU" },
 ] as const;
-
-type MeetingRow = {
-  begin_time: string | null;
-  end_time: string | null;
-  start_date: string | null;
-  end_date: string | null;
-  building: string | null;
-  room: string | null;
-  monday: boolean;
-  tuesday: boolean;
-  wednesday: boolean;
-  thursday: boolean;
-  friday: boolean;
-  saturday: boolean;
-  sunday: boolean;
-};
-
-type CourseRow = {
-  crn: string;
-  subject: string | null;
-  course_number: string | null;
-  course_title: string | null;
-  schedule_type_description: string | null;
-  instructional_method_description: string | null;
-  course_faculty: Array<{
-    display_name: string | null;
-    primary_indicator: boolean | null;
-  }> | null;
-  course_meetings: MeetingRow[] | null;
-};
-
-type ExamRow = {
-  subject_code: string | null;
-  course_code: string | null;
-  title: string | null;
-  crn: string | null;
-  exam_date: string | null;
-  exam_time: string | null;
-  duration: string | null;
-  room: string | null;
-  location: string | null;
-};
 
 function escapeIcsText(value: string): string {
   return value
@@ -218,44 +181,19 @@ export async function GET(request: Request) {
     }
 
     const activeCrns = [...crnSet].sort();
-    const supabase = getPublicClient();
 
     let courseRows: CourseRow[] = [];
     let examRows: ExamRow[] = [];
 
     if (activeCrns.length > 0) {
-      const [coursesRes, examsRes] = await Promise.all([
-        supabase
-          .from("courses")
-          .select(
-            `
-            crn,
-            subject,
-            course_number,
-            course_title,
-            schedule_type_description,
-            instructional_method_description,
-            course_faculty ( display_name, primary_indicator ),
-            course_meetings ( begin_time, end_time, start_date, end_date, building, room, monday, tuesday, wednesday, thursday, friday, saturday, sunday )
-          `,
-          )
-          .eq("term", termInfo.code)
-          .in("crn", activeCrns),
-        supabase
-          .from("exam_schedules")
-          .select(
-            "subject_code, course_code, title, crn, exam_date, exam_time, duration, room, location",
-          )
-          .eq("term_year", termInfo.year)
-          .eq("term_season", termInfo.season.toLowerCase())
-          .in("crn", activeCrns),
-      ]);
-
-      if (coursesRes.error) throw coursesRes.error;
-      courseRows = (coursesRes.data ?? []) as unknown as CourseRow[];
-      if (!examsRes.error && examsRes.data) {
-        examRows = examsRes.data as unknown as ExamRow[];
-      }
+      const cached = await getCalendarCoursesAndExams(
+        termInfo.code,
+        termInfo.year,
+        termInfo.season.toLowerCase(),
+        activeCrns.join(","),
+      );
+      courseRows = cached.courseRows;
+      examRows = cached.examRows;
     }
 
     const dtStamp = `${new Date()

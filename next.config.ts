@@ -24,7 +24,7 @@ const nextConfig: NextConfig = {
         ],
       },
       {
-        source: "/(api/geodata/campus-map|data/campus-map.json)",
+        source: "/(api/geodata/campus-map(?:-scheduled)?|data/campus-map(?:-scheduled)?\\.json)",
         headers: [
           {
             key: "Cache-Control",
@@ -40,6 +40,10 @@ const nextConfig: NextConfig = {
       {
         source: "/api/geodata/campus-map",
         destination: "/data/campus-map.json",
+      },
+      {
+        source: "/api/geodata/campus-map-scheduled",
+        destination: "/data/campus-map-scheduled.json",
       },
     ];
   },

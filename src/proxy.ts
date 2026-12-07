@@ -237,6 +237,6 @@ export default async function proxy(request: NextRequest) {
 export const config = {
   // Everything except Next's static output, static campus map GeoJSON, and public assets.
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|robots\\.txt|sitemap\\.xml|manifest\\.webmanifest|opengraph-image|llms\\.txt|api/geodata/campus-map|data/campus-map\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|woff2?)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|robots\\.txt|sitemap\\.xml|manifest\\.webmanifest|opengraph-image|llms\\.txt|api/geodata/campus-map(?:-scheduled)?|data/campus-map(?:-scheduled)?\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|woff2?)$).*)",
   ],
 };

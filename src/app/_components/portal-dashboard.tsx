@@ -1,6 +1,7 @@
 "use client";
 
 import type { User } from "@supabase/supabase-js";
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import React, { useEffect, useState, useSyncExternalStore } from "react";
@@ -10,16 +11,36 @@ import {
   ClassicPortalView,
   type MiniScheduleBlock,
 } from "@/app/_components/classic-portal-view";
-import { StackedPortalView } from "@/app/_components/stacked-portal-view";
-import {
-  COURSE_COLOR_PALETTE,
-  type ColorTheme,
-  type ScheduleBlock,
-} from "@/app/course-schedules/types";
-import {
-  GoogleLogoIcon,
-  GoogleShortcutsModal,
-} from "@/app/_components/google-shortcuts-modal";
+import { GoogleLogoIcon } from "@/app/_components/google-icons";
+import type { ColorTheme, ScheduleBlock } from "@/app/course-schedules/types";
+
+const StackedPortalView = dynamic(
+  () =>
+    import("@/app/_components/stacked-portal-view").then(
+      (m) => m.StackedPortalView,
+    ),
+  { ssr: false },
+);
+
+const GoogleShortcutsModal = dynamic(
+  () =>
+    import("@/app/_components/google-shortcuts-modal").then(
+      (m) => m.GoogleShortcutsModal,
+    ),
+  { ssr: false },
+);
+
+const PORTAL_COLOR_PALETTE: ColorTheme[] = [
+  "blue",
+  "emerald",
+  "purple",
+  "amber",
+  "indigo",
+  "cyan",
+  "teal",
+  "orange",
+  "rose",
+];
 import {
   EMPTY_GOOGLE_STATE,
   loadGoogleShortcutsState,
@@ -37,13 +58,13 @@ import {
   fetchAllDegreePlans,
   type DegreePlanRecord,
 } from "@/lib/degree-plan-storage";
-import { DEFAULT_START_YEAR } from "@/lib/degree-planner";
-import { getSpecializationShortName } from "@/lib/program-specializations";
 import {
+  DEFAULT_START_YEAR,
   formatYearOfStudy,
   getCurrentAcademicStartYear,
   yearOfStudyToStartYear,
 } from "@/lib/onboarding";
+import { getSpecializationShortName } from "@/lib/program-specializations";
 import type { CampusMapWeekData } from "@/lib/queries";
 import { loadLocalTermSchedule } from "@/lib/schedule-storage";
 import {
@@ -166,22 +187,13 @@ function parseMeetingTimeToMinutes(raw: string | null | undefined): number | nul
   return null;
 }
 
-type MiniCourseMeetingRow = {
-  begin_time: string | null;
-  end_time: string | null;
-  monday: boolean;
-  tuesday: boolean;
-  wednesday: boolean;
-  thursday: boolean;
-  friday: boolean;
+type MiniMeetingSlot = {
+  dayIndex: 1 | 2 | 3 | 4 | 5;
+  startMinutes: number;
+  endMinutes: number;
 };
 
-type MiniCourseWithMeetingsRow = {
-  crn: string;
-  subject: string | null;
-  course_number: string | null;
-  course_meetings: MiniCourseMeetingRow[] | null;
-};
+const MINI_MEETINGS_CACHE_PREFIX = "better-otu:mini-meetings:202609:";
 
 function computeDegreeProgress(
   plan: DegreePlanRecord | null,
@@ -354,51 +366,59 @@ export function PortalDashboard({
         });
       }
 
-      const crns = Array.from(crnToMeta.keys());
+      const crns = Array.from(crnToMeta.keys()).sort();
       if (crns.length > 0) {
-        const { data } = await supabase
-          .from("courses")
-          .select(
-            "crn, subject, course_number, course_meetings(begin_time, end_time, monday, tuesday, wednesday, thursday, friday)",
-          )
-          .eq("term", "202609")
-          .in("crn", crns);
+        const crnsKey = crns.join(",");
+        const cacheKey = `${MINI_MEETINGS_CACHE_PREFIX}${crnsKey}`;
+        let meetingsByCrn: Record<string, MiniMeetingSlot[]> | null = null;
 
-        const rows = (data ?? []) as MiniCourseWithMeetingsRow[];
-        for (const row of rows) {
-          const meta = crnToMeta.get(row.crn);
+        try {
+          const cachedRaw = window.sessionStorage.getItem(cacheKey);
+          if (cachedRaw) {
+            meetingsByCrn = JSON.parse(cachedRaw) as Record<
+              string,
+              MiniMeetingSlot[]
+            >;
+          }
+        } catch {
+          // Ignore sessionStorage read errors
+        }
+
+        if (!meetingsByCrn) {
+          const res = await fetch(
+            `/api/course-schedules/meetings?term=202609&crns=${encodeURIComponent(crnsKey)}`,
+          );
+          if (res.ok) {
+            const payload = (await res.json()) as {
+              meetingsByCrn?: Record<string, MiniMeetingSlot[]>;
+            };
+            meetingsByCrn = payload.meetingsByCrn ?? {};
+            try {
+              window.sessionStorage.setItem(
+                cacheKey,
+                JSON.stringify(meetingsByCrn),
+              );
+            } catch {
+              // Ignore sessionStorage quota errors
+            }
+          }
+        }
+
+        for (const [crn, slots] of Object.entries(meetingsByCrn ?? {})) {
+          const meta = crnToMeta.get(crn);
           if (!meta) continue;
-          const meetings = row.course_meetings ?? [];
-          for (const m of meetings) {
-            const startMinutes = parseMeetingTimeToMinutes(m.begin_time);
-            const endMinutes = parseMeetingTimeToMinutes(m.end_time);
-            if (
-              startMinutes === null ||
-              endMinutes === null ||
-              endMinutes <= startMinutes
-            ) {
-              continue;
-            }
-            const activeDays: Array<1 | 2 | 3 | 4 | 5> = [];
-            if (m.monday) activeDays.push(1);
-            if (m.tuesday) activeDays.push(2);
-            if (m.wednesday) activeDays.push(3);
-            if (m.thursday) activeDays.push(4);
-            if (m.friday) activeDays.push(5);
-
-            for (const dayIndex of activeDays) {
-              const key = `${dayIndex}-${startMinutes}-${endMinutes}-${meta.courseCode}`;
-              if (seen.has(key)) continue;
-              seen.add(key);
-              blocks.push({
-                id: `${row.crn}-${dayIndex}-${startMinutes}`,
-                dayIndex,
-                startMinutes,
-                endMinutes,
-                color: meta.color,
-                courseCode: meta.courseCode,
-              });
-            }
+          for (const slot of slots) {
+            const key = `${slot.dayIndex}-${slot.startMinutes}-${slot.endMinutes}-${meta.courseCode}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            blocks.push({
+              id: `${crn}-${slot.dayIndex}-${slot.startMinutes}`,
+              dayIndex: slot.dayIndex,
+              startMinutes: slot.startMinutes,
+              endMinutes: slot.endMinutes,
+              color: meta.color,
+              courseCode: meta.courseCode,
+            });
           }
         }
       }
@@ -417,7 +437,7 @@ export function PortalDashboard({
       >();
       for (const [idx, entry] of (localSchedule?.plannedCourses ?? []).entries()) {
         const color =
-          entry.color ?? COURSE_COLOR_PALETTE[idx % COURSE_COLOR_PALETTE.length];
+          entry.color ?? PORTAL_COLOR_PALETTE[idx % PORTAL_COLOR_PALETTE.length];
         for (const crn of Object.values(entry.selectedCrns ?? {})) {
           const trimmed = crn?.trim();
           if (trimmed) {
@@ -439,7 +459,7 @@ export function PortalDashboard({
       }
 
       const [coursesRes, plansRes, profileRes] = await Promise.allSettled([
-        fetchStudentCourses(supabase),
+        fetchStudentCourses(supabase, undefined, user.id),
         user.email ? fetchAllDegreePlans(supabase, user.email) : Promise.resolve([]),
         fetchStudentProfileWithPrograms(supabase, user.id),
       ]);
@@ -476,7 +496,7 @@ export function PortalDashboard({
               continue;
             }
             const color =
-              COURSE_COLOR_PALETTE[colorIdx % COURSE_COLOR_PALETTE.length];
+              PORTAL_COLOR_PALETTE[colorIdx % PORTAL_COLOR_PALETTE.length];
             colorIdx++;
             const crns = (row.selected_crn ?? "")
               .split(",")
@@ -771,6 +791,7 @@ export function PortalDashboard({
             <div className="flex shrink-0 flex-wrap items-center gap-2">
               <Link
                 href="/degree-planner"
+                prefetch={true}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-3.5 py-2 text-xs font-semibold text-brand-fg shadow-[var(--shadow-xs)] transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
               >
                 <span>Plan your degree</span>
@@ -778,6 +799,7 @@ export function PortalDashboard({
               </Link>
               <Link
                 href="/course-schedules"
+                prefetch={true}
                 className="inline-flex items-center rounded-xl border border-line bg-surface px-3 py-2 text-xs font-medium text-ink-secondary shadow-[var(--shadow-xs)] transition-colors hover:bg-surface-subtle hover:text-ink focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
               >
                 Build schedule

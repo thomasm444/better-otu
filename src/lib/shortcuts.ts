@@ -2,6 +2,10 @@
 
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { useEffect, useState } from "react";
+import {
+  fetchStudentProfile,
+  invalidateStudentProfileCache,
+} from "@/lib/student-courses";
 
 export type ShortcutTabId = "schedule" | "map" | "planner";
 
@@ -289,15 +293,9 @@ export async function loadShortcutsFromProfile(
   supabase: SupabaseClient,
   userId: string,
 ): Promise<ShortcutMap> {
-  const { data, error } = await supabase
-    .from("profiles")
-    .select("shortcuts")
-    .eq("id", userId)
-    .maybeSingle();
-
-  if (error) throw error;
+  const profile = await fetchStudentProfile(supabase, userId);
   const merged = mergeWithDefaultShortcuts(
-    (data?.shortcuts as Record<string, unknown> | null) ?? null,
+    (profile?.shortcuts as Record<string, unknown> | null) ?? null,
   );
   setStoredShortcuts(merged);
   return merged;
@@ -320,6 +318,7 @@ export async function saveShortcutsToProfile(
     .update({ shortcuts: overrides })
     .eq("id", userId);
   if (error) throw error;
+  invalidateStudentProfileCache(userId);
 }
 
 export function captureShortcutFromEvent(e: KeyboardEvent): string | null {

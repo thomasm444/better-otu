@@ -4,7 +4,7 @@ import { MIN_PLAN_CATALOG_YEAR } from "@/lib/degree-planner";
 import { getProgramSummaries } from "@/lib/degree-queries";
 import { getCurrentAcademicStartYear } from "@/lib/onboarding";
 import type { StudentProfile } from "@/lib/student-courses";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getVerifiedServerUser } from "@/lib/supabase/server";
 
 const PROFILE_RESPONSE_HEADERS = {
   "Cache-Control": "private, no-store",
@@ -15,11 +15,9 @@ export async function GET() {
   await connection();
 
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getVerifiedServerUser(supabase);
 
-  const email = user?.email?.toLowerCase().trim() ?? "";
+  const email = user?.email ?? "";
   if (!user || !email.endsWith("@ontariotechu.net")) {
     return NextResponse.json(
       { error: "Unauthorized" },

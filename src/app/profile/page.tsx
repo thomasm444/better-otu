@@ -7,7 +7,7 @@ import { MIN_PLAN_CATALOG_YEAR } from "@/lib/degree-planner";
 import { getProgramSummaries } from "@/lib/degree-queries";
 import { getCurrentAcademicStartYear } from "@/lib/onboarding";
 import type { StudentProfile } from "@/lib/student-courses";
-import { createClient } from "@/lib/supabase/server";
+import { createClient, getVerifiedServerUser } from "@/lib/supabase/server";
 
 import { ProfileView } from "./_components/profile-view";
 
@@ -44,11 +44,9 @@ async function ProfileContent() {
   await connection();
 
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getVerifiedServerUser(supabase);
 
-  const email = user?.email?.toLowerCase().trim() ?? "";
+  const email = user?.email ?? "";
   if (!user || !email.endsWith("@ontariotechu.net")) {
     redirect("/login?next=%2Fprofile");
   }

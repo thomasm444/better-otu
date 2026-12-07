@@ -85,7 +85,9 @@ async function resolveUserId(
   return user.id;
 }
 
-const PROFILE_CACHE_TTL_MS = 15_000;
+const PROFILE_CACHE_TTL_MS = 300_000;
+const STUDENT_COURSES_CACHE_TTL_MS = 300_000;
+
 const profileCache = new Map<
   string,
   { value: StudentProfile | null; expiresAt: number }
@@ -99,15 +101,30 @@ const profileWithProgramsInFlight = new Map<
   string,
   Promise<StudentProfileWithPrograms | null>
 >();
+const studentCoursesCache = new Map<
+  string,
+  { value: StudentCourse[]; expiresAt: number }
+>();
+const studentCoursesInFlight = new Map<string, Promise<StudentCourse[]>>();
+
+export function invalidateStudentCoursesCache(userId?: string): void {
+  if (userId) {
+    studentCoursesCache.delete(userId);
+    return;
+  }
+  studentCoursesCache.clear();
+}
 
 export function invalidateStudentProfileCache(userId?: string): void {
   if (userId) {
     profileCache.delete(userId);
     profileWithProgramsCache.delete(userId);
+    studentCoursesCache.delete(userId);
     return;
   }
   profileCache.clear();
   profileWithProgramsCache.clear();
+  studentCoursesCache.clear();
 }
 
 export async function fetchStudentProfile(
@@ -220,6 +237,33 @@ export async function fetchStudentProfileWithPrograms(
         specialization_program: normalizeJoinedProgram(row.specialization_program),
         minor_program: normalizeJoinedProgram(row.minor_program),
       };
+
+      const baseProfile: StudentProfile = {
+        id: row.id,
+        email: row.email,
+        full_name: row.full_name,
+        avatar_url: row.avatar_url,
+        year_of_study: row.year_of_study,
+        degree_program_id: row.degree_program_id,
+        has_specialization: row.has_specialization,
+        specialization_program_id: row.specialization_program_id,
+        has_minor: row.has_minor,
+        minor_program_id: row.minor_program_id,
+        onboarding_completed_at: row.onboarding_completed_at,
+        onboarding_skipped_at: row.onboarding_skipped_at,
+        shortcuts: row.shortcuts,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+      };
+      profileCache.set(resolvedUserId, {
+        value: baseProfile,
+        expiresAt: Date.now() + PROFILE_CACHE_TTL_MS,
+      });
+    } else {
+      profileCache.set(resolvedUserId, {
+        value: null,
+        expiresAt: Date.now() + PROFILE_CACHE_TTL_MS,
+      });
     }
 
     profileWithProgramsCache.set(resolvedUserId, {
@@ -235,23 +279,58 @@ export async function fetchStudentProfileWithPrograms(
   return promise;
 }
 
+function sortStudentCourses(rows: StudentCourse[]): StudentCourse[] {
+  return rows
+    .slice()
+    .sort(
+      (a, b) =>
+        a.semester.localeCompare(b.semester) ||
+        a.course_code.localeCompare(b.course_code),
+    );
+}
+
 export async function fetchStudentCourses(
   supabase: SupabaseClient,
   semester?: string,
+  userId?: string,
 ): Promise<StudentCourse[]> {
-  let query = supabase
-    .from("student_courses")
-    .select("*")
-    .order("semester", { ascending: true })
-    .order("course_code", { ascending: true });
+  const resolvedUserId = await resolveUserId(supabase, userId);
+  if (!resolvedUserId) return [];
 
-  if (semester) {
-    query = query.eq("semester", semester);
+  const cached = studentCoursesCache.get(resolvedUserId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return semester
+      ? cached.value.filter((c) => c.semester === semester)
+      : cached.value;
   }
 
-  const { data, error } = await query;
-  if (error) throw error;
-  return (data ?? []) as StudentCourse[];
+  let inFlight = studentCoursesInFlight.get(resolvedUserId);
+  if (!inFlight) {
+    inFlight = (async () => {
+      const { data, error } = await supabase
+        .from("student_courses")
+        .select(
+          "id, user_id, course_code, selected_crn, semester, status, grade, created_at, updated_at",
+        )
+        .eq("user_id", resolvedUserId)
+        .order("semester", { ascending: true })
+        .order("course_code", { ascending: true });
+
+      if (error) throw error;
+      const rows = (data ?? []) as StudentCourse[];
+      studentCoursesCache.set(resolvedUserId, {
+        value: rows,
+        expiresAt: Date.now() + STUDENT_COURSES_CACHE_TTL_MS,
+      });
+      return rows;
+    })().finally(() => {
+      studentCoursesInFlight.delete(resolvedUserId);
+    });
+    studentCoursesInFlight.set(resolvedUserId, inFlight);
+  }
+
+  const allRows = await inFlight;
+  return semester ? allRows.filter((c) => c.semester === semester) : allRows;
 }
 
 export async function upsertStudentCourse(
@@ -277,11 +356,23 @@ export async function upsertStudentCourse(
   const { data, error } = await supabase
     .from("student_courses")
     .upsert(payload, { onConflict: "user_id,course_code,semester" })
-    .select("*")
+    .select(
+      "id, user_id, course_code, selected_crn, semester, status, grade, created_at, updated_at",
+    )
     .single();
 
   if (error) throw error;
-  return data as StudentCourse;
+  const saved = data as StudentCourse;
+  const cached = studentCoursesCache.get(resolvedUserId);
+  if (cached) {
+    const next = cached.value.filter((c) => c.id !== saved.id);
+    next.push(saved);
+    studentCoursesCache.set(resolvedUserId, {
+      value: sortStudentCourses(next),
+      expiresAt: Date.now() + STUDENT_COURSES_CACHE_TTL_MS,
+    });
+  }
+  return saved;
 }
 
 export async function updateStudentCourse(
@@ -302,11 +393,22 @@ export async function updateStudentCourse(
       ...(updates.grade !== undefined && { grade: updates.grade }),
     })
     .eq("id", id)
-    .select("*")
+    .select(
+      "id, user_id, course_code, selected_crn, semester, status, grade, created_at, updated_at",
+    )
     .single();
 
   if (error) throw error;
-  return data as StudentCourse;
+  const updated = data as StudentCourse;
+  const cached = studentCoursesCache.get(updated.user_id);
+  if (cached) {
+    const next = cached.value.map((c) => (c.id === updated.id ? updated : c));
+    studentCoursesCache.set(updated.user_id, {
+      value: sortStudentCourses(next),
+      expiresAt: Date.now() + STUDENT_COURSES_CACHE_TTL_MS,
+    });
+  }
+  return updated;
 }
 
 export async function removeStudentCourse(
@@ -315,4 +417,12 @@ export async function removeStudentCourse(
 ): Promise<void> {
   const { error } = await supabase.from("student_courses").delete().eq("id", id);
   if (error) throw error;
+  for (const [uid, entry] of studentCoursesCache.entries()) {
+    if (entry.value.some((c) => c.id === id)) {
+      studentCoursesCache.set(uid, {
+        value: entry.value.filter((c) => c.id !== id),
+        expiresAt: entry.expiresAt,
+      });
+    }
+  }
 }

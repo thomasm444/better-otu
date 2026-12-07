@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { useSearchParams } from "next/navigation";
@@ -25,9 +26,23 @@ import type {
   CampusMapWeekData,
   ScheduleInterval,
 } from "@/lib/queries";
-import { BookableRoomsPanel } from "./_components/bookable-rooms-panel";
-import { RoomDetailsDrawer } from "./_components/room-details-drawer";
 import { TimeScrubber } from "./_components/time-scrubber";
+
+const BookableRoomsPanel = dynamic(
+  () =>
+    import("./_components/bookable-rooms-panel").then(
+      (m) => m.BookableRoomsPanel,
+    ),
+  { ssr: false },
+);
+
+const RoomDetailsDrawer = dynamic(
+  () =>
+    import("./_components/room-details-drawer").then(
+      (m) => m.RoomDetailsDrawer,
+    ),
+  { ssr: false },
+);
 import { matchesShortcutEvent, useShortcuts } from "@/lib/shortcuts";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
 import {
@@ -110,6 +125,84 @@ const SELECTED_POLYGON_STYLE: LeafletType.PathOptions = {
   opacity: 1,
   fillOpacity: 0.85,
 };
+
+function computeFeatureVisuals(
+  feature: CampusMapFeature,
+  status: RoomStatus,
+  focusedBuilding: string,
+): { style: LeafletType.PathOptions; tooltipHtml: string } {
+  const roomLabel = getRoomDisplayCode(feature);
+  const featureBuilding =
+    feature.properties?.building?.trim().toUpperCase() || "";
+
+  let style: LeafletType.PathOptions;
+  if (focusedBuilding !== "ALL" && featureBuilding !== focusedBuilding) {
+    style = {
+      fillColor: "#334155",
+      color: "#1e293b",
+      weight: 1,
+      opacity: 0.75,
+      fillOpacity: 0.55,
+    };
+  } else if (!status.isScheduled) {
+    style = {
+      fillColor: "#94a3b8",
+      color: "#64748b",
+      weight: 1,
+      opacity: 0.7,
+      fillOpacity: 0.22,
+    };
+  } else if (status.isBuildingContainer) {
+    const dynCol = status.color;
+    style = {
+      fillColor: dynCol,
+      color: dynCol,
+      weight: 2.5,
+      opacity: 1,
+      fillOpacity: 0.68,
+    };
+  } else if (status.isAvailable) {
+    style = {
+      fillColor: "#10b981",
+      color: "#059669",
+      weight: 2,
+      opacity: 0.95,
+      fillOpacity: 0.68,
+    };
+  } else {
+    style = {
+      fillColor: "#f43f5e",
+      color: "#be123c",
+      weight: 2,
+      opacity: 0.95,
+      fillOpacity: 0.68,
+    };
+  }
+
+  const tooltipStatus = !status.isScheduled
+    ? "Unscheduled"
+    : status.isBuildingContainer
+      ? `${status.availableCount}/${status.totalRooms} free`
+      : status.isAvailable
+        ? "Available"
+        : "In Use";
+
+  const tooltipDot = !status.isScheduled
+    ? "#94a3b8"
+    : status.isBuildingContainer
+      ? status.color
+      : status.isAvailable
+        ? "#10b981"
+        : "#f43f5e";
+
+  const tooltipHtml = `<div style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;">
+    <span style="width:8px;height:8px;border-radius:9999px;background:${tooltipDot};display:inline-block;"></span>
+    <span>${escapeHtml(roomLabel)}</span>
+    <span style="font-weight:500;color:#475569;">&bull; ${escapeHtml(tooltipStatus)}</span>
+  </div>`;
+
+  return { style, tooltipHtml };
+}
 
 function matchesNormalizedSearch(
   feature: CampusMapFeature,
@@ -211,6 +304,16 @@ export function CampusMapView() {
   const geojsonLayerRef = useRef<LeafletType.GeoJSON | null>(null);
   const leafletRef = useRef<typeof LeafletType | null>(null);
   const featureLayerMapRef = useRef<Map<string, LeafletType.Path>>(new Map());
+  const featureByIdRef = useRef<Map<string, CampusMapFeature>>(new Map());
+  const mountedEntriesRef = useRef<
+    Array<{
+      feature: CampusMapFeature;
+      layer: LeafletType.Path;
+      hasTooltip: boolean;
+    }>
+  >([]);
+  const [layerGeneration, setLayerGeneration] = useState(0);
+  const fullMapPromiseRef = useRef<Promise<CampusMapData | null> | null>(null);
   const selectedFeatureIdRef = useRef<string | null>(null);
   const prevSelectedIdRef = useRef<string | null>(null);
   const defaultCampusViewRef = useRef<{
@@ -557,12 +660,50 @@ export function CampusMapView() {
     };
   }, [searchParamsKey, syncFromUrl]);
 
-  // Load static campus GeoJSON geometries once
+  const ensureFullMapData = useCallback(async (): Promise<CampusMapData | null> => {
+    const current = dataRef.current;
+    if (current && !current.isPartialScheduledOnly) {
+      return current;
+    }
+    if (fullMapPromiseRef.current) {
+      return fullMapPromiseRef.current;
+    }
+
+    const promise = (async () => {
+      try {
+        const res = await fetch("/api/geodata/campus-map");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json: CampusMapData = await res.json();
+        setData(json);
+        return json;
+      } catch (err) {
+        console.error("Failed to upgrade full campus map data:", err);
+        return null;
+      } finally {
+        fullMapPromiseRef.current = null;
+      }
+    })();
+
+    fullMapPromiseRef.current = promise;
+    return promise;
+  }, []);
+
+  // Load lightweight scheduled campus GeoJSON initially; upgrade to full 7,508-feature
+  // floorplan on demand when search, unscheduled rooms, or building pickers are needed.
   useEffect(() => {
     const controller = new AbortController();
+    const initialParams = new URLSearchParams(window.location.search);
+    const needsFullImmediately =
+      initialParams.get("filter")?.toLowerCase() === "all" ||
+      Boolean(initialParams.get("q")?.trim()) ||
+      Boolean(initialParams.get("building")?.trim());
+
     async function loadBaseMap() {
       try {
-        const res = await fetch("/api/geodata/campus-map", {
+        const url = needsFullImmediately
+          ? "/api/geodata/campus-map"
+          : "/api/geodata/campus-map-scheduled";
+        const res = await fetch(url, {
           signal: controller.signal,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -582,6 +723,27 @@ export function CampusMapView() {
     loadBaseMap();
     return () => controller.abort();
   }, []);
+
+  useEffect(() => {
+    if (!data?.isPartialScheduledOnly) return;
+    if (
+      showUnscheduled ||
+      isSearchOpen ||
+      Boolean(searchQuery.trim()) ||
+      isMoreBuildingsOpen ||
+      focusedBuilding !== "ALL"
+    ) {
+      void ensureFullMapData();
+    }
+  }, [
+    data?.isPartialScheduledOnly,
+    showUnscheduled,
+    isSearchOpen,
+    searchQuery,
+    isMoreBuildingsOpen,
+    focusedBuilding,
+    ensureFullMapData,
+  ]);
 
   // Load week-by-week real schedule for main map whenever currentWeekStart changes
   useEffect(() => {
@@ -1001,7 +1163,13 @@ export function CampusMapView() {
           (f.geometry.type as string) !== "Point" &&
           f.properties?.building?.toUpperCase() === target,
       );
-      if (matching.length === 0) return;
+      if (matching.length === 0) {
+        if (data.isPartialScheduledOnly) {
+          setPendingBuildingZoom(target);
+          void ensureFullMapData();
+        }
+        return;
+      }
 
       try {
         const tempLayer = L.geoJSON(matching as unknown as GeoJSON.GeoJsonObject);
@@ -1019,7 +1187,7 @@ export function CampusMapView() {
         // Ignore invalid bounds
       }
     },
-    [data],
+    [data, ensureFullMapData],
   );
 
   // Verified full building names from active-term DB descriptions + container names + app copy
@@ -1038,7 +1206,10 @@ export function CampusMapView() {
 
   // Distinct building codes for the currently selected campus
   const campusBuildings = useMemo(() => {
-    const found = new Set<string>(primaryCampusBuildings);
+    const found = new Set<string>([
+      ...primaryCampusBuildings,
+      ...(data?.campusBuildings?.[activeCampus] ?? []),
+    ]);
     if (data?.features) {
       for (const f of data.features) {
         if (getFeatureCampus(f) !== activeCampus) continue;
@@ -1274,6 +1445,22 @@ export function CampusMapView() {
     ],
   );
 
+  const latestVisualStateRef = useRef({
+    currentDay,
+    currentSlotStart,
+    focusedBuilding,
+    getRoomStatus,
+  });
+
+  useEffect(() => {
+    latestVisualStateRef.current = {
+      currentDay,
+      currentSlotStart,
+      focusedBuilding,
+      getRoomStatus,
+    };
+  }, [currentDay, currentSlotStart, focusedBuilding, getRoomStatus]);
+
   // Highlight selected polygon smoothly without rebuilding the entire GeoJSON layer
   useEffect(() => {
     selectedFeatureIdRef.current = selectedFeature?.id ?? null;
@@ -1282,13 +1469,15 @@ export function CampusMapView() {
     const prevId = prevSelectedIdRef.current;
     if (prevId && prevId !== selectedFeature?.id) {
       const prevLayer = featureLayerMapRef.current.get(prevId);
-      if (
-        prevLayer &&
-        geojsonLayerRef.current &&
-        map?.hasLayer(prevLayer) &&
-        geojsonLayerRef.current.hasLayer(prevLayer)
-      ) {
-        geojsonLayerRef.current.resetStyle(prevLayer);
+      const prevFeature = featureByIdRef.current.get(prevId);
+      if (prevLayer && prevFeature && map?.hasLayer(prevLayer)) {
+        const vs = latestVisualStateRef.current;
+        const { style } = computeFeatureVisuals(
+          prevFeature,
+          vs.getRoomStatus(prevFeature, vs.currentDay, vs.currentSlotStart),
+          vs.focusedBuilding,
+        );
+        prevLayer.setStyle(style);
       }
     }
 
@@ -1303,7 +1492,13 @@ export function CampusMapView() {
     prevSelectedIdRef.current = selectedFeature?.id ?? null;
   }, [selectedFeature]);
 
-  // Re-render GeoJSON layers on map
+  // Structural GeoJSON layer build: only rebuilds when mounted polygon set can change
+  // (never during normal time scrubbing when showAvailable && showInUse && !normSearchQuery).
+  const statusAffectsVisibility =
+    !showAvailable || !showInUse || Boolean(normSearchQuery);
+  const effectiveStructuralDay = statusAffectsVisibility ? currentDay : 1;
+  const effectiveStructuralSlot = statusAffectsVisibility ? currentSlotStart : 720;
+
   useEffect(() => {
     const map = mapInstanceRef.current;
     const L = leafletRef.current;
@@ -1314,11 +1509,16 @@ export function CampusMapView() {
     }
 
     const layerMap = new Map<string, LeafletType.Path>();
-    let avail = 0;
-    let busy = 0;
+    const featMap = new Map<string, CampusMapFeature>();
+    const entries: Array<{
+      feature: CampusMapFeature;
+      layer: LeafletType.Path;
+      hasTooltip: boolean;
+    }> = [];
 
-    // Only narrow polygons by search when at least one visible polygon actually matches;
-    // when a search has no results, keep all building polygons rendered on the map.
+    const canHover = window.matchMedia("(hover: hover)").matches;
+    const vs = latestVisualStateRef.current;
+
     let applySearchFilter = false;
     if (normSearchQuery) {
       applySearchFilter = data.features.some((feature) => {
@@ -1326,7 +1526,7 @@ export function CampusMapView() {
         if (getFeatureCampus(feature) !== activeCampus) return false;
         const fl = String(feature.properties?.floor || "");
         if (currentFloor !== "ALL" && fl !== currentFloor) return false;
-        const status = getRoomStatus(feature, currentDay, currentSlotStart);
+        const status = getRoomStatus(feature, effectiveStructuralDay, effectiveStructuralSlot);
         if (!status.isScheduled && !showUnscheduled) return false;
         if (status.isScheduled && status.isAvailable && !showAvailable) return false;
         if (status.isScheduled && !status.isAvailable && !showInUse) return false;
@@ -1345,14 +1545,12 @@ export function CampusMapView() {
 
         if (currentFloor !== "ALL" && fl !== currentFloor) return false;
 
-        const status = getRoomStatus(feature, currentDay, currentSlotStart);
+        const status = getRoomStatus(feature, effectiveStructuralDay, effectiveStructuralSlot);
         if (!status.isScheduled) {
           if (!showUnscheduled) return false;
         } else if (status.isAvailable) {
-          avail++;
           if (!showAvailable) return false;
         } else {
-          busy++;
           if (!showInUse) return false;
         }
 
@@ -1364,88 +1562,26 @@ export function CampusMapView() {
       },
       style: (geoFeature) => {
         const feature = geoFeature as unknown as CampusMapFeature;
-        const featureBuilding = feature.properties?.building?.trim().toUpperCase() || "";
-
-        if (focusedBuilding !== "ALL" && featureBuilding !== focusedBuilding) {
-          return {
-            fillColor: "#334155",
-            color: "#1e293b",
-            weight: 1,
-            opacity: 0.75,
-            fillOpacity: 0.55,
-          };
-        }
-
-        const status = getRoomStatus(feature, currentDay, currentSlotStart);
-        if (!status.isScheduled) {
-          return {
-            fillColor: "#94a3b8",
-            color: "#64748b",
-            weight: 1,
-            opacity: 0.7,
-            fillOpacity: 0.22,
-          };
-        } else if (status.isBuildingContainer) {
-          const dynCol = status.color;
-          return {
-            fillColor: dynCol,
-            color: dynCol,
-            weight: 2.5,
-            opacity: 1,
-            fillOpacity: 0.68,
-          };
-        } else if (status.isAvailable) {
-          return {
-            fillColor: "#10b981",
-            color: "#059669",
-            weight: 2,
-            opacity: 0.95,
-            fillOpacity: 0.68,
-          };
-        } else {
-          return {
-            fillColor: "#f43f5e",
-            color: "#be123c",
-            weight: 2,
-            opacity: 0.95,
-            fillOpacity: 0.68,
-          };
-        }
+        const status = vs.getRoomStatus(feature, vs.currentDay, vs.currentSlotStart);
+        return computeFeatureVisuals(feature, status, vs.focusedBuilding).style;
       },
       onEachFeature: (geoFeature, featureLayer) => {
         const feature = geoFeature as unknown as CampusMapFeature;
         const pathLayer = featureLayer as LeafletType.Path;
         layerMap.set(feature.id, pathLayer);
+        featMap.set(feature.id, feature);
 
-        const roomLabel = getRoomDisplayCode(feature);
-        const status = getRoomStatus(feature, currentDay, currentSlotStart);
-
-        const tooltipStatus = !status.isScheduled
-          ? "Unscheduled"
-          : status.isBuildingContainer
-            ? `${status.availableCount}/${status.totalRooms} free`
-            : status.isAvailable
-              ? "Available"
-              : "In Use";
-
-        const tooltipDot = !status.isScheduled
-          ? "#94a3b8"
-          : status.isBuildingContainer
-            ? status.color
-            : status.isAvailable
-              ? "#10b981"
-              : "#f43f5e";
-
-        if (window.matchMedia("(hover: hover)").matches) {
-          featureLayer.bindTooltip(
-            `<div style="display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;">
-              <span style="width:8px;height:8px;border-radius:9999px;background:${tooltipDot};display:inline-block;"></span>
-              <span>${escapeHtml(roomLabel)}</span>
-              <span style="font-weight:500;color:#475569;">&bull; ${escapeHtml(tooltipStatus)}</span>
-            </div>`,
-            { direction: "top", sticky: true, opacity: 0.96 },
-          );
+        if (canHover) {
+          const status = vs.getRoomStatus(feature, vs.currentDay, vs.currentSlotStart);
+          const { tooltipHtml } = computeFeatureVisuals(feature, status, vs.focusedBuilding);
+          featureLayer.bindTooltip(tooltipHtml, {
+            direction: "top",
+            sticky: true,
+            opacity: 0.96,
+          });
         }
+
+        entries.push({ feature, layer: pathLayer, hasTooltip: canHover });
 
         featureLayer.on({
           click: (e) => {
@@ -1467,7 +1603,9 @@ export function CampusMapView() {
             if (selectedFeatureIdRef.current === feature.id) {
               l.setStyle(SELECTED_POLYGON_STYLE);
             } else {
-              geojsonLayerRef.current?.resetStyle(l);
+              const cur = latestVisualStateRef.current;
+              const st = cur.getRoomStatus(feature, cur.currentDay, cur.currentSlotStart);
+              l.setStyle(computeFeatureVisuals(feature, st, cur.focusedBuilding).style);
             }
           },
         });
@@ -1476,12 +1614,53 @@ export function CampusMapView() {
 
     geojsonLayerRef.current = layer;
     featureLayerMapRef.current = layerMap;
+    featureByIdRef.current = featMap;
+    mountedEntriesRef.current = entries;
+    setLayerGeneration((n) => n + 1);
+  }, [
+    mapReady,
+    data,
+    weekData,
+    activeCampus,
+    currentFloor,
+    showAvailable,
+    showInUse,
+    showUnscheduled,
+    normSearchQuery,
+    effectiveStructuralDay,
+    effectiveStructuralSlot,
+    getRoomStatus,
+    focusRoomOnMap,
+  ]);
 
-    if (selectedFeatureIdRef.current) {
-      const activeLayer = layerMap.get(selectedFeatureIdRef.current);
-      if (activeLayer) {
-        activeLayer.setStyle(SELECTED_POLYGON_STYLE);
-        activeLayer.bringToFront();
+  // Fast in-place style, tooltip, and availability counter update on time/building/week change
+  useEffect(() => {
+    if (!mapReady || !data) return;
+    const entries = mountedEntriesRef.current;
+    let avail = 0;
+    let busy = 0;
+
+    for (const entry of entries) {
+      const status = getRoomStatus(entry.feature, currentDay, currentSlotStart);
+      if (status.isScheduled) {
+        if (status.isAvailable) avail++;
+        else busy++;
+      }
+
+      const { style, tooltipHtml } = computeFeatureVisuals(
+        entry.feature,
+        status,
+        focusedBuilding,
+      );
+      if (selectedFeatureIdRef.current === entry.feature.id) {
+        entry.layer.setStyle(SELECTED_POLYGON_STYLE);
+        entry.layer.bringToFront();
+      } else {
+        entry.layer.setStyle(style);
+      }
+
+      if (entry.hasTooltip) {
+        entry.layer.setTooltipContent(tooltipHtml);
       }
     }
 
@@ -1489,18 +1668,12 @@ export function CampusMapView() {
   }, [
     mapReady,
     data,
-    weekData,
-    activeCampus,
-    currentFloor,
-    focusedBuilding,
+    layerGeneration,
     currentDay,
     currentSlotStart,
-    showAvailable,
-    showInUse,
-    showUnscheduled,
-    normSearchQuery,
+    focusedBuilding,
+    weekData,
     getRoomStatus,
-    focusRoomOnMap,
   ]);
 
   // Compute live status for currently selected drawer room
@@ -2077,40 +2250,44 @@ export function CampusMapView() {
           )}
 
         {/* Closable Bookable Rooms Panel */}
-        <BookableRoomsPanel
-          isOpen={isBookableOpen}
-          data={data}
-          activeCampus={activeCampus}
-          currentDay={currentDay}
-          currentSlotStart={currentSlotStart}
-          currentDuration={currentDuration}
-          getRoomStatus={getRoomStatus}
-          onSelectRoom={handleSelectRoom}
-          onClose={() => setIsBookableOpen(false)}
-        />
+        {isBookableOpen && (
+          <BookableRoomsPanel
+            isOpen={isBookableOpen}
+            data={data}
+            activeCampus={activeCampus}
+            currentDay={currentDay}
+            currentSlotStart={currentSlotStart}
+            currentDuration={currentDuration}
+            getRoomStatus={getRoomStatus}
+            onSelectRoom={handleSelectRoom}
+            onClose={() => setIsBookableOpen(false)}
+          />
+        )}
 
         {/* Slide-Out Room Details Drawer */}
-        <RoomDetailsDrawer
-          feature={selectedFeature}
-          status={selectedFeatureStatus}
-          weekData={weekData}
-          currentDay={currentDay}
-          selectedIsoDate={selectedIsoDate}
-          selectedDayInfo={selectedDayInfo}
-          currentSlotStart={currentSlotStart}
-          currentDuration={currentDuration}
-          selectedSubRoom={selectedDrawerSubRoom}
-          isMinimized={isDrawerMinimized}
-          onToggleMinimize={handleToggleDrawerMinimize}
-          onSelectSubRoom={setSelectedDrawerSubRoom}
-          onClose={() => {
-            setSelectedFeature(null);
-            setSelectedDrawerSubRoom(null);
-            setIsDrawerMinimized(false);
-          }}
-          onOpenWeeklySchedule={openWeeklySchedule}
-          onFocusRoom={focusRoomOnMap}
-        />
+        {selectedFeature && (
+          <RoomDetailsDrawer
+            feature={selectedFeature}
+            status={selectedFeatureStatus}
+            weekData={weekData}
+            currentDay={currentDay}
+            selectedIsoDate={selectedIsoDate}
+            selectedDayInfo={selectedDayInfo}
+            currentSlotStart={currentSlotStart}
+            currentDuration={currentDuration}
+            selectedSubRoom={selectedDrawerSubRoom}
+            isMinimized={isDrawerMinimized}
+            onToggleMinimize={handleToggleDrawerMinimize}
+            onSelectSubRoom={setSelectedDrawerSubRoom}
+            onClose={() => {
+              setSelectedFeature(null);
+              setSelectedDrawerSubRoom(null);
+              setIsDrawerMinimized(false);
+            }}
+            onOpenWeeklySchedule={openWeeklySchedule}
+            onFocusRoom={focusRoomOnMap}
+          />
+        )}
 
         {/* Legend Pill with Labels ("● N free · ● M in use") */}
         <div

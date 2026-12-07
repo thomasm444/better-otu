@@ -24,6 +24,12 @@ import { getPublicClient } from "@/lib/supabase/public";
 
 export { SCHEDULE_TERMS, getDefaultScheduleTerm };
 
+export async function getCachedDefaultScheduleTerm(): Promise<string> {
+  "use cache";
+  cacheLife("hours");
+  return getDefaultScheduleTerm();
+}
+
 const COMPONENT_ORDER: Record<CourseComponentType, number> = {
   LEC: 0,
   LAB: 1,
@@ -161,15 +167,11 @@ type RawCourseRow = {
   sequence_number: string | null;
   schedule_type_description: string | null;
   instructional_method: string | null;
-  instructional_method_description: string | null;
   campus_description: string | null;
   credit_hours: number | string | null;
   seats_available: number | null;
   maximum_enrollment: number | null;
-  wait_available: number | null;
-  open_section: boolean | null;
   link_identifier: string | null;
-  is_section_linked: boolean | null;
   course_faculty: RawCourseFaculty[] | null;
   course_meetings: RawCourseMeeting[] | null;
 };
@@ -331,7 +333,6 @@ function normalizeSection(
             ? "Online"
             : "",
       weekPattern,
-      dates: sortedDates,
     });
   }
 
@@ -384,13 +385,9 @@ function normalizeSection(
     courseCode,
     title: (row.course_title ?? "").trim() || courseCode,
     sequenceNumber: row.sequence_number ?? null,
-    scheduleTypeDescription: row.schedule_type_description ?? null,
     component,
     linkIdentifier: row.link_identifier ?? null,
     linkGroup: extractLinkGroup(row.link_identifier),
-    instructionalMethod: row.instructional_method ?? null,
-    instructionalMethodDescription: row.instructional_method_description ?? null,
-    campusDescription: row.campus_description ?? null,
     deliveryMode,
     isOnline,
     isAsync,
@@ -402,7 +399,6 @@ function normalizeSection(
       row.maximum_enrollment !== null && row.maximum_enrollment !== undefined
         ? Number(row.maximum_enrollment)
         : null,
-    openSection: Boolean(row.open_section),
     creditHours:
       row.credit_hours !== null && row.credit_hours !== undefined
         ? Number(row.credit_hours)
@@ -499,15 +495,11 @@ async function fetchTermSections(
         sequence_number,
         schedule_type_description,
         instructional_method,
-        instructional_method_description,
         campus_description,
         credit_hours,
         seats_available,
         maximum_enrollment,
-        wait_available,
-        open_section,
         link_identifier,
-        is_section_linked,
         course_faculty ( display_name, primary_indicator, rmp_professors ( id, legacy_id, full_name, avg_rating, avg_difficulty, num_ratings, would_take_again_percent ) ),
         course_meetings ( building, room, begin_time, end_time, start_date, end_date, meeting_schedule_type, monday, tuesday, wednesday, thursday, friday, saturday, sunday )
       `,
@@ -585,6 +577,7 @@ export async function getTermScheduleCatalog(
   }
 
   const grouped = new Map<string, ScheduleSection[]>();
+  const lectureAndLabCrns = new Set<string>();
   const salariesByRmpId: Record<string, ProfessorSalaryRecord[]> = {};
   const subjectsSet = new Set<string>();
   const instructorsSet = new Set<string>();
@@ -593,6 +586,9 @@ export async function getTermScheduleCatalog(
   for (const row of effectiveSections) {
     const sec = normalizeSection(row, normalizationTerm, salariesByProfessorId);
     if (!sec) continue;
+    if (row.schedule_type_description === "Lecture & Lab") {
+      lectureAndLabCrns.add(sec.crn);
+    }
     if (sec.rmp && sec.salaries && sec.salaries.length > 0) {
       const rmpKey = String(sec.rmp.legacyId ?? sec.rmp.fullName);
       if (!salariesByRmpId[rmpKey]) {
@@ -640,7 +636,7 @@ export async function getTermScheduleCatalog(
     const isLectureOnly =
       requiredComponents.length === 1 &&
       requiredComponents[0] === "LEC" &&
-      sections.every((s) => s.scheduleTypeDescription !== "Lecture & Lab");
+      sections.every((s) => !lectureAndLabCrns.has(s.crn));
 
     const compGroups = [...byComp.values()];
 
@@ -703,14 +699,11 @@ export async function getTermScheduleCatalog(
 
   courses.sort((a, b) => a.courseCode.localeCompare(b.courseCode, "en"));
 
-  for (const c of courses) {
-    if (!allCatalogMap.has(c.courseCode)) {
-      allCatalogMap.set(c.courseCode, c.title || c.courseCode);
-    }
-  }
   const allCatalogCourses: Array<{ code: string; title: string }> = [];
   for (const [code, title] of allCatalogMap) {
-    allCatalogCourses.push({ code, title });
+    if (!grouped.has(code)) {
+      allCatalogCourses.push({ code, title });
+    }
   }
   allCatalogCourses.sort((a, b) => a.code.localeCompare(b.code, "en"));
 
@@ -734,5 +727,103 @@ export async function getTermScheduleCatalog(
       lectureOnlyCourses,
       biweeklyCourses,
     },
+  };
+}
+
+export type CalendarMeetingRow = {
+  begin_time: string | null;
+  end_time: string | null;
+  start_date: string | null;
+  end_date: string | null;
+  building: string | null;
+  room: string | null;
+  monday: boolean;
+  tuesday: boolean;
+  wednesday: boolean;
+  thursday: boolean;
+  friday: boolean;
+  saturday: boolean;
+  sunday: boolean;
+};
+
+export type CalendarCourseRow = {
+  crn: string;
+  subject: string | null;
+  course_number: string | null;
+  course_title: string | null;
+  schedule_type_description: string | null;
+  instructional_method_description: string | null;
+  course_faculty: Array<{
+    display_name: string | null;
+    primary_indicator: boolean | null;
+  }> | null;
+  course_meetings: CalendarMeetingRow[] | null;
+};
+
+export type CalendarExamRow = {
+  subject_code: string | null;
+  course_code: string | null;
+  title: string | null;
+  crn: string | null;
+  exam_date: string | null;
+  exam_time: string | null;
+  duration: string | null;
+  room: string | null;
+  location: string | null;
+};
+
+export async function getCalendarCoursesAndExams(
+  termCode: string,
+  termYear: number,
+  termSeasonLower: string,
+  sortedCrnsCsv: string,
+): Promise<{ courseRows: CalendarCourseRow[]; examRows: CalendarExamRow[] }> {
+  "use cache: remote";
+  cacheLife("days");
+  cacheTag("sections", "exam-schedules", `calendar-${termCode}`);
+
+  const crns = sortedCrnsCsv
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (crns.length === 0) {
+    return { courseRows: [], examRows: [] };
+  }
+
+  const supabase = getPublicClient();
+  const [coursesRes, examsRes] = await Promise.all([
+    supabase
+      .from("courses")
+      .select(
+        `
+        crn,
+        subject,
+        course_number,
+        course_title,
+        schedule_type_description,
+        instructional_method_description,
+        course_faculty ( display_name, primary_indicator ),
+        course_meetings ( begin_time, end_time, start_date, end_date, building, room, monday, tuesday, wednesday, thursday, friday, saturday, sunday )
+      `,
+      )
+      .eq("term", termCode)
+      .in("crn", crns),
+    supabase
+      .from("exam_schedules")
+      .select(
+        "subject_code, course_code, title, crn, exam_date, exam_time, duration, room, location",
+      )
+      .eq("term_year", termYear)
+      .eq("term_season", termSeasonLower)
+      .in("crn", crns),
+  ]);
+
+  if (coursesRes.error) throw coursesRes.error;
+  return {
+    courseRows: (coursesRes.data ?? []) as unknown as CalendarCourseRow[],
+    examRows:
+      !examsRes.error && examsRes.data
+        ? (examsRes.data as unknown as CalendarExamRow[])
+        : [],
   };
 }

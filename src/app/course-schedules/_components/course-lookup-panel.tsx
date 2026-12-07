@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { evalPrereq, matchesBucket } from "@/lib/degree-planner";
 import type { ElectiveMatch } from "@/lib/degree-types";
 import {
@@ -550,14 +550,19 @@ export function CourseLookupPanel({
   );
 
   const { catalogLookupList, titleByCode } = useMemo(() => {
-    const items =
-      catalog.allCatalogCourses && catalog.allCatalogCourses.length > 0
-        ? catalog.allCatalogCourses
-        : catalog.courses.map((c) => ({ code: c.courseCode, title: c.title }));
     const map = new Map<string, string>();
-    for (const item of items) {
-      map.set(item.code.toUpperCase(), item.title);
+    for (const c of catalog.courses) {
+      map.set(c.courseCode.toUpperCase(), c.title || c.courseCode);
     }
+    for (const item of catalog.allCatalogCourses ?? []) {
+      const upper = item.code.toUpperCase();
+      if (!map.has(upper)) {
+        map.set(upper, item.title);
+      }
+    }
+    const items = Array.from(map.entries())
+      .map(([code, title]) => ({ code, title }))
+      .sort((a, b) => a.code.localeCompare(b.code, "en"));
     return { catalogLookupList: items, titleByCode: map };
   }, [catalog.allCatalogCourses, catalog.courses]);
 
@@ -627,9 +632,80 @@ export function CourseLookupPanel({
     return allElectiveOptions.find((o) => o.id === electiveId)?.match ?? null;
   }, [electiveId, allElectiveOptions]);
 
-  // Evaluate schedule fit & prereq status lazily for matching courses
+  const deferredQuery = useDeferredValue(query);
+
+  const courseSearchIndex = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        codeLower: string;
+        compactCode: string;
+        titleLower: string;
+        descLower: string;
+        secSearchLower: string;
+      }
+    >();
+    for (const c of catalog.courses) {
+      map.set(c.courseCode, {
+        codeLower: c.courseCode.toLowerCase(),
+        compactCode: `${c.subject}${c.courseNumber}`.toLowerCase(),
+        titleLower: c.title.toLowerCase(),
+        descLower: (c.description ?? "").toLowerCase(),
+        secSearchLower: c.sections
+          .map((s) => `${s.crn} ${(s.instructor ?? "").toLowerCase()}`)
+          .join("\n"),
+      });
+    }
+    return map;
+  }, [catalog.courses]);
+
+  const prereqByCourse = useMemo(() => {
+    const map = new Map<
+      string,
+      { prereqStatus: boolean | null; missingPrereqs: string[] }
+    >();
+    for (const course of catalog.courses) {
+      const prereqStatus = evalPrereq(
+        course.prerequisiteAst,
+        expandedCompletedSet,
+      );
+      const missingPrereqs =
+        prereqStatus === false
+          ? course.prerequisiteCodes.filter(
+              (dep) => !expandedCompletedSet.has(dep),
+            )
+          : [];
+      map.set(course.courseCode, { prereqStatus, missingPrereqs });
+    }
+    return map;
+  }, [catalog.courses, expandedCompletedSet]);
+
+  const fitComboByCourse = useMemo(() => {
+    const map = new Map<string, Record<string, string> | null>();
+    for (const course of catalog.courses) {
+      map.set(
+        course.courseCode,
+        findValidSectionComboForCourse(course, activeBlocks, blockedSlots, {
+          requireOnline: filterOnline,
+          requireAsync: filterAsync,
+          requireOpenSeats: filterOpenSeats,
+          ignoreCourseCode: course.courseCode,
+        }),
+      );
+    }
+    return map;
+  }, [
+    catalog.courses,
+    activeBlocks,
+    blockedSlots,
+    filterOnline,
+    filterAsync,
+    filterOpenSeats,
+  ]);
+
+  // Filter & rank courses using precomputed search, prereq, and fit indices
   const { filteredCourses, effectiveLevelFilter } = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     const compactQ = q.replace(/\s+/g, "");
 
     const matched: Array<{
@@ -675,52 +751,32 @@ export function CourseLookupPanel({
       if (filterBiweekly && !course.hasBiweeklyComponent) continue;
 
       if (q) {
-        const codeMatch =
-          course.courseCode.toLowerCase().includes(q) ||
-          `${course.subject}${course.courseNumber}`
-            .toLowerCase()
-            .includes(compactQ);
-        const titleMatch = course.title.toLowerCase().includes(q);
-        const descMatch = (course.description ?? "").toLowerCase().includes(q);
-        const secMatch = course.sections.some(
-          (s) =>
-            s.crn.includes(q) ||
-            (s.instructor ?? "").toLowerCase().includes(q),
-        );
-        if (!codeMatch && !titleMatch && !descMatch && !secMatch) continue;
+        const idx = courseSearchIndex.get(course.courseCode);
+        if (
+          !idx ||
+          (!idx.codeLower.includes(q) &&
+            !idx.compactCode.includes(compactQ) &&
+            !idx.titleLower.includes(q) &&
+            !idx.descLower.includes(q) &&
+            !idx.secSearchLower.includes(q))
+        ) {
+          continue;
+        }
       }
 
-      const prereqStatus = evalPrereq(
-        course.prerequisiteAst,
-        expandedCompletedSet,
-      );
-      if (filterPrereq && prereqStatus === false) continue;
+      const prereqInfo = prereqByCourse.get(course.courseCode) ?? {
+        prereqStatus: null,
+        missingPrereqs: [],
+      };
+      if (filterPrereq && prereqInfo.prereqStatus === false) continue;
 
-      const missingPrereqs =
-        prereqStatus === false
-          ? course.prerequisiteCodes.filter(
-              (dep) => !expandedCompletedSet.has(dep),
-            )
-          : [];
-
-      const fitCombo = findValidSectionComboForCourse(
-        course,
-        activeBlocks,
-        blockedSlots,
-        {
-          requireOnline: filterOnline,
-          requireAsync: filterAsync,
-          requireOpenSeats: filterOpenSeats,
-          ignoreCourseCode: course.courseCode,
-        },
-      );
-
+      const fitCombo = fitComboByCourse.get(course.courseCode) ?? null;
       if (filterFits && !fitCombo) continue;
 
       matched.push({
         course,
-        prereqStatus,
-        missingPrereqs,
+        prereqStatus: prereqInfo.prereqStatus,
+        missingPrereqs: prereqInfo.missingPrereqs,
         fitCombo,
       });
     }
@@ -771,7 +827,10 @@ export function CourseLookupPanel({
     };
   }, [
     catalog.courses,
-    query,
+    deferredQuery,
+    courseSearchIndex,
+    prereqByCourse,
+    fitComboByCourse,
     activeElectiveMatch,
     subjectFilter,
     levelFilter,
@@ -784,9 +843,6 @@ export function CourseLookupPanel({
     filterLectureOnly,
     filterOpenSeats,
     filterBiweekly,
-    expandedCompletedSet,
-    activeBlocks,
-    blockedSlots,
   ]);
 
   const toggleExpandCourse = (code: string) => {

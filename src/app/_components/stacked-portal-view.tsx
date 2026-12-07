@@ -7,7 +7,7 @@ import {
   GoogleLogoIcon,
   GoogleMeetIcon,
   GoogleServiceIcon,
-} from "@/app/_components/google-shortcuts-modal";
+} from "@/app/_components/google-icons";
 import type {
   CustomShortcutItem,
   DefaultShortcutItem,
@@ -105,6 +105,7 @@ export function StackedPortalView({
             </div>
             <Link
               href="/course-schedules"
+              prefetch={true}
               className="rounded-md after:absolute after:inset-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
               <span className="text-sm font-semibold tracking-tight text-ink transition-colors group-hover:text-accent-ink">
@@ -152,6 +153,7 @@ export function StackedPortalView({
         {/* CARD 2: Degree Planner | Progress Bar & Roadmap */}
         <Link
           href="/degree-planner"
+          prefetch={true}
           className="group flex flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-[var(--shadow-sm)] transition-all duration-300 ease-[var(--ease-standard)] will-change-transform hover:-translate-y-1.5 hover:scale-[1.015] hover:border-accent-line hover:ring-2 hover:ring-accent/15 hover:shadow-[var(--shadow-lg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent sm:min-h-[124px] sm:flex-row"
         >
           {/* Left Section: Title */}
@@ -284,6 +286,7 @@ export function StackedPortalView({
             </div>
             <Link
               href="/campus-map?venue=north"
+              prefetch={true}
               className="rounded-md after:absolute after:inset-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
             >
               <span className="text-sm font-semibold tracking-tight text-ink transition-colors group-hover:text-accent-ink">

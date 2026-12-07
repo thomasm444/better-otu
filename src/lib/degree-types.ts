@@ -32,7 +32,7 @@ export type BannerRestrictions = {
 export type CourseBannerRule = {
   subject_course: string;
   code: string;
-  source_term: string;
+  source_term?: string;
   prerequisite_ast: PrereqAstNode | null;
   prerequisite_codes: string[];
   prerequisite_text: string | null;
@@ -54,7 +54,7 @@ export type CatalogCourse = {
   faculty: string | null;
   subject_name: string | null;
   title: string;
-  short_title: string | null;
+  short_title?: string | null;
   description?: string | null;
   credit_hours: number;
   hours_lecture?: string | null;

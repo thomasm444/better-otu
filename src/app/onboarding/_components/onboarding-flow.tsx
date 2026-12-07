@@ -29,7 +29,8 @@ import {
   yearOfStudyToStartYear,
   type YearOfStudy,
 } from "@/lib/onboarding";
-import type { StudentProfile } from "@/lib/student-courses";
+import { invalidateDegreePlansCache } from "@/lib/degree-plan-storage";
+import { invalidateStudentProfileCache, type StudentProfile } from "@/lib/student-courses";
 
 interface SavedPlanSummary {
   program_id: string;
@@ -441,6 +442,8 @@ export function OnboardingFlow({
       if (!res.ok) {
         throw new Error(data.error || "Could not cancel onboarding.");
       }
+      invalidateStudentProfileCache();
+      invalidateDegreePlansCache();
       router.replace(nextPath);
       router.refresh();
     } catch (err) {
@@ -473,6 +476,8 @@ export function OnboardingFlow({
       if (!res.ok) {
         throw new Error(data.error || "Could not save your responses.");
       }
+      invalidateStudentProfileCache();
+      invalidateDegreePlansCache();
       setSubmitting(false);
       setCompleted(true);
     } catch (err) {

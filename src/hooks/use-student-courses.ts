@@ -3,6 +3,7 @@
 import type { User } from "@supabase/supabase-js";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { useAuth } from "@/components/auth-provider";
 import {
   fetchStudentCourses,
   fetchStudentProfile,
@@ -18,7 +19,7 @@ import { createClient } from "@/lib/supabase/client";
 
 export function useStudentCourses(semester?: string) {
   const supabase = useMemo(() => createClient(), []);
-  const [user, setUser] = useState<User | null>(null);
+  const { user, authReady } = useAuth();
   const [profile, setProfile] = useState<StudentProfile | null>(null);
   const [courses, setCourses] = useState<StudentCourse[]>([]);
   const [loading, setLoading] = useState(true);
@@ -38,7 +39,7 @@ export function useStudentCourses(semester?: string) {
       try {
         const [loadedProfile, loadedCourses] = await Promise.all([
           fetchStudentProfile(supabase, currentUser.id),
-          fetchStudentCourses(supabase, semester),
+          fetchStudentCourses(supabase, semester, currentUser.id),
         ]);
         setProfile(loadedProfile);
         setCourses(loadedCourses);
@@ -54,29 +55,15 @@ export function useStudentCourses(semester?: string) {
   );
 
   useEffect(() => {
+    if (!authReady) return;
     let active = true;
-
-    supabase.auth.getUser().then(({ data }) => {
-      if (!active) return;
-      const nextUser = data.user ?? null;
-      setUser(nextUser);
-      void loadForUser(nextUser);
+    queueMicrotask(() => {
+      if (active) void loadForUser(user);
     });
-
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (!active) return;
-      const nextUser = session?.user ?? null;
-      setUser(nextUser);
-      void loadForUser(nextUser);
-    });
-
     return () => {
       active = false;
-      subscription.unsubscribe();
     };
-  }, [loadForUser, supabase]);
+  }, [authReady, loadForUser, user]);
 
   const refresh = useCallback(async () => {
     await loadForUser(user);

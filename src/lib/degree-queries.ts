@@ -131,7 +131,7 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
     let query = supabase
       .from("catalog_courses")
       .select(
-        "code, catalog_year, subject, number, subject_course, level, faculty, subject_name, title, short_title, description, credit_hours, hours_lecture, hours_laboratory, hours_tutorial, terms_offered, sections_in_offerings, prerequisite_codes, prerequisite_text, prerequisite_ast, prerequisite_concurrency, corequisites, credit_restrictions, formerly_codes, calendar_url",
+        "code, catalog_year, subject, number, subject_course, level, faculty, subject_name, title, description, credit_hours, hours_lecture, hours_laboratory, hours_tutorial, terms_offered, sections_in_offerings, prerequisite_codes, prerequisite_text, prerequisite_ast, prerequisite_concurrency, corequisites, credit_restrictions, formerly_codes, calendar_url",
       )
       .order("code", { ascending: true })
       .limit(limit);
@@ -176,7 +176,6 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
       faculty: (row.faculty as string | null) ?? null,
       subject_name: (row.subject_name as string | null) ?? null,
       title: String(row.title),
-      short_title: (row.short_title as string | null) ?? null,
       description: (row.description as string | null) ?? null,
       credit_hours: Number(row.credit_hours ?? 3),
       hours_lecture: (row.hours_lecture as string | null) ?? null,
@@ -294,7 +293,7 @@ export async function getCourseBannerRules(): Promise<CourseBannerRule[]> {
       let query = supabase
         .from("course_banner_rules")
         .select(
-          "subject_course, code, source_term, prerequisite_ast, prerequisite_codes, prerequisite_text, corequisite_codes, corequisite_text, mutual_exclusion_codes, mutual_exclusion_text, restrictions, restrictions_text",
+          "subject_course, code, prerequisite_ast, prerequisite_codes, prerequisite_text, corequisite_codes, corequisite_text, mutual_exclusion_codes, mutual_exclusion_text, restrictions, restrictions_text",
         )
         .order("subject_course", { ascending: true })
         .limit(limit);
@@ -308,7 +307,6 @@ export async function getCourseBannerRules(): Promise<CourseBannerRule[]> {
   return rows.map((row) => ({
     subject_course: String(row.subject_course),
     code: String(row.code),
-    source_term: String(row.source_term ?? ""),
     prerequisite_ast: (row.prerequisite_ast as PrereqAstNode | null) ?? null,
     prerequisite_codes: Array.isArray(row.prerequisite_codes)
       ? (row.prerequisite_codes as string[])
@@ -385,7 +383,6 @@ export async function getDegreeBootstrap(): Promise<DegreeBootstrapData> {
       faculty: subj?.faculty ?? null,
       subject_name: subj?.name ?? null,
       title: `${off.subject} ${off.course_number}`,
-      short_title: null,
       credit_hours: off.credit_hours > 0 ? off.credit_hours : 3,
       terms_offered: off.terms,
       sections_in_offerings: off.sections,
@@ -465,11 +462,6 @@ export async function getDegreeBootstrap(): Promise<DegreeBootstrapData> {
       corequisite_ast: mergedCoreqAst,
       corequisite_text: mergedCoreqText,
       credit_restriction_codes: mergedCreditRestrictions,
-      banner_prerequisite_ast: rule.prerequisite_ast,
-      banner_prerequisite_codes: rule.prerequisite_codes,
-      banner_prerequisite_text: rule.prerequisite_text,
-      banner_corequisite_codes: rule.corequisite_codes,
-      banner_corequisite_text: rule.corequisite_text,
       mutual_exclusion_codes: rule.mutual_exclusion_codes,
       mutual_exclusion_text: rule.mutual_exclusion_text,
       banner_restrictions: rule.restrictions,

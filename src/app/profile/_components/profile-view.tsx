@@ -31,6 +31,7 @@ import {
   yearOfStudyToStartYear,
   type YearOfStudy,
 } from "@/lib/onboarding";
+import { invalidateDegreePlansCache } from "@/lib/degree-plan-storage";
 import {
   invalidateStudentProfileCache,
   type StudentProfile,
@@ -305,6 +306,7 @@ export function ProfileView({
         minorId: nextValues.minorId,
       });
       invalidateStudentProfileCache();
+      invalidateDegreePlansCache();
       setEditingField(null);
       setSavedField(field);
       router.refresh();
