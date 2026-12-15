@@ -18,7 +18,11 @@ import {
   type TermScheduleCatalog,
   type WeekPattern,
 } from "@/app/course-schedules/types";
-import { getCatalogCourses, getDegreeSubjects } from "@/lib/degree-queries";
+import {
+  getCatalogCourses,
+  getCourseBannerRules,
+  getDegreeSubjects,
+} from "@/lib/degree-queries";
 import { collectPages } from "@/lib/queries";
 import { getPublicClient } from "@/lib/supabase/public";
 
@@ -512,14 +516,16 @@ async function fetchTermSections(
   )) as RawCourseRow[];
 }
 
-export async function getTermScheduleCatalog(
-  term: string = getDefaultScheduleTerm(),
-  previewTerm?: string,
+async function getTermScheduleCatalogCached(
+  term: string,
+  previewTerm: string,
+  cacheVersion: number,
 ): Promise<TermScheduleCatalog> {
   "use cache: remote";
   cacheLife("days");
   cacheTag(
     "schedule-catalog",
+    `schedule-catalog-v${cacheVersion}`,
     `schedule-catalog-${term}`,
     ...(previewTerm ? [`schedule-catalog-preview-${previewTerm}`] : []),
     "sections",
@@ -529,13 +535,24 @@ export async function getTermScheduleCatalog(
   const termInfo =
     SCHEDULE_TERMS.find((t) => t.code === term) ?? SCHEDULE_TERMS[0];
 
-  const [rawSections, catalogCourses, degreeSubjects, salariesByProfessorId] =
-    await Promise.all([
-      fetchTermSections(supabase, termInfo.code),
-      getCatalogCourses(),
-      getDegreeSubjects(),
-      getProfessorSalariesByProfessorId(),
-    ]);
+  const [
+    rawSections,
+    catalogCourses,
+    degreeSubjects,
+    bannerRules,
+    salariesByProfessorId,
+  ] = await Promise.all([
+    fetchTermSections(supabase, termInfo.code),
+    getCatalogCourses(2),
+    getDegreeSubjects(),
+    getCourseBannerRules(),
+    getProfessorSalariesByProfessorId(),
+  ]);
+
+  const bannerRuleByCourse = new Map<string, (typeof bannerRules)[number]>();
+  for (const rule of bannerRules) {
+    bannerRuleByCourse.set(rule.subject_course.trim().toUpperCase(), rule);
+  }
 
   const hasOfficialCourses = rawSections.length > 0;
   let isPreview = false;
@@ -621,6 +638,7 @@ export async function getTermScheduleCatalog(
     const compact = `${first.subject}${first.courseNumber}`;
     const cat = catalogByCode.get(courseCode) ?? catalogByCompact.get(compact);
     const subj = subjectMeta.get(first.subject);
+    const bannerRule = bannerRuleByCourse.get(compact.toUpperCase());
 
     const byComp = new Map<CourseComponentType, ScheduleSection[]>();
     for (const sec of sections) {
@@ -682,6 +700,17 @@ export async function getTermScheduleCatalog(
       prerequisiteText: cat?.prerequisite_text ?? null,
       prerequisiteCodes: cat?.prerequisite_codes ?? [],
       prerequisiteAst: cat?.prerequisite_ast ?? null,
+      prerequisiteConcurrencyCodes: cat?.prerequisite_concurrency_codes ?? [],
+      prerequisiteConcurrencyText: cat?.prerequisite_concurrency_text ?? null,
+      corequisiteCodes: cat?.corequisite_codes ?? [],
+      corequisiteText: cat?.corequisite_text ?? null,
+      corequisiteAst: cat?.corequisite_ast ?? null,
+      creditRestrictionCodes: cat?.credit_restriction_codes ?? [],
+      creditRestrictionText: cat?.credit_restriction_text ?? null,
+      bannerRestrictions: bannerRule?.restrictions ?? null,
+      bannerRestrictionsText: bannerRule?.restrictions_text ?? null,
+      recommendedCodes: cat?.recommended_codes ?? [],
+      recommendedText: cat?.recommended_text ?? null,
       formerlyCodes: cat?.formerly_codes ?? [],
       hoursLecture: cat?.hours_lecture ?? null,
       hoursLaboratory: cat?.hours_laboratory ?? null,
@@ -728,6 +757,13 @@ export async function getTermScheduleCatalog(
       biweeklyCourses,
     },
   };
+}
+
+export async function getTermScheduleCatalog(
+  term: string = getDefaultScheduleTerm(),
+  previewTerm?: string,
+): Promise<TermScheduleCatalog> {
+  return getTermScheduleCatalogCached(term, previewTerm ?? "", 3);
 }
 
 export type CalendarMeetingRow = {

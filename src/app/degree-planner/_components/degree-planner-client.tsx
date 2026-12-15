@@ -18,6 +18,14 @@ import {
 } from "@/components/program-combobox";
 import { SelectDropdown } from "@/components/select-dropdown";
 import {
+  PlanScheduleMismatchPopup,
+  courseSetsEqual,
+  isPlanScheduleMismatchSnoozed,
+  snoozePlanScheduleMismatchOneDay,
+} from "@/components/plan-schedule-mismatch-popup";
+import { SCHEDULE_TERMS } from "@/app/course-schedules/types";
+import { loadLocalTermSchedule } from "@/lib/schedule-storage";
+import {
   MAX_DEGREE_PLANS,
   MAX_DEGREE_PLANS_MESSAGE,
   deleteDegreePlan,
@@ -29,10 +37,11 @@ import {
 } from "@/lib/degree-plan-storage";
 import { yearOfStudyToStartYear } from "@/lib/onboarding";
 import {
+  fetchStudentCourses,
   fetchStudentProfile,
 } from "@/lib/student-courses";
 import { useAuth } from "@/components/auth-provider";
-import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import { useBackdropClose, useEscapeClose } from "@/hooks/use-backdrop-close";
 import { createClient } from "@/lib/supabase/client";
 import {
   computeSpecializationDelta,
@@ -383,6 +392,10 @@ export function DegreePlannerClient({
   const addPlanBackdropProps = useBackdropClose(() => {
     if (!creatingPlan) setAddPlanModalOpen(false);
   });
+  useEscapeClose(
+    () => setAddPlanModalOpen(false),
+    addPlanModalOpen && !creatingPlan,
+  );
   const removeCourseBackdropProps = useBackdropClose(() =>
     setPendingRemoveCourse(null),
   );
@@ -3672,6 +3685,100 @@ export function DegreePlannerClient({
     );
   };
 
+  const [mismatchDismissed, setMismatchDismissed] = useState(false);
+  const [scheduleTermSnapshot, setScheduleTermSnapshot] = useState<
+    Record<string, { hasSaved: boolean; codes: Set<string> }> | null
+  >(null);
+
+  useEffect(() => {
+    if (!authReady) return;
+    let cancelled = false;
+    async function loadScheduleSnapshot() {
+      const dbByTerm = new Map<string, Set<string>>();
+      if (user?.id) {
+        try {
+          const rows = await fetchStudentCourses(supabase, undefined, user.id);
+          for (const row of rows) {
+            if (row.status === "dropped") continue;
+            const code = row.course_code.trim().toUpperCase();
+            if (!code || code.startsWith("__")) continue;
+            if (!dbByTerm.has(row.semester)) {
+              dbByTerm.set(row.semester, new Set());
+            }
+            dbByTerm.get(row.semester)!.add(code);
+          }
+        } catch {
+          // Ignore DB read failures for mismatch warning
+        }
+      }
+      if (cancelled) return;
+
+      const snapshot: Record<
+        string,
+        { hasSaved: boolean; codes: Set<string> }
+      > = {};
+      for (const termInfo of SCHEDULE_TERMS) {
+        const local = loadLocalTermSchedule(termInfo.code);
+        const dbSet = dbByTerm.get(termInfo.code);
+        if (local) {
+          snapshot[termInfo.code] = {
+            hasSaved: true,
+            codes: new Set(
+              local.plannedCourses
+                .filter((c) => c.mode === "planned")
+                .map((c) => c.courseCode.trim().toUpperCase())
+                .filter(Boolean),
+            ),
+          };
+        } else if (dbSet && dbSet.size > 0) {
+          snapshot[termInfo.code] = {
+            hasSaved: true,
+            codes: dbSet,
+          };
+        } else {
+          snapshot[termInfo.code] = {
+            hasSaved: false,
+            codes: new Set(),
+          };
+        }
+      }
+      setScheduleTermSnapshot(snapshot);
+    }
+    void loadScheduleSnapshot();
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user?.id, supabase]);
+
+  const planMismatchDetails = useMemo(() => {
+    if (
+      mismatchDismissed ||
+      !scheduleTermSnapshot ||
+      isPlanScheduleMismatchSnoozed()
+    ) {
+      return null;
+    }
+    const mismatchedLabels: string[] = [];
+    for (const termInfo of SCHEDULE_TERMS) {
+      const sched = scheduleTermSnapshot[termInfo.code];
+      if (!sched?.hasSaved) continue;
+      const planSet = new Set<string>();
+      for (const t of terms) {
+        const calYear = termCalendarYear(startYear, t.year, t.season);
+        if (t.season === termInfo.season && calYear === termInfo.year) {
+          for (const slot of t.slots) {
+            if (slot) planSet.add(slot.trim().toUpperCase());
+          }
+        }
+      }
+      if (!courseSetsEqual(sched.codes, planSet)) {
+        mismatchedLabels.push(termInfo.label);
+      }
+    }
+    if (mismatchedLabels.length === 0) return null;
+    return `Differences found in ${mismatchedLabels.join(", ")} between your degree plan and course schedule.`;
+  }, [mismatchDismissed, scheduleTermSnapshot, terms, startYear]);
+
   return (
     <div
       style={
@@ -3679,6 +3786,15 @@ export function DegreePlannerClient({
       }
       className="flex-1 bg-canvas text-ink"
     >
+      <PlanScheduleMismatchPopup
+        open={Boolean(planMismatchDetails)}
+        details={planMismatchDetails ?? ""}
+        onClose={() => setMismatchDismissed(true)}
+        onSnoozeOneDay={() => {
+          snoozePlanScheduleMismatchOneDay();
+          setMismatchDismissed(true);
+        }}
+      />
       <h1 className="sr-only">
         Degree Planner{program?.name ? ` — ${program.name}` : ""}
       </h1>
@@ -6328,6 +6444,7 @@ function CourseDetailsModal({
   onRemove: () => void;
 }) {
   const backdropCloseProps = useBackdropClose(onClose);
+  useEscapeClose(onClose, true);
   const course = courseOf(selectedCourse.code, catalogMap, customs);
   const term = terms[selectedCourse.termIndex];
   const calYear = term
@@ -6541,6 +6658,42 @@ function CourseDetailsModal({
                 </span>
               </div>
             )}
+
+          {course &&
+            !("custom" in course) &&
+            course.recommended_text && (() => {
+              const prior = new Set<string>();
+              for (let i = 0; i < selectedCourse.termIndex; i++) {
+                for (const s of terms[i]?.slots ?? []) {
+                  if (s) prior.add(s);
+                }
+              }
+              for (const c of customs.values()) {
+                if (c.transfer) prior.add(c.code);
+              }
+              const recCodes = course.recommended_codes ?? [];
+              const missingRec = recCodes.filter(
+                (rc) => !findEquivalentInSet(rc, prior, equivMap),
+              );
+              const allRecMet =
+                recCodes.length > 0 && missingRec.length === 0;
+              return (
+                <div className="flex items-start justify-between gap-4">
+                  <span
+                    className={`shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
+                      allRecMet
+                        ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                        : "bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                    }`}
+                  >
+                    {allRecMet ? "✓ Recommended" : "⚠ Recommended"}
+                  </span>
+                  <span className="text-right text-ink-secondary">
+                    {course.recommended_text}
+                  </span>
+                </div>
+              );
+            })()}
 
           {countsToward.length > 0 && (
             <div className="flex items-start justify-between gap-4">

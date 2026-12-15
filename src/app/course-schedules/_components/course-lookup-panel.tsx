@@ -1,7 +1,11 @@
 "use client";
 
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { evalPrereq } from "@/lib/degree-planner";
+import {
+  evalBannerRestrictions,
+  evalPrereq,
+  type PrereqEvalContext,
+} from "@/lib/degree-planner";
 import type { ElectiveMatch } from "@/lib/degree-types";
 import {
   DAYS_OF_WEEK,
@@ -101,6 +105,7 @@ interface CourseLookupPanelProps {
   onHoverSection: (section: ScheduleSection | null) => void;
   showRmp?: boolean;
   defaultYearOfStudy?: number | null;
+  prereqEvalContext?: PrereqEvalContext;
   searchTabTrigger?: number;
   plannedTabTrigger?: number;
   onSelectPreviewTerm?: (previewTerm: string | null) => void;
@@ -270,6 +275,7 @@ export function CourseLookupPanel({
   onHoverSection,
   showRmp = false,
   defaultYearOfStudy = null,
+  prereqEvalContext,
   searchTabTrigger = 0,
   plannedTabTrigger = 0,
   onSelectPreviewTerm,
@@ -714,7 +720,15 @@ export function CourseLookupPanel({
       }
       if (match.faculties?.length) {
         const facultySet = new Set(match.faculties);
+        const explicitSubjects = new Set(match.subjects ?? []);
         for (const c of catalog.courses) {
+          if (
+            c.subject === "SCCO" &&
+            facultySet.has("Faculty of Science") &&
+            !explicitSubjects.has("SCCO")
+          ) {
+            continue;
+          }
           if (c.faculty && facultySet.has(c.faculty)) {
             nextSubjects.add(c.subject);
           }
@@ -801,29 +815,112 @@ export function CourseLookupPanel({
     return map;
   }, [catalog.courses]);
 
+  const completedOrPlannedSet = useMemo(() => {
+    const out = new Set(expandedCompletedSet);
+    for (const entry of plannedCourses) {
+      if (entry.mode === "planned") {
+        out.add(entry.courseCode.trim().toUpperCase());
+      }
+    }
+    return out;
+  }, [expandedCompletedSet, plannedCourses]);
+
   const prereqByCourse = useMemo(() => {
     const map = new Map<
       string,
-      { prereqStatus: boolean | null; missingPrereqs: string[] }
+      {
+        prereqStatus: boolean | null;
+        missingPrereqs: string[];
+        bannerBlockedReason?: string | null;
+      }
     >();
     for (const course of catalog.courses) {
       const isGrad = course.level >= 5000;
-      const prereqStatus = isGrad
+      const concCodes = course.prerequisiteConcurrencyCodes ?? [];
+      const missingConc = concCodes.filter(
+        (dep) => !completedOrPlannedSet.has(dep.trim().toUpperCase()),
+      );
+
+      let prereqStatus = isGrad
         ? false
-        : evalPrereq(course.prerequisiteAst, expandedCompletedSet);
+        : !course.prerequisiteAst && course.prerequisiteText
+          ? null
+          : evalPrereq(
+              course.prerequisiteAst,
+              expandedCompletedSet,
+              prereqEvalContext,
+            );
+
       const missingPrereqs =
         prereqStatus === false
           ? course.prerequisiteCodes.filter(
               (dep) => !expandedCompletedSet.has(dep),
             )
           : [];
+
+      if (!isGrad && concCodes.length > 0) {
+        if (missingConc.length > 0) {
+          prereqStatus = false;
+          for (const dep of missingConc) {
+            if (!missingPrereqs.includes(dep)) missingPrereqs.push(dep);
+          }
+        } else if (prereqStatus === true && !course.prerequisiteAst) {
+          prereqStatus = true;
+        }
+      }
+
+      const coreqCodes = course.corequisiteCodes ?? [];
+      if (!isGrad && (course.corequisiteAst || coreqCodes.length > 0)) {
+        const coreqEval = course.corequisiteAst
+          ? evalPrereq(
+              course.corequisiteAst,
+              completedOrPlannedSet,
+              prereqEvalContext,
+            )
+          : coreqCodes.every((dep) =>
+              completedOrPlannedSet.has(dep.trim().toUpperCase()),
+            );
+        if (coreqEval === false) {
+          prereqStatus = false;
+          for (const dep of coreqCodes) {
+            if (
+              !completedOrPlannedSet.has(dep.trim().toUpperCase()) &&
+              !missingPrereqs.includes(dep)
+            ) {
+              missingPrereqs.push(dep);
+            }
+          }
+        }
+      }
+
+      const bannerRestr = evalBannerRestrictions(
+        course.bannerRestrictions,
+        prereqEvalContext,
+      );
+      const bannerBlockedReason =
+        bannerRestr.status === "blocked" ? (bannerRestr.reason ?? null) : null;
+      if (bannerRestr.status === "blocked") {
+        prereqStatus = false;
+      }
+
       if (isGrad && missingPrereqs.length === 0) {
         missingPrereqs.push("Graduate Standing");
+      } else if (prereqStatus === false && missingPrereqs.length === 0) {
+        missingPrereqs.push(bannerBlockedReason || "Year / Credit req");
       }
-      map.set(course.courseCode, { prereqStatus, missingPrereqs });
+      map.set(course.courseCode, {
+        prereqStatus,
+        missingPrereqs,
+        bannerBlockedReason,
+      });
     }
     return map;
-  }, [catalog.courses, expandedCompletedSet]);
+  }, [
+    catalog.courses,
+    expandedCompletedSet,
+    completedOrPlannedSet,
+    prereqEvalContext,
+  ]);
 
   const fitComboByCourse = useMemo(() => {
     const map = new Map<string, Record<string, string> | null>();
@@ -2184,6 +2281,53 @@ export function CourseLookupPanel({
                                   Biweekly
                                 </span>
                               )}
+                              {(() => {
+                                const mainComp =
+                                  course.requiredComponents[0] ??
+                                  course.sections[0]?.component;
+                                if (!mainComp) return null;
+                                const mainSecs = course.sections.filter(
+                                  (s) => s.component === mainComp,
+                                );
+                                let totalAvail = 0;
+                                let totalCap = 0;
+                                let hasAvail = false;
+                                let hasCap = false;
+                                for (const s of mainSecs) {
+                                  if (
+                                    typeof s.seatsAvailable === "number" &&
+                                    Number.isFinite(s.seatsAvailable)
+                                  ) {
+                                    hasAvail = true;
+                                    totalAvail += Math.max(0, s.seatsAvailable);
+                                  }
+                                  if (
+                                    typeof s.maximumEnrollment === "number" &&
+                                    Number.isFinite(s.maximumEnrollment)
+                                  ) {
+                                    hasCap = true;
+                                    totalCap += s.maximumEnrollment;
+                                  }
+                                }
+                                if (!hasAvail) return null;
+                                const numTone =
+                                  totalAvail === 0
+                                    ? "text-rose-600 dark:text-rose-400"
+                                    : totalAvail < 10
+                                      ? "text-amber-600 dark:text-amber-400"
+                                      : "text-emerald-600 dark:text-emerald-400";
+                                return (
+                                  <span
+                                    title={`${totalAvail}${hasCap ? ` of ${totalCap}` : ""} seats available across ${mainSecs.length} ${mainComp} section${mainSecs.length === 1 ? "" : "s"}`}
+                                    className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-400"
+                                  >
+                                    <span className={`font-semibold ${numTone}`}>
+                                      {totalAvail}
+                                    </span>
+                                    {hasCap ? `/${totalCap}` : ""}
+                                  </span>
+                                );
+                              })()}
                             </div>
                             <h4 className="mt-0.5 text-xs font-medium text-zinc-800 dark:text-zinc-200">
                               {course.title}
@@ -2221,14 +2365,23 @@ export function CourseLookupPanel({
                           )
                         )}
 
-                        {/* Prerequisites */}
+                        {/* Prerequisites (including concurrency) */}
                         {(() => {
                           const sanitizedPrereqText = course.prerequisiteText
                             ? sanitizePrerequisiteText(course.prerequisiteText)
                             : "";
+                          const concText = course.prerequisiteConcurrencyText
+                            ? sanitizePrerequisiteText(
+                                course.prerequisiteConcurrencyText,
+                              )
+                            : "";
+                          const concCodes =
+                            course.prerequisiteConcurrencyCodes ?? [];
                           if (
                             !sanitizedPrereqText &&
                             course.prerequisiteCodes.length === 0 &&
+                            !concText &&
+                            concCodes.length === 0 &&
                             course.level < 5000
                           ) {
                             return null;
@@ -2236,7 +2389,9 @@ export function CourseLookupPanel({
                           return (
                             <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10.5px]">
                               <span className="font-medium text-zinc-500">
-                                Prereqs:
+                                {concText && !sanitizedPrereqText
+                                  ? "Prereqs (w/ concurrency):"
+                                  : "Prereqs:"}
                               </span>
                               {prereqStatus === true && (
                                 <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
@@ -2254,6 +2409,155 @@ export function CourseLookupPanel({
                                   {sanitizedPrereqText}
                                 </span>
                               )}
+                              {concText && (
+                                <span className="text-zinc-500 dark:text-zinc-400">
+                                  {sanitizedPrereqText
+                                    ? `With concurrency: ${concText}`
+                                    : concText}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {/* Corequisites */}
+                        {(course.corequisiteText ||
+                          (course.corequisiteCodes?.length ?? 0) > 0) && (() => {
+                          const coreqCodes = course.corequisiteCodes ?? [];
+                          const coreqEval = course.corequisiteAst
+                            ? evalPrereq(
+                                course.corequisiteAst,
+                                completedOrPlannedSet,
+                                prereqEvalContext,
+                              )
+                            : coreqCodes.length > 0
+                              ? coreqCodes.every((c) =>
+                                  completedOrPlannedSet.has(
+                                    c.trim().toUpperCase(),
+                                  ),
+                                )
+                              : null;
+                          const missingCoreqs = coreqCodes.filter(
+                            (c) =>
+                              !completedOrPlannedSet.has(
+                                c.trim().toUpperCase(),
+                              ),
+                          );
+                          return (
+                            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10.5px]">
+                              <span className="font-medium text-zinc-500">
+                                Coreqs:
+                              </span>
+                              {coreqEval === true && (
+                                <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  ✓ Met
+                                </span>
+                              )}
+                              {coreqEval === false && (
+                                <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                  Missing:{" "}
+                                  {missingCoreqs.join(" / ") || "Corequisite"}
+                                </span>
+                              )}
+                              {course.corequisiteText && (
+                                <span className="text-zinc-500 dark:text-zinc-400">
+                                  {course.corequisiteText}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {/* Credit Restrictions */}
+                        {(course.creditRestrictionText ||
+                          (course.creditRestrictionCodes?.length ?? 0) > 0) && (() => {
+                          const restrictCodes =
+                            course.creditRestrictionCodes ?? [];
+                          const takenRestricted = restrictCodes.filter((c) =>
+                            completedOrPlannedSet.has(c.trim().toUpperCase()),
+                          );
+                          return (
+                            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10.5px]">
+                              <span className="font-medium text-zinc-500">
+                                Credit restriction:
+                              </span>
+                              {takenRestricted.length > 0 && (
+                                <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                  Taken: {takenRestricted.join(", ")}
+                                </span>
+                              )}
+                              <span className="text-zinc-500 dark:text-zinc-400">
+                                {course.creditRestrictionText ||
+                                  restrictCodes.join(", ")}
+                              </span>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Banner Enrollment Restrictions */}
+                        {course.bannerRestrictionsText && (() => {
+                          const bannerBlocked = prereqByCourse.get(
+                            course.courseCode,
+                          )?.bannerBlockedReason;
+                          return (
+                            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10.5px]">
+                              <span className="font-medium text-zinc-500">
+                                Restrictions:
+                              </span>
+                              {bannerBlocked && (
+                                <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                  {bannerBlocked}
+                                </span>
+                              )}
+                              <span className="text-zinc-500 dark:text-zinc-400">
+                                {course.bannerRestrictionsText}
+                              </span>
+                            </div>
+                          );
+                        })()}
+
+                        {/* Recommended */}
+                        {course.recommendedText && (() => {
+                          const recCodes = course.recommendedCodes ?? [];
+                          const missingRec = recCodes.filter(
+                            (code) =>
+                              !expandedCompletedSet.has(
+                                code.trim().toUpperCase(),
+                              ),
+                          );
+                          const highSchoolRec =
+                            recCodes.length === 0
+                              ? [
+                                  ...new Set(
+                                    course.recommendedText.match(
+                                      /\b[A-Z]{3}4[UMC]\b/g,
+                                    ) ?? [],
+                                  ),
+                                ]
+                              : [];
+                          const allRecMet =
+                            recCodes.length > 0 && missingRec.length === 0;
+                          const pillLabel =
+                            missingRec.join(" / ") ||
+                            highSchoolRec.join(" / ") ||
+                            "Recommended";
+                          return (
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[10.5px]">
+                              <span className="font-medium text-zinc-500">
+                                Recommended:
+                              </span>
+                              {allRecMet ? (
+                                <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                  ✓ Met
+                                </span>
+                              ) : (
+                                <span className="rounded bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                                  {pillLabel}
+                                </span>
+                              )}
+                              <span className="basis-full text-zinc-500 dark:text-zinc-400">
+                                {course.recommendedText}
+                              </span>
                             </div>
                           );
                         })()}
@@ -2916,6 +3220,7 @@ export function CourseLookupPanel({
       {showRmp && (
         <InstructorProfilePopover
           profile={profProfile}
+          courses={catalog.courses}
           onClose={() => setProfProfile(null)}
         />
       )}

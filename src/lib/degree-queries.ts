@@ -121,17 +121,58 @@ export async function getProgramSummaries(): Promise<ProgramSummary[]> {
   }));
 }
 
-export async function getCatalogCourses(): Promise<CatalogCourse[]> {
+function extractStandingFromCrossListed(raw: unknown): string | null {
+  let text: string | null = null;
+  if (typeof raw === "string") {
+    text = raw;
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as { text?: unknown };
+    if (typeof obj.text === "string") text = obj.text;
+  } else if (Array.isArray(raw)) {
+    const joined = raw.filter((x): x is string => typeof x === "string").join("; ");
+    if (joined) text = joined;
+  }
+  if (!text) return null;
+  const trimmed = text.trim();
+  if (
+    !/\b(?:standing|year\s+level|years?\s+of|credit(?:\s+hours?|s)?)\b/i.test(
+      trimmed,
+    )
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function appendConditionToPrereqAst(
+  existing: PrereqAstNode | null,
+  conditionText: string,
+): PrereqAstNode {
+  const condNode: PrereqAstNode = {
+    type: "condition",
+    kind: "other",
+    text: conditionText,
+  };
+  if (!existing) return condNode;
+  if (existing.type === "and") {
+    return { type: "and", items: [...existing.items, condNode] };
+  }
+  return { type: "and", items: [existing, condNode] };
+}
+
+async function getCatalogCoursesCached(
+  cacheVersion: number,
+): Promise<CatalogCourse[]> {
   "use cache: remote";
   cacheLife("days");
-  cacheTag("catalog-courses");
+  cacheTag("catalog-courses", `catalog-courses-v${cacheVersion}`);
 
   const supabase = getPublicClient();
   const rows = await collectPagesByStringKey("code", (lastKey, limit) => {
     let query = supabase
       .from("catalog_courses")
       .select(
-        "code, catalog_year, subject, number, subject_course, level, faculty, subject_name, title, description, credit_hours, hours_lecture, hours_laboratory, hours_tutorial, terms_offered, sections_in_offerings, prerequisite_codes, prerequisite_text, prerequisite_ast, prerequisite_concurrency, corequisites, credit_restrictions, formerly_codes, calendar_url",
+        "code, catalog_year, subject, number, subject_course, level, faculty, subject_name, title, description, credit_hours, hours_lecture, hours_laboratory, hours_tutorial, terms_offered, sections_in_offerings, prerequisite_codes, prerequisite_text, prerequisite_ast, prerequisite_concurrency, corequisites, credit_restrictions, cross_listed, recommended, formerly_codes, calendar_url",
       )
       .order("code", { ascending: true })
       .limit(limit);
@@ -165,6 +206,31 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
             text?: unknown;
           })
         : null;
+    const recObj =
+      row.recommended && typeof row.recommended === "object"
+        ? (row.recommended as {
+            codes?: unknown;
+            text?: unknown;
+          })
+        : null;
+    const recText =
+      typeof row.recommended === "string"
+        ? row.recommended
+        : typeof recObj?.text === "string"
+          ? recObj.text
+          : null;
+
+    const rawPrereqText = (row.prerequisite_text as string | null) ?? null;
+    const rawPrereqAst = (row.prerequisite_ast as PrereqAstNode | null) ?? null;
+    const crossStanding = extractStandingFromCrossListed(row.cross_listed);
+    const prerequisiteText = crossStanding
+      ? rawPrereqText
+        ? `${rawPrereqText}; ${crossStanding}`
+        : crossStanding
+      : rawPrereqText;
+    const prerequisiteAst = crossStanding
+      ? appendConditionToPrereqAst(rawPrereqAst, crossStanding)
+      : rawPrereqAst;
 
     return {
       code: String(row.code),
@@ -188,8 +254,8 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
       prerequisite_codes: Array.isArray(row.prerequisite_codes)
         ? (row.prerequisite_codes as string[])
         : [],
-      prerequisite_text: (row.prerequisite_text as string | null) ?? null,
-      prerequisite_ast: (row.prerequisite_ast as PrereqAstNode | null) ?? null,
+      prerequisite_text: prerequisiteText,
+      prerequisite_ast: prerequisiteAst,
       prerequisite_concurrency_codes: Array.isArray(concObj?.codes)
         ? (concObj.codes as string[])
         : [],
@@ -206,12 +272,22 @@ export async function getCatalogCourses(): Promise<CatalogCourse[]> {
         : [],
       credit_restriction_text:
         typeof restrictObj?.text === "string" ? restrictObj.text : null,
+      recommended_codes: Array.isArray(recObj?.codes)
+        ? (recObj.codes as string[])
+        : [],
+      recommended_text: recText,
       formerly_codes: Array.isArray(row.formerly_codes)
         ? (row.formerly_codes as string[])
         : [],
       calendar_url: (row.calendar_url as string | null) ?? null,
     };
   });
+}
+
+export async function getCatalogCourses(
+  cacheVersion: number = 2,
+): Promise<CatalogCourse[]> {
+  return getCatalogCoursesCached(cacheVersion);
 }
 
 /**

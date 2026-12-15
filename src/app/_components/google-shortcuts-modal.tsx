@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import { useBackdropClose, useEscapeClose } from "@/hooks/use-backdrop-close";
 import { SelectDropdown } from "@/components/select-dropdown";
 import {
   createDefaultSchoolAccount,
@@ -32,6 +32,7 @@ export function GoogleShortcutsModal({
   onClose,
 }: GoogleShortcutsModalProps) {
   const backdropCloseProps = useBackdropClose(onClose);
+  useEscapeClose(onClose, true);
   const [accounts, setAccounts] = useState<GoogleAccountConfig[]>(() =>
     initialState.accounts.length > 0
       ? initialState.accounts

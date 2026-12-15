@@ -1140,6 +1140,25 @@ function evalConditionText(
     return null;
   }
 
+  // Multi-year standing lists like "Year 2, 3, 4 or 5 standing" -> minimum year
+  const yearListMatch = low.match(
+    /\byear\s+([1-5](?:\s*(?:,|or|and|\/)\s*[1-5])+)\s+(?:standing|level)\b/i,
+  );
+  if (yearListMatch) {
+    const nums = yearListMatch[1].match(/[1-5]/g)?.map(Number) ?? [];
+    if (nums.length > 0) {
+      const minYear = Math.min(...nums);
+      if (ctx.termYear === undefined && ctx.priorCredits === undefined) {
+        return null;
+      }
+      const minCredits = minYear <= 1 ? 0 : (minYear - 1) * 30 - 6;
+      return (
+        (ctx.termYear ?? 0) >= minYear ||
+        (ctx.priorCredits ?? 0) >= minCredits
+      );
+    }
+  }
+
   // Year standing & year-level checks
   if (
     /(?:fifth|5th)[- ]year\s+(?:standing|level)|year\s+5\s+standing/i.test(low)
@@ -1211,6 +1230,19 @@ function startsWithComparativeFragment(
   return false;
 }
 
+const INFORMATIONAL_GATE_RE =
+  /co-?op\s+program|permission\s+of|consent\s+of|faculty\s+approval|instructor\s+approval|department(?:al)?\s+approval|program\s+director|dean['’]?s|cgpa|\bgpa\b|average/i;
+
+function isInformationalGateNode(
+  node: PrereqAstNode | null | undefined,
+): boolean {
+  if (!node) return false;
+  if (node.type === "condition") {
+    return INFORMATIONAL_GATE_RE.test(node.text ?? "");
+  }
+  return false;
+}
+
 export function evalPrereq(
   node: PrereqAstNode | null | undefined,
   completed: Set<string>,
@@ -1250,8 +1282,14 @@ export function evalPrereq(
       return unknown ? null : true;
     }
 
+    const substantiveItems = node.items.filter(
+      (item) => !isInformationalGateNode(item),
+    );
+    const itemsToEval =
+      substantiveItems.length > 0 ? substantiveItems : node.items;
+
     let unknown = false;
-    for (const item of node.items) {
+    for (const item of itemsToEval) {
       const res = evalPrereq(item, completed, ctx);
       if (res === true) return true;
       if (res === null) unknown = true;

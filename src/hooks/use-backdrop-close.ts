@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { MouseEvent, PointerEvent } from "react";
 
 /**
@@ -42,4 +42,27 @@ export function useBackdropClose<T extends HTMLElement = HTMLDivElement>(
   );
 
   return { onPointerDownCapture, onPointerUpCapture, onClick };
+}
+
+/**
+ * Calls `onClose` when the user presses Escape while `enabled` is true.
+ * Uses a ref for `onClose` so listeners do not re-register on re-render.
+ */
+export function useEscapeClose(onClose: () => void, enabled = true): void {
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!enabled) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [enabled]);
 }

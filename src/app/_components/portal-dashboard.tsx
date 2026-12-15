@@ -5,7 +5,7 @@ import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import React, { useEffect, useState, useSyncExternalStore } from "react";
-import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import { useBackdropClose, useEscapeClose } from "@/hooks/use-backdrop-close";
 
 import {
   ClassicPortalView,
@@ -266,6 +266,7 @@ export function PortalDashboard({
   const addShortcutBackdropProps = useBackdropClose(() =>
     setIsAddShortcutOpen(false),
   );
+  useEscapeClose(() => setIsAddShortcutOpen(false), isAddShortcutOpen);
   const [shortcutName, setShortcutName] = useState("");
   const [shortcutUrl, setShortcutUrl] = useState("");
   const [googleShortcuts, setGoogleShortcuts] = useState<GoogleShortcutsState>(EMPTY_GOOGLE_STATE);

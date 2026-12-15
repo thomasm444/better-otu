@@ -13,7 +13,17 @@ import React, {
 } from "react";
 
 import { fetchAllDegreePlans } from "@/lib/degree-plan-storage";
-import { buildModel } from "@/lib/degree-planner";
+import {
+  PlanScheduleMismatchPopup,
+  courseSetsEqual,
+  isPlanScheduleMismatchSnoozed,
+  snoozePlanScheduleMismatchOneDay,
+} from "@/components/plan-schedule-mismatch-popup";
+import {
+  buildModel,
+  type PrereqEvalContext,
+  type ProgramIdentity,
+} from "@/lib/degree-planner";
 import type { DegreeProgramDetail, ElectiveMatch } from "@/lib/degree-types";
 import {
   extractAllDegreePlansForTerm,
@@ -311,12 +321,26 @@ export function ScheduleContainer({
     Map<string, Awaited<ReturnType<typeof fetchAllDegreePlans>>>
   >(new Map());
   const programElectivesCacheRef = useRef<
-    Map<string, Array<{ id: string; label: string; match: ElectiveMatch }>>
+    Map<
+      string,
+      {
+        buckets: Array<{ id: string; label: string; match: ElectiveMatch }>;
+        identity: ProgramIdentity;
+      }
+    >
   >(new Map());
 
   const [degreePlanOptions, setDegreePlanOptions] = useState<
     DegreePlanImportOption[]
   >([]);
+  const [primaryPlanMeta, setPrimaryPlanMeta] = useState<{
+    startYear: number;
+    programLabel: string | null;
+    termCourseCodes: string[];
+  } | null>(null);
+  const [programIdentity, setProgramIdentity] =
+    useState<ProgramIdentity | null>(null);
+  const [mismatchDismissed, setMismatchDismissed] = useState(false);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
 
   const [hoverPreviewSection, setHoverPreviewSection] =
@@ -640,18 +664,35 @@ export function ScheduleContainer({
             p.winterTermCourseCodes.length > 0,
         ) ??
         planOptions.find((p) => p.completedPriorCourseCodes.length > 0);
+      const planForMeta = primaryPlanForPrereqs ?? planOptions[0] ?? null;
+      setPrimaryPlanMeta(
+        planForMeta
+          ? {
+              startYear: planForMeta.startYear,
+              programLabel: planForMeta.label,
+              termCourseCodes: planForMeta.termCourseCodes,
+            }
+          : null,
+      );
 
-      // Optionally load program elective buckets from the active Degree Plan
+      // Optionally load program elective buckets + identity from the active Degree Plan
       const latestProgId = remotePlans[0]?.program_id;
       if (latestProgId) {
-        const cachedElectives = programElectivesCacheRef.current.get(latestProgId);
-        if (cachedElectives) {
-          setProgramElectives(cachedElectives);
+        const cached = programElectivesCacheRef.current.get(latestProgId);
+        if (cached) {
+          setProgramElectives(cached.buckets);
+          setProgramIdentity(cached.identity);
         } else {
           fetch(`/api/degree-planner/programs/${encodeURIComponent(latestProgId)}`)
             .then((r) => (r.ok ? r.json() : null))
             .then((detail: DegreeProgramDetail | null) => {
               if (cancelled || !detail) return;
+              const identity: ProgramIdentity = {
+                name: detail.name,
+                faculty: detail.faculty,
+                degree: detail.degree,
+                degree_abbrev: detail.degree_abbrev,
+              };
               const model = buildModel(detail);
               const seenKeys = new Set<string>();
               const buckets: Array<{
@@ -673,8 +714,12 @@ export function ScheduleContainer({
                 seenKeys.add(b.key);
                 buckets.push({ id: b.key, label: b.label, match: m });
               }
-              programElectivesCacheRef.current.set(latestProgId, buckets);
+              programElectivesCacheRef.current.set(latestProgId, {
+                buckets,
+                identity,
+              });
               setProgramElectives(buckets);
+              setProgramIdentity(identity);
             })
             .catch(() => {});
         }
@@ -1025,6 +1070,91 @@ export function ScheduleContainer({
     }
     return expanded;
   }, [effectiveCompletedCourses, catalog.courses]);
+
+  const prereqEvalContext = useMemo<PrereqEvalContext>(() => {
+    const termInfo = terms.find((t) => t.code === activeTerm) ?? terms[0];
+    let termYear: number | undefined;
+    if (primaryPlanMeta) {
+      const computed =
+        termInfo.season === "Fall"
+          ? termInfo.year - primaryPlanMeta.startYear + 1
+          : termInfo.year - primaryPlanMeta.startYear;
+      termYear = Math.max(1, computed);
+    } else if (
+      userYearOfStudy != null &&
+      Number.isFinite(userYearOfStudy) &&
+      userYearOfStudy >= 1
+    ) {
+      termYear = Math.trunc(userYearOfStudy);
+    }
+
+    const priorSet = new Set<string>();
+    for (const c of effectiveCompletedCourses) {
+      const code = c.trim().toUpperCase();
+      if (code) priorSet.add(code);
+    }
+
+    let priorCredits: number | undefined;
+    if (priorSet.size > 0) {
+      let sum = 0;
+      for (const code of priorSet) {
+        sum += courseMap.get(code)?.creditHours ?? 3;
+      }
+      priorCredits = sum;
+    } else if (termYear != null) {
+      priorCredits = (termYear - 1) * 30;
+    }
+
+    return {
+      termYear,
+      priorCredits,
+      program:
+        programIdentity ??
+        (primaryPlanMeta?.programLabel
+          ? { name: primaryPlanMeta.programLabel }
+          : undefined),
+    };
+  }, [
+    terms,
+    activeTerm,
+    primaryPlanMeta,
+    programIdentity,
+    userYearOfStudy,
+    effectiveCompletedCourses,
+    courseMap,
+  ]);
+
+  const scheduleMismatchDetails = useMemo(() => {
+    if (
+      mismatchDismissed ||
+      !primaryPlanMeta ||
+      hydratedKey !== `${activeTerm}:${user?.id ?? "guest"}` ||
+      isPlanScheduleMismatchSnoozed()
+    ) {
+      return null;
+    }
+    const scheduleSet = new Set(
+      plannedCourses
+        .filter((c) => c.mode === "planned")
+        .map((c) => c.courseCode.trim().toUpperCase())
+        .filter(Boolean),
+    );
+    const planSet = new Set(
+      primaryPlanMeta.termCourseCodes
+        .map((c) => c.trim().toUpperCase())
+        .filter(Boolean),
+    );
+    if (courseSetsEqual(scheduleSet, planSet)) return null;
+    return `Your ${catalog.termLabel} schedule (${scheduleSet.size} course${scheduleSet.size === 1 ? "" : "s"}) differs from your ${primaryPlanMeta.programLabel ?? "main"} degree plan (${planSet.size} course${planSet.size === 1 ? "" : "s"}).`;
+  }, [
+    mismatchDismissed,
+    primaryPlanMeta,
+    hydratedKey,
+    activeTerm,
+    user?.id,
+    plannedCourses,
+    catalog.termLabel,
+  ]);
 
   // Build active schedule blocks + async sections summary
   const {
@@ -2716,6 +2846,7 @@ export function ScheduleContainer({
             onHoverSection={setHoverPreviewSection}
             showRmp={showRmp}
             defaultYearOfStudy={userYearOfStudy}
+            prereqEvalContext={prereqEvalContext}
             searchTabTrigger={lookupTabTrigger}
             plannedTabTrigger={plannedTabTrigger}
             onSelectPreviewTerm={(pt) => void handlePreviewTermChange(pt)}
@@ -2723,6 +2854,16 @@ export function ScheduleContainer({
           />
         </div>
       </div>
+
+      <PlanScheduleMismatchPopup
+        open={Boolean(scheduleMismatchDetails)}
+        details={scheduleMismatchDetails ?? ""}
+        onClose={() => setMismatchDismissed(true)}
+        onSnoozeOneDay={() => {
+          snoozePlanScheduleMismatchOneDay();
+          setMismatchDismissed(true);
+        }}
+      />
 
       {/* Banner Add/Drop Export Modal */}
       {(isBannerModalOpen || hasOpenedBannerModal) && (

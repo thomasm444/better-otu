@@ -72,6 +72,8 @@ export type CatalogCourse = {
   corequisite_ast?: PrereqAstNode | null;
   credit_restriction_codes?: string[];
   credit_restriction_text?: string | null;
+  recommended_codes?: string[];
+  recommended_text?: string | null;
   banner_prerequisite_ast?: PrereqAstNode | null;
   banner_prerequisite_codes?: string[];
   banner_prerequisite_text?: string | null;

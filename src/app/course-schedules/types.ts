@@ -1,5 +1,9 @@
 import { getTorontoNowParts } from "@/lib/campus-map-dates";
-import type { ElectiveMatch, PrereqAstNode } from "@/lib/degree-types";
+import type {
+  BannerRestrictions,
+  ElectiveMatch,
+  PrereqAstNode,
+} from "@/lib/degree-types";
 import type { Section } from "@/lib/queries";
 
 export type DayOfWeek =
@@ -140,6 +144,17 @@ export interface ScheduleCourseGroup {
   prerequisiteText: string | null;
   prerequisiteCodes: string[];
   prerequisiteAst: PrereqAstNode | null;
+  prerequisiteConcurrencyCodes?: string[];
+  prerequisiteConcurrencyText?: string | null;
+  corequisiteCodes?: string[];
+  corequisiteText?: string | null;
+  corequisiteAst?: PrereqAstNode | null;
+  creditRestrictionCodes?: string[];
+  creditRestrictionText?: string | null;
+  bannerRestrictions?: BannerRestrictions | null;
+  bannerRestrictionsText?: string | null;
+  recommendedCodes?: string[];
+  recommendedText?: string | null;
   formerlyCodes: string[];
   hoursLecture: string | null;
   hoursLaboratory: string | null;

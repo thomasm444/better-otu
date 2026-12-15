@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useMemo, useState } from "react";
-import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import { useBackdropClose, useEscapeClose } from "@/hooks/use-backdrop-close";
 
 interface CalendarExportModalProps {
   isOpen: boolean;
@@ -24,6 +24,7 @@ export function CalendarExportModal({
   const [feedToken, setFeedToken] = useState<string | null>(null);
   const [feedExpiresAt, setFeedExpiresAt] = useState<number | null>(null);
   const backdropCloseProps = useBackdropClose(onClose);
+  useEscapeClose(onClose, isOpen);
 
   useEffect(() => {
     if (!isOpen || !userId) return;

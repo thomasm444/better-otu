@@ -3528,6 +3528,7 @@ export function WeekScheduleGrid({
       {showRmp && (
         <InstructorProfilePopover
           profile={profProfile}
+          courses={courseMap?.values()}
           onClose={() => setProfProfile(null)}
         />
       )}
