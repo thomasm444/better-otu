@@ -132,6 +132,8 @@ export function SiteNav() {
     pathname === "/profile" || pathname.startsWith("/profile/");
   const feedbackActive =
     pathname === "/feedback" || pathname.startsWith("/feedback/");
+  const adminActive =
+    pathname === "/admin" || pathname.startsWith("/admin/");
 
   return (
     <NavChrome
@@ -142,6 +144,7 @@ export function SiteNav() {
           compact
           isProfileActive={profileActive}
           isFeedbackActive={feedbackActive}
+          isAdminActive={adminActive}
           onAuthChange={setIsSignedIn}
         />
       }

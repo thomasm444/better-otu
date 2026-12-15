@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAuth } from "@/components/auth-provider";
+import { isAdminEmail } from "@/lib/admin-auth";
 import { signInWithOntarioTechGoogle, signOut } from "@/lib/auth";
 import { invalidateDegreePlansCache } from "@/lib/degree-plan-storage";
 import { invalidateStudentProfileCache } from "@/lib/student-courses";
@@ -37,11 +38,13 @@ export function AuthButton({
   compact = false,
   isProfileActive = false,
   isFeedbackActive = false,
+  isAdminActive = false,
   onAuthChange,
 }: {
   compact?: boolean;
   isProfileActive?: boolean;
   isFeedbackActive?: boolean;
+  isAdminActive?: boolean;
   onAuthChange?: (isSignedIn: boolean) => void;
 } = {}) {
   const router = useRouter();
@@ -167,6 +170,19 @@ export function AuthButton({
               >
                 Feedback
               </Link>
+              {isAdminEmail(user.email) && (
+                <Link
+                  href="/admin"
+                  aria-current={isAdminActive ? "page" : undefined}
+                  className={`inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium leading-none transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none ${
+                    isAdminActive
+                      ? "border-accent-line bg-accent-soft text-accent-ink"
+                      : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
+                  }`}
+                >
+                  Admin
+                </Link>
+              )}
             </div>
           ) : (
             <button

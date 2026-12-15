@@ -15,7 +15,7 @@ const CSP_SHARED_DIRECTIVES = [
   "base-uri 'self'",
   "frame-ancestors 'none'",
   "form-action 'self'",
-  "img-src 'self' data: blob: https://*.gstatic.com https://*.googleusercontent.com https://pbs.twimg.com https://shared.ontariotechu.ca https://tile.openstreetmap.org https://server.arcgisonline.com",
+  "img-src 'self' data: blob: https://*.supabase.co https://*.gstatic.com https://*.googleusercontent.com https://pbs.twimg.com https://shared.ontariotechu.ca https://tile.openstreetmap.org https://server.arcgisonline.com",
   "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://api.github.com",
   "font-src 'self' data:",
   "style-src 'self' 'unsafe-inline'",
