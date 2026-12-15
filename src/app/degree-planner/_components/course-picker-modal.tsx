@@ -2,6 +2,7 @@
 
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import { SelectDropdown } from "@/components/select-dropdown";
 
 import {
   completedBefore,
@@ -1662,54 +1663,32 @@ export function CoursePickerModal({
           </div>
           <div className="flex items-center justify-between gap-2 sm:justify-start">
             {!initialTransferMode && terms.length > 0 && (
-              <label className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-ink-secondary sm:flex-initial">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5 text-xs text-ink-secondary sm:flex-initial">
                 <span className="shrink-0">Add to:</span>
-                <span className="relative inline-flex min-w-0 flex-1 items-center sm:flex-initial">
-                  <select
-                    value={selectedTermIndex}
-                    onChange={(e) => {
-                      const nextIdx = Number(e.target.value);
-                      setSelectedTermIndex(nextIdx);
-                      onSelectedTermChange?.(nextIdx);
-                    }}
-                    aria-label="Target year and term"
-                    className="w-full appearance-none rounded-lg border border-line bg-surface py-1.5 pr-8 pl-2.5 text-xs font-medium text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none sm:w-auto sm:pl-3"
-                  >
-                    {terms.map((t, idx) => {
-                      const usedCount = t.slots.filter(Boolean).length;
-                      const isFull =
-                        usedCount >= MAX_SLOTS_PER_TERM &&
-                        idx !== picker.termIndex;
-                      const yCal = termCalendarYear(startYear, t.year, t.season);
-                      return (
-                        <option
-                          key={`${t.year}-${t.season}-${idx}`}
-                          value={idx}
-                          disabled={isFull}
-                        >
-                          Year {t.year} · {t.season} {yCal} ({usedCount}/
-                          {MAX_SLOTS_PER_TERM}
-                          {isFull ? " full" : ""})
-                        </option>
-                      );
-                    })}
-                  </select>
-                  <svg
-                    viewBox="0 0 20 20"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                    className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-ink-muted"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      d="m6 8 4 4 4-4"
-                    />
-                  </svg>
-                </span>
-              </label>
+                <SelectDropdown
+                  value={String(selectedTermIndex)}
+                  onChange={(val) => {
+                    const nextIdx = Number(val);
+                    setSelectedTermIndex(nextIdx);
+                    onSelectedTermChange?.(nextIdx);
+                  }}
+                  ariaLabel="Target year and term"
+                  className="min-w-0 flex-1 sm:flex-initial sm:min-w-[220px]"
+                  buttonClassName="font-medium"
+                  options={terms.map((t, idx) => {
+                    const usedCount = t.slots.filter(Boolean).length;
+                    const isFull =
+                      usedCount >= MAX_SLOTS_PER_TERM &&
+                      idx !== picker.termIndex;
+                    const yCal = termCalendarYear(startYear, t.year, t.season);
+                    return {
+                      value: String(idx),
+                      disabled: isFull,
+                      label: `Year ${t.year} · ${t.season} ${yCal} (${usedCount}/${MAX_SLOTS_PER_TERM}${isFull ? " full" : ""})`,
+                    };
+                  })}
+                />
+              </div>
             )}
             <button
               type="button"
@@ -1831,47 +1810,30 @@ export function CoursePickerModal({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2 sm:contents">
-                <span className="relative inline-flex min-w-0 flex-1 items-center sm:min-w-[220px] sm:max-w-xs">
-                  <select
-                    value={subjectFilter}
-                    onChange={(e) => setSubjectFilter(e.target.value)}
-                    aria-label="Only show courses from subject"
-                    className={`w-full appearance-none rounded-xl border py-1.5 pr-8 pl-3 text-xs font-medium focus:outline-none ${
-                      subjectFilter
-                        ? "border-sky-300 bg-sky-50/80 text-sky-900 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 dark:border-sky-700 dark:bg-sky-950/50 dark:text-sky-100"
-                        : "border-slate-200 bg-white text-slate-800 focus:border-sky-400 focus:ring-2 focus:ring-sky-400/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                    }`}
-                  >
-                    <option value="">
-                      All subjects ({baseRows.length} courses)
-                    </option>
-                    {subjectOptions.map((opt) => (
-                      <option key={opt.code} value={opt.code}>
-                        {opt.name === opt.code
+                <SelectDropdown
+                  value={subjectFilter}
+                  onChange={setSubjectFilter}
+                  ariaLabel="Only show courses from subject"
+                  searchable
+                  searchPlaceholder="Search subjects..."
+                  highlightActive={Boolean(subjectFilter)}
+                  className="min-w-0 flex-1 sm:min-w-[220px] sm:max-w-xs"
+                  buttonClassName="rounded-xl px-3 font-medium"
+                  options={[
+                    {
+                      value: "",
+                      label: `All subjects (${baseRows.length} courses)`,
+                    },
+                    ...subjectOptions.map((opt) => ({
+                      value: opt.code,
+                      label:
+                        opt.name === opt.code
                           ? `${opt.code} (${opt.count})`
-                          : `${opt.name} (${opt.code}) · ${opt.count}`}
-                      </option>
-                    ))}
-                  </select>
-                  <svg
-                    viewBox="0 0 20 20"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={1.75}
-                    aria-hidden="true"
-                    className={`pointer-events-none absolute right-2.5 h-3.5 w-3.5 ${
-                      subjectFilter
-                        ? "text-sky-600 dark:text-sky-300"
-                        : "text-slate-500 dark:text-slate-400"
-                    }`}
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      d="m6 8 4 4 4-4"
-                    />
-                  </svg>
-                </span>
+                          : `${opt.name} (${opt.code}) · ${opt.count}`,
+                      searchText: `${opt.code} ${opt.name}`,
+                    })),
+                  ]}
+                />
 
                 {subjectFilter && (
                   <button
@@ -2061,19 +2023,21 @@ export function CoursePickerModal({
             )}
 
             <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="flex flex-col gap-1 text-[11.5px] text-zinc-600 dark:text-zinc-400">
-                Level
-                <select
+              <div className="flex flex-col gap-1 text-[11.5px] text-zinc-600 dark:text-zinc-400">
+                <span>Level</span>
+                <SelectDropdown
                   value={txLevel}
-                  onChange={(e) => setTxLevel(e.target.value)}
-                  className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[13px] text-zinc-900 focus:border-indigo-500 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-                >
-                  <option value="1000">1000 level</option>
-                  <option value="2000">2000 level</option>
-                  <option value="3000">3000 level</option>
-                  <option value="4000">4000 level</option>
-                </select>
-              </label>
+                  onChange={setTxLevel}
+                  ariaLabel="Transfer credit level"
+                  buttonClassName="px-2.5 py-1.5 text-[13px]"
+                  options={[
+                    { value: "1000", label: "1000 level" },
+                    { value: "2000", label: "2000 level" },
+                    { value: "3000", label: "3000 level" },
+                    { value: "4000", label: "4000 level" },
+                  ]}
+                />
+              </div>
               <label className="flex flex-col gap-1 text-[11.5px] text-zinc-600 dark:text-zinc-400">
                 Credits
                 <input
@@ -2228,34 +2192,36 @@ export function CoursePickerModal({
                   className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-base text-zinc-900 focus:border-blue-500 focus:outline-none sm:text-[13px] dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
                 />
               </label>
-              <label className="flex flex-col gap-1 text-[11.5px] text-zinc-600 sm:order-5 dark:text-zinc-400">
-                Level
-                <select
+              <div className="flex flex-col gap-1 text-[11.5px] text-zinc-600 sm:order-5 dark:text-zinc-400">
+                <span>Level</span>
+                <SelectDropdown
                   value={cxLevel}
-                  onChange={(e) => setCxLevel(e.target.value)}
-                  className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-base text-zinc-900 focus:border-blue-500 focus:outline-none sm:text-[13px] dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-                >
-                  <option value="1000">1000</option>
-                  <option value="2000">2000</option>
-                  <option value="3000">3000</option>
-                  <option value="4000">4000</option>
-                </select>
-              </label>
-              <label className="col-span-2 flex flex-col gap-1 text-[11.5px] text-zinc-600 sm:order-4 sm:col-span-1 dark:text-zinc-400">
-                Subject (drives what it counts for)
-                <select
+                  onChange={setCxLevel}
+                  ariaLabel="Custom course level"
+                  buttonClassName="px-2.5 py-1.5 text-[13px]"
+                  options={[
+                    { value: "1000", label: "1000" },
+                    { value: "2000", label: "2000" },
+                    { value: "3000", label: "3000" },
+                    { value: "4000", label: "4000" },
+                  ]}
+                />
+              </div>
+              <div className="col-span-2 flex flex-col gap-1 text-[11.5px] text-zinc-600 sm:order-4 sm:col-span-1 dark:text-zinc-400">
+                <span>Subject (drives what it counts for)</span>
+                <SelectDropdown
                   value={cxSubject}
-                  onChange={(e) => setCxSubject(e.target.value)}
-                  className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-base text-zinc-900 focus:border-blue-500 focus:outline-none sm:text-[13px] dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
-                >
-                  <option value="">— pick a subject —</option>
-                  {subjects.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  onChange={setCxSubject}
+                  ariaLabel="Custom course subject"
+                  searchable
+                  searchPlaceholder="Search subjects..."
+                  buttonClassName="px-2.5 py-1.5 text-[13px]"
+                  options={[
+                    { value: "", label: "— pick a subject —" },
+                    ...subjects.map((s) => ({ value: s, label: s })),
+                  ]}
+                />
+              </div>
               <label className="col-span-2 flex flex-col gap-1 text-[11.5px] text-zinc-600 sm:order-6 sm:col-span-1 dark:text-zinc-400">
                 Faculty (from subject)
                 <input

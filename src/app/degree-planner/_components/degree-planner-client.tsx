@@ -16,6 +16,7 @@ import {
   mergeProgramsPreferringCatalogYear,
   sortDegreePrograms,
 } from "@/components/program-combobox";
+import { SelectDropdown } from "@/components/select-dropdown";
 import {
   MAX_DEGREE_PLANS,
   MAX_DEGREE_PLANS_MESSAGE,
@@ -3742,46 +3743,41 @@ export function DegreePlannerClient({
               <div className="absolute top-full left-0 z-50 mt-2 flex w-[min(360px,calc(100vw-2rem))] flex-col gap-3 rounded-2xl border border-line bg-surface p-3.5 shadow-xl">
                 {/* 1. Start Year & Course Map Year */}
                 <div className="grid grid-cols-2 gap-2.5">
-                  <label className="flex flex-col gap-1 text-[11px] font-medium text-ink-muted">
+                  <div className="flex flex-col gap-1 text-[11px] font-medium text-ink-muted">
                     <span>Start</span>
-                    <select
-                      value={startYear}
-                      onChange={(e) =>
-                        void handleChangeStartYear(Number(e.target.value))
+                    <SelectDropdown
+                      value={String(startYear)}
+                      onChange={(val) =>
+                        void handleChangeStartYear(Number(val))
                       }
-                      aria-label="Degree start year"
-                      className="rounded-lg border border-line bg-surface-subtle px-2 py-1.5 text-xs font-medium text-ink focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
-                    >
-                      {startYearOptions.map((y) => (
-                        <option key={y} value={y}>
-                          {y}–{String(y + 1).slice(-2)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      ariaLabel="Degree start year"
+                      buttonClassName="bg-surface-subtle font-medium"
+                      options={startYearOptions.map((y) => ({
+                        value: String(y),
+                        label: `${y}–${String(y + 1).slice(-2)}`,
+                      }))}
+                    />
+                  </div>
 
-                  <label className="flex flex-col gap-1 text-[11px] font-medium text-ink-muted">
+                  <div className="flex flex-col gap-1 text-[11px] font-medium text-ink-muted">
                     <span
                       title="Which year's Ontario Tech course map is used to check your degree requirements."
                       className="cursor-help underline decoration-dotted decoration-line-strong underline-offset-2"
                     >
                       Course map
                     </span>
-                    <select
+                    <SelectDropdown
                       value={catalogYear}
-                      onChange={(e) =>
-                        void handleChangeCatalogYear(e.target.value)
-                      }
-                      aria-label="University course map year"
-                      className="rounded-lg border border-line bg-surface-subtle px-2 py-1.5 text-xs font-medium text-ink focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
-                    >
-                      {availableCatalogYears.map((cy) => (
-                        <option key={cy} value={cy}>
-                          {cy}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      onChange={(val) => void handleChangeCatalogYear(val)}
+                      ariaLabel="University course map year"
+                      align="right"
+                      buttonClassName="bg-surface-subtle font-medium"
+                      options={availableCatalogYears.map((cy) => ({
+                        value: cy,
+                        label: cy,
+                      }))}
+                    />
+                  </div>
                 </div>
 
                 {/* 2. Plan Name / Degree Actions */}
@@ -4709,18 +4705,20 @@ export function DegreePlannerClient({
                       ? "Specialization (optional)"
                       : "3. Specialization (optional)"}
                   </label>
-                  <select
+                  <SelectDropdown
                     value={newPlanSpecializationId}
-                    onChange={(e) => setNewPlanSpecializationId(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-teal-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  >
-                    <option value="">No specialization</option>
-                    {modalSpecializationOptions.map((s) => (
-                      <option key={s.program_id} value={s.program_id}>
-                        {getSpecializationShortName(s)}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setNewPlanSpecializationId}
+                    ariaLabel="Specialization"
+                    className="w-full"
+                    buttonClassName="rounded-xl px-3 py-2 text-sm"
+                    options={[
+                      { value: "", label: "No specialization" },
+                      ...modalSpecializationOptions.map((s) => ({
+                        value: s.program_id,
+                        label: getSpecializationShortName(s),
+                      })),
+                    ]}
+                  />
                 </div>
               )}
 
@@ -4730,18 +4728,20 @@ export function DegreePlannerClient({
                     ? "Minor (optional)"
                     : `${modalSpecializationOptions.length > 0 ? 4 : 3}. Minor (optional)`}
                 </label>
-                <select
+                <SelectDropdown
                   value={newPlanMinorId}
-                  onChange={(e) => setNewPlanMinorId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                >
-                  <option value="">No minor</option>
-                  {modalMinorOptions.map((m) => (
-                    <option key={m.program_id} value={m.program_id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setNewPlanMinorId}
+                  ariaLabel="Minor"
+                  className="w-full"
+                  buttonClassName="rounded-xl px-3 py-2 text-sm"
+                  options={[
+                    { value: "", label: "No minor" },
+                    ...modalMinorOptions.map((m) => ({
+                      value: m.program_id,
+                      label: m.name,
+                    })),
+                  ]}
+                />
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -4751,10 +4751,10 @@ export function DegreePlannerClient({
                       ? "Start year"
                       : `${modalSpecializationOptions.length > 0 ? 5 : 4}. Start year`}
                   </label>
-                  <select
-                    value={newPlanStartYear}
-                    onChange={(e) => {
-                      const nextStart = Number(e.target.value);
+                  <SelectDropdown
+                    value={String(newPlanStartYear)}
+                    onChange={(val) => {
+                      const nextStart = Number(val);
                       setNewPlanStartYear(nextStart);
                       if (!newPlanCatalogManuallySet) {
                         const nextMapYear = resolveCatalogYearForStartYear(
@@ -4799,14 +4799,14 @@ export function DegreePlannerClient({
                         }
                       }
                     }}
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  >
-                    {startYearOptions.map((y) => (
-                      <option key={y} value={y}>
-                        {y} ({y}–{String(y + 1).slice(-2)})
-                      </option>
-                    ))}
-                  </select>
+                    ariaLabel="New plan start year"
+                    className="w-full"
+                    buttonClassName="rounded-xl px-3 py-2 text-sm"
+                    options={startYearOptions.map((y) => ({
+                      value: String(y),
+                      label: `${y} (${y}–${String(y + 1).slice(-2)})`,
+                    }))}
+                  />
                 </div>
 
                 <div>
@@ -4826,10 +4826,9 @@ export function DegreePlannerClient({
                       {newPlanCatalogManuallySet ? "Custom" : "Auto"}
                     </span>
                   </label>
-                  <select
+                  <SelectDropdown
                     value={newPlanCatalogYear}
-                    onChange={(e) => {
-                      const nextMapYear = e.target.value;
+                    onChange={(nextMapYear) => {
                       setNewPlanCatalogYear(nextMapYear);
                       setNewPlanCatalogManuallySet(true);
                       let resolvedDeg = newPlanProgram;
@@ -4868,14 +4867,14 @@ export function DegreePlannerClient({
                         );
                       }
                     }}
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                  >
-                    {availableCatalogYears.map((cy) => (
-                      <option key={cy} value={cy}>
-                        {cy}
-                      </option>
-                    ))}
-                  </select>
+                    ariaLabel="New plan course map year"
+                    className="w-full"
+                    buttonClassName="rounded-xl px-3 py-2 text-sm"
+                    options={availableCatalogYears.map((cy) => ({
+                      value: cy,
+                      label: cy,
+                    }))}
+                  />
                 </div>
               </div>
 

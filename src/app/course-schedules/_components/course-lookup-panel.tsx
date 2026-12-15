@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
-import { evalPrereq, matchesBucket } from "@/lib/degree-planner";
+import { evalPrereq } from "@/lib/degree-planner";
 import type { ElectiveMatch } from "@/lib/degree-types";
 import {
   DAYS_OF_WEEK,
@@ -31,6 +31,19 @@ import {
   type InstructorProfileState,
 } from "./instructor-profile-popover";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import {
+  FilterDropdown,
+  SelectDropdown,
+  type DropdownOption,
+} from "@/components/select-dropdown";
+
+const LEVEL_OPTIONS = [
+  { value: "1000", label: "1000-level" },
+  { value: "2000", label: "2000-level" },
+  { value: "3000", label: "3000-level" },
+  { value: "4000", label: "4000-level" },
+  { value: "5000+", label: "5000+ Grad" },
+] as const;
 
 interface CourseLookupPanelProps {
   catalog: TermScheduleCatalog;
@@ -279,17 +292,48 @@ export function CourseLookupPanel({
   const lastSearchTriggerRef = useRef(0);
   const [query, setQuery] = useState("");
   const [electiveId, setElectiveId] = useState<string>("all");
-  const [subjectFilter, setSubjectFilter] = useState<string>("all");
-  const [levelFilter, setLevelFilter] = useState<string>(() =>
-    preferredLevel !== null ? String(preferredLevel) : "all",
+  const [selectedSubjects, setSelectedSubjects] = useState<Set<string>>(
+    () => new Set(),
   );
-  const [hasUserChangedLevel, setHasUserChangedLevel] = useState(false);
+  const [selectedLevels, setSelectedLevels] = useState<Set<string> | null>(
+    null,
+  );
 
-  useEffect(() => {
-    if (preferredLevel !== null && !hasUserChangedLevel) {
-      setLevelFilter(String(preferredLevel));
+  const subjectOptions = useMemo<DropdownOption[]>(() => {
+    const nameBySubject = new Map<string, string>();
+    const hasUndergrad = new Set<string>();
+    const hasGrad = new Set<string>();
+    for (const c of catalog.courses) {
+      if (c.subjectName && !nameBySubject.has(c.subject)) {
+        nameBySubject.set(c.subject, c.subjectName);
+      }
+      if (c.level >= 5000) {
+        hasGrad.add(c.subject);
+      } else {
+        hasUndergrad.add(c.subject);
+      }
     }
-  }, [preferredLevel, hasUserChangedLevel]);
+
+    const regularSubjects: string[] = [];
+    const gradOnlySubjects: string[] = [];
+    for (const s of catalog.subjects) {
+      if (hasGrad.has(s) && !hasUndergrad.has(s)) {
+        gradOnlySubjects.push(s);
+      } else {
+        regularSubjects.push(s);
+      }
+    }
+
+    return [...regularSubjects, ...gradOnlySubjects].map((s) => {
+      const name = nameBySubject.get(s);
+      return {
+        value: s,
+        label: s,
+        title: name ?? s,
+        searchText: name ?? undefined,
+      };
+    });
+  }, [catalog.courses, catalog.subjects]);
 
   // Smart filters
   const [filterFits, setFilterFits] = useState(false);
@@ -627,10 +671,108 @@ export function CourseLookupPanel({
     return combined;
   }, [programElectives]);
 
-  const activeElectiveMatch = useMemo(() => {
-    if (electiveId === "all") return null;
-    return allElectiveOptions.find((o) => o.id === electiveId)?.match ?? null;
-  }, [electiveId, allElectiveOptions]);
+  const electiveDropdownOptions = useMemo<DropdownOption[]>(
+    () =>
+      allElectiveOptions.map((opt) => ({
+        value: opt.id,
+        label: opt.label,
+      })),
+    [allElectiveOptions],
+  );
+
+  const selectedElectiveSet = useMemo(
+    () => (electiveId === "all" ? new Set<string>() : new Set([electiveId])),
+    [electiveId],
+  );
+
+  const selectElectivePreset = (id: string) => {
+    if (id === "all") {
+      setElectiveId("all");
+      setSelectedSubjects(new Set());
+      setSelectedLevels(new Set());
+      setVisibleLimit(30);
+      return;
+    }
+
+    const preset = allElectiveOptions.find((o) => o.id === id);
+    if (!preset) return;
+
+    const { match } = preset;
+    const catalogSubjectSet = new Set(catalog.subjects);
+    const nextSubjects = new Set<string>();
+    const hasSubjectConstraint =
+      Boolean(match.subjects?.length) ||
+      Boolean(match.faculties?.length) ||
+      Boolean(match.exclude_subjects?.length) ||
+      Boolean(match.exclude_faculties?.length);
+
+    if (hasSubjectConstraint) {
+      if (match.subjects?.length) {
+        for (const s of match.subjects) {
+          if (catalogSubjectSet.has(s)) nextSubjects.add(s);
+        }
+      }
+      if (match.faculties?.length) {
+        const facultySet = new Set(match.faculties);
+        for (const c of catalog.courses) {
+          if (c.faculty && facultySet.has(c.faculty)) {
+            nextSubjects.add(c.subject);
+          }
+        }
+      }
+      if (!match.subjects?.length && !match.faculties?.length) {
+        for (const s of catalog.subjects) {
+          nextSubjects.add(s);
+        }
+      }
+      if (match.exclude_subjects?.length) {
+        for (const s of match.exclude_subjects) {
+          nextSubjects.delete(s);
+        }
+      }
+      if (match.exclude_faculties?.length) {
+        const excludeFacultySet = new Set(match.exclude_faculties);
+        for (const c of catalog.courses) {
+          if (c.faculty && excludeFacultySet.has(c.faculty)) {
+            nextSubjects.delete(c.subject);
+          }
+        }
+      }
+      if (
+        catalog.subjects.length > 0 &&
+        nextSubjects.size === catalog.subjects.length
+      ) {
+        nextSubjects.clear();
+      }
+    }
+
+    const nextLevels = new Set<string>();
+    if (match.min_level != null || match.max_level != null) {
+      for (const opt of LEVEL_OPTIONS) {
+        if (opt.value === "5000+") continue;
+        const lvl = Number(opt.value);
+        const minOk = match.min_level == null || lvl >= match.min_level;
+        const maxOk = match.max_level == null || lvl <= match.max_level;
+        if (minOk && maxOk) {
+          nextLevels.add(opt.value);
+        }
+      }
+      if (nextLevels.size === LEVEL_OPTIONS.length) {
+        nextLevels.clear();
+      }
+    } else {
+      // Presets never include 5000+ level
+      nextLevels.add("1000");
+      nextLevels.add("2000");
+      nextLevels.add("3000");
+      nextLevels.add("4000");
+    }
+
+    setElectiveId(id);
+    setSelectedSubjects(nextSubjects);
+    setSelectedLevels(nextLevels);
+    setVisibleLimit(30);
+  };
 
   const deferredQuery = useDeferredValue(query);
 
@@ -665,16 +807,19 @@ export function CourseLookupPanel({
       { prereqStatus: boolean | null; missingPrereqs: string[] }
     >();
     for (const course of catalog.courses) {
-      const prereqStatus = evalPrereq(
-        course.prerequisiteAst,
-        expandedCompletedSet,
-      );
+      const isGrad = course.level >= 5000;
+      const prereqStatus = isGrad
+        ? false
+        : evalPrereq(course.prerequisiteAst, expandedCompletedSet);
       const missingPrereqs =
         prereqStatus === false
           ? course.prerequisiteCodes.filter(
               (dep) => !expandedCompletedSet.has(dep),
             )
           : [];
+      if (isGrad && missingPrereqs.length === 0) {
+        missingPrereqs.push("Graduate Standing");
+      }
       map.set(course.courseCode, { prereqStatus, missingPrereqs });
     }
     return map;
@@ -704,7 +849,7 @@ export function CourseLookupPanel({
   ]);
 
   // Filter & rank courses using precomputed search, prereq, and fit indices
-  const { filteredCourses, effectiveLevelFilter } = useMemo(() => {
+  const { filteredCourses, effectiveLevelFilters } = useMemo(() => {
     const q = deferredQuery.trim().toLowerCase();
     const compactQ = q.replace(/\s+/g, "");
 
@@ -716,32 +861,11 @@ export function CourseLookupPanel({
     }> = [];
 
     for (const course of catalog.courses) {
-      if (subjectFilter !== "all" && course.subject !== subjectFilter) {
+      if (
+        selectedSubjects.size > 0 &&
+        !selectedSubjects.has(course.subject)
+      ) {
         continue;
-      }
-
-      if (activeElectiveMatch) {
-        const asCatalogLike = {
-          code: course.courseCode,
-          subject: course.subject,
-          number: course.courseNumber,
-          subject_course: `${course.subject}${course.courseNumber}`,
-          level: course.level,
-          faculty: course.faculty,
-          subject_name: course.subjectName,
-          title: course.title,
-          short_title: null,
-          credit_hours: course.creditHours,
-          terms_offered: [],
-          sections_in_offerings: course.sections.length,
-          prerequisite_codes: course.prerequisiteCodes,
-          prerequisite_text: course.prerequisiteText,
-          prerequisite_ast: course.prerequisiteAst,
-          calendar_url: course.calendarUrl,
-        };
-        if (!matchesBucket(asCatalogLike, activeElectiveMatch)) {
-          continue;
-        }
       }
 
       if (filterOnline && !course.isFullyOnlineCapable) continue;
@@ -781,49 +905,54 @@ export function CourseLookupPanel({
       });
     }
 
-    const matchesLevel = (level: number, filter: string) => {
-      if (filter === "all") return true;
-      if (filter === "3000+") return level >= 3000;
-      if (filter === "5000+") return level >= 5000;
-      return level === Number(filter);
+    const matchesLevels = (level: number, levels: Set<string>) => {
+      if (levels.size === 0) return true;
+      for (const f of levels) {
+        if (f === "5000+" && level >= 5000) return true;
+        if (f !== "5000+" && level === Number(f)) return true;
+      }
+      return false;
     };
 
+    const baseLevels =
+      selectedLevels ??
+      (preferredLevel !== null
+        ? new Set([String(preferredLevel)])
+        : new Set<string>());
+
     const isAutoPreferred =
-      !hasUserChangedLevel &&
-      preferredLevel !== null &&
-      levelFilter === String(preferredLevel);
+      selectedLevels === null && preferredLevel !== null;
 
     const hasPreferredMatch =
       isAutoPreferred &&
       matched.some((item) => item.course.level === preferredLevel);
 
-    const resolvedLevel =
-      isAutoPreferred && !hasPreferredMatch ? "all" : levelFilter;
+    const resolvedLevels =
+      isAutoPreferred && !hasPreferredMatch ? new Set<string>() : baseLevels;
 
     const levelFiltered =
-      resolvedLevel === "all"
+      resolvedLevels.size === 0
         ? matched
-        : matched.filter((item) => matchesLevel(item.course.level, resolvedLevel));
+        : matched.filter((item) => matchesLevels(item.course.level, resolvedLevels));
 
-    if (preferredLevel !== null) {
-      const preferred: typeof levelFiltered = [];
-      const others: typeof levelFiltered = [];
-      for (const item of levelFiltered) {
-        if (item.course.level === preferredLevel) {
-          preferred.push(item);
-        } else {
-          others.push(item);
-        }
+    const preferred: typeof levelFiltered = [];
+    const others: typeof levelFiltered = [];
+    const completed: typeof levelFiltered = [];
+    for (const item of levelFiltered) {
+      if (expandedCompletedSet.has(item.course.courseCode)) {
+        completed.push(item);
+      } else if (
+        preferredLevel !== null &&
+        item.course.level === preferredLevel
+      ) {
+        preferred.push(item);
+      } else {
+        others.push(item);
       }
-      return {
-        filteredCourses: [...preferred, ...others],
-        effectiveLevelFilter: resolvedLevel,
-      };
     }
-
     return {
-      filteredCourses: levelFiltered,
-      effectiveLevelFilter: resolvedLevel,
+      filteredCourses: [...preferred, ...others, ...completed],
+      effectiveLevelFilters: resolvedLevels,
     };
   }, [
     catalog.courses,
@@ -831,10 +960,9 @@ export function CourseLookupPanel({
     courseSearchIndex,
     prereqByCourse,
     fitComboByCourse,
-    activeElectiveMatch,
-    subjectFilter,
-    levelFilter,
-    hasUserChangedLevel,
+    expandedCompletedSet,
+    selectedSubjects,
+    selectedLevels,
     preferredLevel,
     filterFits,
     filterPrereq,
@@ -1395,14 +1523,68 @@ export function CourseLookupPanel({
   );
 
   const plannedOfficial = plannedCourses.filter((c) => c.mode === "planned");
-  const exploringOnly = plannedCourses.filter((c) => c.mode === "exploring");
+  const exploringOnly = [
+    ...plannedCourses.filter(
+      (c) => c.mode === "exploring" && !expandedCompletedSet.has(c.courseCode),
+    ),
+    ...plannedCourses.filter(
+      (c) => c.mode === "exploring" && expandedCompletedSet.has(c.courseCode),
+    ),
+  ];
   const allCoursesHidden =
     plannedCourses.length > 0 && plannedCourses.every((c) => c.hidden);
 
+  const toggleSubjectFilter = (value: string) => {
+    setElectiveId("all");
+    setSelectedSubjects((prev) => {
+      const next = new Set(prev);
+      if (next.has(value)) {
+        next.delete(value);
+      } else {
+        next.add(value);
+      }
+      if (
+        catalog.subjects.length > 0 &&
+        next.size === catalog.subjects.length
+      ) {
+        next.clear();
+      }
+      return next;
+    });
+    setVisibleLimit(30);
+  };
+
+  const selectAllSubjects = () => {
+    setElectiveId("all");
+    setSelectedSubjects(new Set());
+    setVisibleLimit(30);
+  };
+
+  const toggleLevelFilter = (value: string) => {
+    setElectiveId("all");
+    const next = new Set(effectiveLevelFilters);
+    if (next.has(value)) {
+      next.delete(value);
+    } else {
+      next.add(value);
+    }
+    if (next.size === LEVEL_OPTIONS.length) {
+      next.clear();
+    }
+    setSelectedLevels(next);
+    setVisibleLimit(30);
+  };
+
+  const selectAllLevels = () => {
+    setElectiveId("all");
+    setSelectedLevels(new Set());
+    setVisibleLimit(30);
+  };
+
   const activeFilterCount = [
     electiveId !== "all",
-    subjectFilter !== "all",
-    levelFilter !== "all",
+    selectedSubjects.size > 0,
+    effectiveLevelFilters.size > 0,
     filterFits,
     filterPrereq,
     filterOnline,
@@ -1606,61 +1788,65 @@ export function CourseLookupPanel({
               className="w-full rounded-lg border border-line bg-surface-subtle px-3 py-1.5 text-xs text-ink transition-colors placeholder:text-ink-muted focus:border-accent focus:bg-surface focus:ring-2 focus:ring-focus focus:outline-none"
             />
 
-            {/* Elective Category Dropdown */}
+            {/* Elective Category, Subject & Level Dropdowns */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2">
-              <select
-                value={electiveId}
-                onChange={(e) => {
-                  setElectiveId(e.target.value);
-                  setVisibleLimit(30);
+              <FilterDropdown
+                ariaLabel="Filter by elective category"
+                allLabel="All Electives / Categories"
+                options={electiveDropdownOptions}
+                selectedValues={selectedElectiveSet}
+                onToggle={selectElectivePreset}
+                onSelectAll={() => selectElectivePreset("all")}
+                multiple={false}
+                align="left"
+                menuMinWidthClass="min-w-[240px]"
+                formatSummary={(sel) => {
+                  if (sel.size === 0) return "All Electives / Categories";
+                  const id = [...sel][0];
+                  return (
+                    allElectiveOptions.find((o) => o.id === id)?.label ??
+                    "All Electives / Categories"
+                  );
                 }}
-                aria-label="Filter by elective category"
-                className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none"
-              >
-                <option value="all">All Electives / Categories</option>
-                {allElectiveOptions.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
+              />
 
               <div className="grid grid-cols-2 gap-1.5">
-                <select
-                  value={subjectFilter}
-                  onChange={(e) => {
-                    setSubjectFilter(e.target.value);
-                    setVisibleLimit(30);
+                <FilterDropdown
+                  ariaLabel="Filter by subject"
+                  allLabel="All Subjects"
+                  options={subjectOptions}
+                  selectedValues={selectedSubjects}
+                  onToggle={toggleSubjectFilter}
+                  onSelectAll={selectAllSubjects}
+                  sortSelectedToTop
+                  searchable
+                  searchPlaceholder="Search subjects..."
+                  align="left"
+                  formatSummary={(sel) => {
+                    if (sel.size === 0) return "All Subjects";
+                    if (sel.size <= 2) return [...sel].join(", ");
+                    return `${sel.size} Subjects`;
                   }}
-                  aria-label="Filter by subject"
-                  className="w-full rounded-lg border border-line bg-surface px-2 py-1.5 text-xs text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none"
-                >
-                  <option value="all">All Subjects</option>
-                  {catalog.subjects.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
+                />
 
-                <select
-                  value={effectiveLevelFilter}
-                  onChange={(e) => {
-                    setHasUserChangedLevel(true);
-                    setLevelFilter(e.target.value);
-                    setVisibleLimit(30);
+                <FilterDropdown
+                  ariaLabel="Filter by course level"
+                  allLabel="All Levels"
+                  options={LEVEL_OPTIONS}
+                  selectedValues={effectiveLevelFilters}
+                  onToggle={toggleLevelFilter}
+                  onSelectAll={selectAllLevels}
+                  align="right"
+                  formatSummary={(sel) => {
+                    if (sel.size === 0) return "All Levels";
+                    if (sel.size === 1) {
+                      const val = [...sel][0];
+                      return val === "5000+" ? "5000+ Grad" : `${val}-level`;
+                    }
+                    if (sel.size === 2) return [...sel].join(", ");
+                    return `${sel.size} Levels`;
                   }}
-                  aria-label="Filter by course level"
-                  className="w-full rounded-lg border border-line bg-surface px-2 py-1.5 text-xs text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none"
-                >
-                  <option value="all">All Levels</option>
-                  <option value="1000">1000-level</option>
-                  <option value="2000">2000-level</option>
-                  <option value="3000">3000-level</option>
-                  <option value="4000">4000-level</option>
-                  <option value="3000+">3000+ Upper</option>
-                  <option value="5000+">5000+ Grad</option>
-                </select>
+                />
               </div>
             </div>
 
@@ -1756,9 +1942,8 @@ export function CourseLookupPanel({
                     onClick={() => {
                       setQuery("");
                       setElectiveId("all");
-                      setSubjectFilter("all");
-                      setHasUserChangedLevel(true);
-                      setLevelFilter("all");
+                      setSelectedSubjects(new Set());
+                      setSelectedLevels(new Set());
                       setFilterFits(false);
                       setFilterPrereq(false);
                       setFilterOnline(false);
@@ -1923,6 +2108,9 @@ export function CourseLookupPanel({
                   .slice(0, visibleLimit)
                   .map(({ course, prereqStatus, missingPrereqs, fitCombo }) => {
                     const entry = plannedByCode.get(course.courseCode);
+                    const isCompleted = expandedCompletedSet.has(
+                      course.courseCode,
+                    );
                     const isExpanded = expandedCourses.has(course.courseCode);
                     const isDescExpanded = expandedDescriptions.has(
                       course.courseCode,
@@ -1944,7 +2132,9 @@ export function CourseLookupPanel({
                             ? "border-sky-300/90 bg-sky-50/40 dark:border-sky-800/80 dark:bg-sky-950/25"
                             : entry?.mode === "exploring"
                               ? "border-dashed border-amber-300 bg-amber-50/35 dark:border-amber-700/80 dark:bg-amber-950/20"
-                              : "border-slate-200/85 bg-white/95 hover:border-sky-300/70 dark:border-slate-800 dark:bg-slate-950/55 dark:hover:border-sky-800/70"
+                              : isCompleted
+                                ? "border-slate-200/75 bg-slate-100/70 opacity-60 hover:opacity-85 dark:border-slate-800/80 dark:bg-slate-900/50"
+                                : "border-slate-200/85 bg-white/95 hover:border-sky-300/70 dark:border-slate-800 dark:bg-slate-950/55 dark:hover:border-sky-800/70"
                         }`}
                       >
                         {/* Top Header */}
@@ -1958,9 +2148,20 @@ export function CourseLookupPanel({
                             className="min-w-0 flex-1 cursor-pointer text-left"
                           >
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-code text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              <span
+                                className={`font-code text-sm font-semibold ${
+                                  isCompleted
+                                    ? "text-slate-500 dark:text-slate-400"
+                                    : "text-slate-900 dark:text-slate-100"
+                                }`}
+                              >
                                 {course.courseCode}
                               </span>
+                              {isCompleted && (
+                                <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                  Done
+                                </span>
+                              )}
                               <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
                                 {course.creditHours} cr
                               </span>
@@ -2027,7 +2228,8 @@ export function CourseLookupPanel({
                             : "";
                           if (
                             !sanitizedPrereqText &&
-                            course.prerequisiteCodes.length === 0
+                            course.prerequisiteCodes.length === 0 &&
+                            course.level < 5000
                           ) {
                             return null;
                           }
@@ -2234,17 +2436,15 @@ export function CourseLookupPanel({
                 />
               </div>
               <div className="grid grid-cols-3 gap-2">
-                <select
+                <SelectDropdown
                   value={cxDay}
-                  onChange={(e) => setCxDay(e.target.value as DayOfWeek)}
-                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                >
-                  {DAYS_OF_WEEK.map((d) => (
-                    <option key={d.key} value={d.key}>
-                      {d.shortLabel}
-                    </option>
-                  ))}
-                </select>
+                  onChange={(val) => setCxDay(val as DayOfWeek)}
+                  ariaLabel="Custom block day"
+                  options={DAYS_OF_WEEK.map((d) => ({
+                    value: d.key,
+                    label: d.shortLabel,
+                  }))}
+                />
                 <input
                   type="time"
                   required
@@ -2268,17 +2468,19 @@ export function CourseLookupPanel({
                   onChange={(e) => setCxRoom(e.target.value)}
                   className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
-                <select
+                <SelectDropdown
                   value={cxWeek}
-                  onChange={(e) =>
-                    setCxWeek(e.target.value as "both" | "week1" | "week2")
+                  onChange={(val) =>
+                    setCxWeek(val as "both" | "week1" | "week2")
                   }
-                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-slate-900 focus:border-sky-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                >
-                  <option value="both">Both Weeks</option>
-                  <option value="week1">Week 1 Only</option>
-                  <option value="week2">Week 2 Only</option>
-                </select>
+                  ariaLabel="Custom block week"
+                  align="right"
+                  options={[
+                    { value: "both", label: "Both Weeks" },
+                    { value: "week1", label: "Week 1 Only" },
+                    { value: "week2", label: "Week 2 Only" },
+                  ]}
+                />
               </div>
               <div className="flex items-center justify-between pt-1">
                 <div className="flex items-center gap-1">
@@ -2535,6 +2737,9 @@ export function CourseLookupPanel({
                     </h3>
                     {exploringOnly.map((entry) => {
                       const course = courseMap.get(entry.courseCode);
+                      const isCompleted = expandedCompletedSet.has(
+                        entry.courseCode,
+                      );
                       const isExpanded = expandedCourses.has(entry.courseCode);
                       const selectedRmp = getCourseCardRmp(
                         course,
@@ -2544,16 +2749,29 @@ export function CourseLookupPanel({
                       return (
                         <div
                           key={entry.courseCode}
-                          className={`rounded-xl border border-dashed border-amber-300 bg-amber-50/30 p-3 dark:border-amber-800/80 dark:bg-amber-950/20 ${
-                            entry.hidden ? "opacity-60" : ""
-                          }`}
+                          className={`rounded-xl border border-dashed p-3 ${
+                            isCompleted
+                              ? "border-slate-300/80 bg-slate-100/60 opacity-60 dark:border-slate-700/80 dark:bg-slate-900/40"
+                              : "border-amber-300 bg-amber-50/30 dark:border-amber-800/80 dark:bg-amber-950/20"
+                          } ${entry.hidden ? "opacity-60" : ""}`}
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0">
                               <div className="flex items-center gap-1.5">
-                                <span className="font-code text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                                <span
+                                  className={`font-code text-sm font-semibold ${
+                                    isCompleted
+                                      ? "text-slate-500 dark:text-slate-400"
+                                      : "text-zinc-900 dark:text-zinc-100"
+                                  }`}
+                                >
                                   {entry.courseCode}
                                 </span>
+                                {isCompleted && (
+                                  <span className="rounded bg-slate-200/80 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                    Done
+                                  </span>
+                                )}
                                 {showRmp && <RmpStarBadge rmp={selectedRmp} />}
                               </div>
                               <p className="truncate text-xs text-zinc-600 dark:text-zinc-400">

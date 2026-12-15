@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import { SelectDropdown } from "@/components/select-dropdown";
 import {
   createDefaultSchoolAccount,
   DEFAULT_ENABLED_GOOGLE_SERVICES,
@@ -416,18 +417,17 @@ export function GoogleShortcutsModal({
                   className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none sm:col-span-5"
                 />
                 {accounts.length > 1 && (
-                  <select
+                  <SelectDropdown
                     value={effectiveMeetAccountId}
-                    onChange={(e) => setMeetAccountId(e.target.value)}
-                    aria-label="Account for Meet link"
-                    className="rounded-lg border border-line bg-surface px-2 py-1.5 text-xs font-medium text-ink focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none sm:col-span-3"
-                  >
-                    {accounts.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.label} (#{a.authIndex})
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setMeetAccountId}
+                    ariaLabel="Account for Meet link"
+                    className="sm:col-span-3"
+                    buttonClassName="font-medium"
+                    options={accounts.map((a) => ({
+                      value: a.id,
+                      label: `${a.label} (#${a.authIndex})`,
+                    }))}
+                  />
                 )}
                 <button
                   type="button"

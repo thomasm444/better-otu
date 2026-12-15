@@ -27,6 +27,7 @@ import {
   type InstructorProfileState,
 } from "./instructor-profile-popover";
 import { useBackdropClose } from "@/hooks/use-backdrop-close";
+import { SelectDropdown } from "@/components/select-dropdown";
 import { matchesShortcutEvent, useShortcuts } from "@/lib/shortcuts";
 
 interface PositionedBlock {
@@ -2926,17 +2927,15 @@ export function WeekScheduleGrid({
                   <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
                     Day
                   </span>
-                  <select
+                  <SelectDropdown
                     value={editBlkDay}
-                    onChange={(e) => setEditBlkDay(e.target.value as DayOfWeek)}
-                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-slate-900 focus:border-sky-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
-                  >
-                    {DAYS_OF_WEEK.map((d) => (
-                      <option key={d.key} value={d.key}>
-                        {d.fullLabel}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => setEditBlkDay(val as DayOfWeek)}
+                    ariaLabel="Blocked slot day"
+                    options={DAYS_OF_WEEK.map((d) => ({
+                      value: d.key,
+                      label: d.fullLabel,
+                    }))}
+                  />
                 </label>
 
                 <label className="space-y-1">

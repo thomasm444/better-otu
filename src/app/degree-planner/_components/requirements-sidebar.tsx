@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
+import { SelectDropdown } from "@/components/select-dropdown";
 
 import {
   allocateBuckets,
@@ -335,38 +336,30 @@ export function RequirementsSidebar({
           </div>
         ) : (
           <div className="mt-2 flex flex-col gap-1.5">
-            <label className="text-[10.5px] font-medium text-slate-600 dark:text-slate-300">
+            <span className="text-[10.5px] font-medium text-slate-600 dark:text-slate-300">
               Choose year &amp; term:
-              <select
-                value={safeTermIndex}
-                onChange={(e) => setSelectedTermIndex(Number(e.target.value))}
-                className={`mt-1 w-full rounded-lg border bg-white px-2 py-1 text-xs font-medium text-slate-900 focus:ring-2 focus:outline-none dark:bg-slate-900 dark:text-slate-100 ${
-                  isMajor
-                    ? "border-sky-200/90 focus:border-sky-400 focus:ring-sky-400/20 dark:border-sky-800/80"
-                    : isSpec
-                      ? "border-teal-200/90 focus:border-teal-400 focus:ring-teal-400/20 dark:border-teal-800/80"
-                      : "border-violet-200/90 focus:border-violet-400 focus:ring-violet-400/20 dark:border-violet-800/80"
-                }`}
-              >
-                {terms.map((t, idx) => {
-                  const usedCount = t.slots.filter(Boolean).length;
-                  const isFull = usedCount >= MAX_SLOTS_PER_TERM;
-                  const calYear = termCalendarYear(startYear, t.year, t.season);
-                  const runs = offeredIn(code, t.season, offeringsMap, customs, {
-                    calendarYear: calYear,
-                    context: offeringContext,
-                  });
-                  return (
-                    <option key={`${t.year}-${t.season}-${idx}`} value={idx} disabled={isFull}>
-                      Year {t.year} · {t.season} {calYear} ({usedCount}/
-                      {MAX_SLOTS_PER_TERM}
-                      {isFull ? " full" : ""}
-                      {runs ? " · offered" : ""})
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
+            </span>
+            <SelectDropdown
+              ariaLabel="Choose year and term"
+              value={String(safeTermIndex)}
+              onChange={(val) => setSelectedTermIndex(Number(val))}
+              className="w-full"
+              buttonClassName="font-medium"
+              options={terms.map((t, idx) => {
+                const usedCount = t.slots.filter(Boolean).length;
+                const isFull = usedCount >= MAX_SLOTS_PER_TERM;
+                const calYear = termCalendarYear(startYear, t.year, t.season);
+                const runs = offeredIn(code, t.season, offeringsMap, customs, {
+                  calendarYear: calYear,
+                  context: offeringContext,
+                });
+                return {
+                  value: String(idx),
+                  disabled: isFull,
+                  label: `Year ${t.year} · ${t.season} ${calYear} (${usedCount}/${MAX_SLOTS_PER_TERM}${isFull ? " full" : ""}${runs ? " · offered" : ""})`,
+                };
+              })}
+            />
 
             <div className="flex items-center justify-end gap-1.5">
               <button

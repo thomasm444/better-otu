@@ -59,6 +59,123 @@ import {
 import { CourseLookupPanel } from "./course-lookup-panel";
 import { WeekScheduleGrid } from "./timetable-grid";
 
+/**
+ * Compact semester switcher dropdown: displays the active term with a switch
+ * icon and opens a menu listing only the other available semesters.
+ */
+function TermSwitchDropdown({
+  terms,
+  activeTerm,
+  loadingTerm,
+  onSelectTerm,
+}: {
+  terms: ScheduleTermInfo[];
+  activeTerm: string;
+  loadingTerm: boolean;
+  onSelectTerm: (code: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(e.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  const currentTerm = terms.find((t) => t.code === activeTerm) ?? terms[0];
+  const otherTerms = terms.filter((t) => t.code !== activeTerm);
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        disabled={loadingTerm}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="Switch semester"
+        onClick={() => setOpen((v) => !v)}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-line-strong hover:bg-surface-subtle focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        <svg
+          viewBox="0 0 16 16"
+          fill="none"
+          aria-hidden="true"
+          className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+          stroke="currentColor"
+          strokeWidth={1.6}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        >
+          <path d="M11.5 2.5 14 5l-2.5 2.5" />
+          <path d="M2 5h12" />
+          <path d="M4.5 13.5 2 11l2.5-2.5" />
+          <path d="M14 11H2" />
+        </svg>
+        <span>{currentTerm?.label ?? activeTerm}</span>
+      </button>
+
+      {open && !loadingTerm && (
+        <div
+          role="menu"
+          aria-label="Switch semester"
+          className="absolute top-full left-0 z-40 mt-1 min-w-[175px] rounded-xl border border-line bg-surface p-1.5 shadow-xl ring-1 ring-black/5 dark:ring-white/10"
+        >
+          <div className="px-2 py-1 text-[10px] font-medium tracking-wide text-ink-muted uppercase">
+            Switch to
+          </div>
+          <div className="space-y-0.5">
+            {otherTerms.map((t) => (
+              <button
+                key={t.code}
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpen(false);
+                  onSelectTerm(t.code);
+                }}
+                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
+              >
+                <span>{t.label}</span>
+                <svg
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                  className="h-3 w-3 shrink-0 text-ink-muted"
+                  stroke="currentColor"
+                  strokeWidth={1.6}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M3 8h10" />
+                  <path d="m9.5 4.5 3.5 3.5-3.5 3.5" />
+                </svg>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const BannerExportModal = dynamic(
   () =>
     import("./banner-export-modal").then((m) => m.BannerExportModal),
@@ -2017,20 +2134,13 @@ export function ScheduleContainer({
           {/* Control Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-line bg-surface px-3 py-2.5 shadow-[var(--shadow-sm)]">
             <div className="flex flex-wrap items-center gap-1.5">
-              {/* Semester Selector */}
-              <select
-                value={activeTerm}
-                disabled={loadingTerm}
-                onChange={(e) => void handleTermChange(e.target.value)}
-                aria-label="Select semester"
-                className="rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs font-medium text-ink transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-60"
-              >
-                {terms.map((t) => (
-                  <option key={t.code} value={t.code}>
-                    {t.label}
-                  </option>
-                ))}
-              </select>
+              {/* Semester Switcher Dropdown */}
+              <TermSwitchDropdown
+                terms={terms}
+                activeTerm={activeTerm}
+                loadingTerm={loadingTerm}
+                onSelectTerm={(code) => void handleTermChange(code)}
+              />
 
               {/* View Mode Switcher (Combined, Week 1, Week 2 only when biweekly classes exist) */}
               {hasBiweeklyClass && (

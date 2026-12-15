@@ -3,6 +3,7 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { SelectDropdown } from "@/components/select-dropdown";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAuth } from "@/components/auth-provider";
@@ -522,19 +523,19 @@ export function FeedbackForm() {
         >
           Area of the app
         </label>
-        <select
+        <SelectDropdown
           id="feedback-area"
+          ariaLabel="Area of the app"
           value={pageArea}
-          onChange={(e) => setPageArea(e.target.value)}
+          onChange={setPageArea}
           disabled={formDisabled}
-          className="mt-1.5 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
-        >
-          {PAGE_AREAS.map((area) => (
-            <option key={area} value={area}>
-              {area}
-            </option>
-          ))}
-        </select>
+          className="mt-1.5 w-full"
+          buttonClassName="px-3 py-2 text-sm"
+          options={PAGE_AREAS.map((area) => ({
+            value: area,
+            label: area,
+          }))}
+        />
       </div>
 
       {/* Summary / Title */}

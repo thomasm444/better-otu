@@ -4,6 +4,7 @@ import dynamic from "next/dynamic";
 import React, { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import { useSearchParams } from "next/navigation";
+import { SelectDropdown } from "@/components/select-dropdown";
 import type * as LeafletType from "leaflet";
 import {
   addDaysIso,
@@ -2197,22 +2198,23 @@ export function CampusMapView() {
               className="mt-1 flex flex-col items-end gap-1.5"
             >
               <div className="rounded-xl border border-line bg-surface/95 p-1 shadow-[var(--shadow-md)] backdrop-blur-md">
-                <select
-                  aria-label="Filter by floor"
+                <SelectDropdown
+                  ariaLabel="Filter by floor"
                   value={currentFloor}
-                  onChange={(e) => setCurrentFloor(e.target.value)}
-                  className="cursor-pointer rounded-lg bg-transparent px-1.5 py-1 text-xs font-medium text-ink outline-none"
-                >
-                  {VERTICAL_FLOOR_KEYS.map((fl) => (
-                    <option key={fl} value={fl} className="bg-surface text-ink">
-                      {fl === "ALL"
+                  onChange={setCurrentFloor}
+                  align="right"
+                  menuMinWidthClass="min-w-[130px]"
+                  buttonClassName="border-transparent bg-transparent px-1.5 py-1 font-medium"
+                  options={VERTICAL_FLOOR_KEYS.map((fl) => ({
+                    value: fl,
+                    label:
+                      fl === "ALL"
                         ? "All Floors"
                         : fl === "-10"
                           ? "Floor B"
-                          : `Floor ${FLOOR_LABELS[fl]}`}
-                    </option>
-                  ))}
-                </select>
+                          : `Floor ${FLOOR_LABELS[fl]}`,
+                  }))}
+                />
               </div>
 
               {!isAtDefaultView && (
