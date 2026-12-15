@@ -175,6 +175,9 @@ type RawCourseRow = {
   credit_hours: number | string | null;
   seats_available: number | null;
   maximum_enrollment: number | null;
+  wait_capacity: number | null;
+  wait_count: number | null;
+  wait_available: number | null;
   link_identifier: string | null;
   course_faculty: RawCourseFaculty[] | null;
   course_meetings: RawCourseMeeting[] | null;
@@ -403,6 +406,18 @@ function normalizeSection(
       row.maximum_enrollment !== null && row.maximum_enrollment !== undefined
         ? Number(row.maximum_enrollment)
         : null,
+    waitCapacity:
+      row.wait_capacity !== null && row.wait_capacity !== undefined
+        ? Number(row.wait_capacity)
+        : null,
+    waitCount:
+      row.wait_count !== null && row.wait_count !== undefined
+        ? Number(row.wait_count)
+        : null,
+    waitAvailable:
+      row.wait_available !== null && row.wait_available !== undefined
+        ? Number(row.wait_available)
+        : null,
     creditHours:
       row.credit_hours !== null && row.credit_hours !== undefined
         ? Number(row.credit_hours)
@@ -503,6 +518,9 @@ async function fetchTermSections(
         credit_hours,
         seats_available,
         maximum_enrollment,
+        wait_capacity,
+        wait_count,
+        wait_available,
         link_identifier,
         course_faculty ( display_name, primary_indicator, rmp_professors ( id, legacy_id, full_name, avg_rating, avg_difficulty, num_ratings, would_take_again_percent ) ),
         course_meetings ( building, room, begin_time, end_time, start_date, end_date, meeting_schedule_type, monday, tuesday, wednesday, thursday, friday, saturday, sunday )
@@ -763,7 +781,7 @@ export async function getTermScheduleCatalog(
   term: string = getDefaultScheduleTerm(),
   previewTerm?: string,
 ): Promise<TermScheduleCatalog> {
-  return getTermScheduleCatalogCached(term, previewTerm ?? "", 3);
+  return getTermScheduleCatalogCached(term, previewTerm ?? "", 4);
 }
 
 export type CalendarMeetingRow = {

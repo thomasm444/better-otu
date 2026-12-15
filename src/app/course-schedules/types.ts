@@ -122,6 +122,9 @@ export interface ScheduleSection {
   isAsync: boolean;
   seatsAvailable: number | null;
   maximumEnrollment: number | null;
+  waitCapacity?: number | null;
+  waitCount?: number | null;
+  waitAvailable?: number | null;
   openSection?: boolean;
   creditHours: number | null;
   instructor: string | null;

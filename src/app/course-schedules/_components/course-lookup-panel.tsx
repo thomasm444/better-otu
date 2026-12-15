@@ -1447,6 +1447,15 @@ export function CourseLookupPanel({
                       </strong>
                       /{sec.maximumEnrollment ?? "—"}
                     </span>
+                    {(sec.waitCount ?? 0) > 0 && (
+                      <span
+                        title="Waitlisted / Waitlist capacity"
+                        className="text-amber-700 dark:text-amber-400"
+                      >
+                        WL {sec.waitCount}
+                        {sec.waitCapacity != null ? `/${sec.waitCapacity}` : ""}
+                      </span>
+                    )}
                     {showRmp && (
                       <RmpStarBadge rmp={sec.rmp} interactive={false} />
                     )}
@@ -2291,8 +2300,12 @@ export function CourseLookupPanel({
                                 );
                                 let totalAvail = 0;
                                 let totalCap = 0;
+                                let totalWaitCount = 0;
+                                let totalWaitCap = 0;
                                 let hasAvail = false;
                                 let hasCap = false;
+                                let hasWaitCount = false;
+                                let hasWaitCap = false;
                                 for (const s of mainSecs) {
                                   if (
                                     typeof s.seatsAvailable === "number" &&
@@ -2308,6 +2321,20 @@ export function CourseLookupPanel({
                                     hasCap = true;
                                     totalCap += s.maximumEnrollment;
                                   }
+                                  if (
+                                    typeof s.waitCount === "number" &&
+                                    Number.isFinite(s.waitCount)
+                                  ) {
+                                    hasWaitCount = true;
+                                    totalWaitCount += Math.max(0, s.waitCount);
+                                  }
+                                  if (
+                                    typeof s.waitCapacity === "number" &&
+                                    Number.isFinite(s.waitCapacity)
+                                  ) {
+                                    hasWaitCap = true;
+                                    totalWaitCap += Math.max(0, s.waitCapacity);
+                                  }
                                 }
                                 if (!hasAvail) return null;
                                 const numTone =
@@ -2316,16 +2343,42 @@ export function CourseLookupPanel({
                                     : totalAvail < 10
                                       ? "text-amber-600 dark:text-amber-400"
                                       : "text-emerald-600 dark:text-emerald-400";
+                                const showWaitlist =
+                                  hasWaitCount && totalWaitCount > 0;
+                                const waitTone =
+                                  hasWaitCap &&
+                                  totalWaitCap > 0 &&
+                                  totalWaitCount >= totalWaitCap
+                                    ? "text-rose-600 dark:text-rose-400"
+                                    : "text-amber-600 dark:text-amber-400";
                                 return (
-                                  <span
-                                    title={`${totalAvail}${hasCap ? ` of ${totalCap}` : ""} seats available across ${mainSecs.length} ${mainComp} section${mainSecs.length === 1 ? "" : "s"}`}
-                                    className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-400"
-                                  >
-                                    <span className={`font-semibold ${numTone}`}>
-                                      {totalAvail}
+                                  <>
+                                    <span
+                                      title={`${totalAvail}${hasCap ? ` of ${totalCap}` : ""} seats available across ${mainSecs.length} ${mainComp} section${mainSecs.length === 1 ? "" : "s"}${showWaitlist ? ` · ${totalWaitCount}${hasWaitCap ? `/${totalWaitCap}` : ""} on waitlist` : ""}`}
+                                      className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-400"
+                                    >
+                                      <span
+                                        className={`font-semibold ${numTone}`}
+                                      >
+                                        {totalAvail}
+                                      </span>
+                                      {hasCap ? `/${totalCap}` : ""}
                                     </span>
-                                    {hasCap ? `/${totalCap}` : ""}
-                                  </span>
+                                    {showWaitlist && (
+                                      <span
+                                        title={`${totalWaitCount}${hasWaitCap ? ` of ${totalWaitCap}` : ""} on waitlist across ${mainSecs.length} ${mainComp} section${mainSecs.length === 1 ? "" : "s"}`}
+                                        className="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-400"
+                                      >
+                                        WL{" "}
+                                        <span
+                                          className={`font-semibold ${waitTone}`}
+                                        >
+                                          {totalWaitCount}
+                                        </span>
+                                        {hasWaitCap ? `/${totalWaitCap}` : ""}
+                                      </span>
+                                    )}
+                                  </>
                                 );
                               })()}
                             </div>

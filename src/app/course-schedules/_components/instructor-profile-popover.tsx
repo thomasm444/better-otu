@@ -541,18 +541,28 @@ export function InstructorProfilePopover({
                         {item.course.title}
                       </span>
                     </div>
-                    <span
-                      className={`shrink-0 font-mono text-[10.5px] font-medium tabular-nums ${
-                        isFull
-                          ? "text-amber-700 dark:text-amber-400"
-                          : "text-ink-secondary"
-                      }`}
-                    >
-                      {item.enrolled !== null && item.capacity !== null
-                        ? `${item.enrolled}/${item.capacity}`
-                        : item.capacity !== null
-                          ? `—/${item.capacity}`
-                          : "—"}
+                    <span className="shrink-0 font-mono text-[10.5px] font-medium tabular-nums">
+                      {(item.section.waitCount ?? 0) > 0 && (
+                        <span className="mr-1.5 text-[10px] text-amber-600 dark:text-amber-400">
+                          WL {item.section.waitCount}
+                          {item.section.waitCapacity != null
+                            ? `/${item.section.waitCapacity}`
+                            : ""}
+                        </span>
+                      )}
+                      <span
+                        className={
+                          isFull
+                            ? "text-amber-700 dark:text-amber-400"
+                            : "text-ink-secondary"
+                        }
+                      >
+                        {item.enrolled !== null && item.capacity !== null
+                          ? `${item.enrolled}/${item.capacity}`
+                          : item.capacity !== null
+                            ? `—/${item.capacity}`
+                            : "—"}
+                      </span>
                     </span>
                   </button>
                 );
@@ -640,6 +650,15 @@ export function InstructorProfilePopover({
                     : selectedSection.capacity !== null
                       ? `— / ${selectedSection.capacity}`
                       : "—"}
+                  {(selectedSection.section.waitCount ?? 0) > 0 && (
+                    <span className="ml-2 text-amber-600 dark:text-amber-400">
+                      (WL {selectedSection.section.waitCount}
+                      {selectedSection.section.waitCapacity != null
+                        ? `/${selectedSection.section.waitCapacity}`
+                        : ""}
+                      )
+                    </span>
+                  )}
                 </span>
               </div>
               <div className="flex justify-between gap-4">

@@ -3507,6 +3507,9 @@ export function WeekScheduleGrid({
                         {opt.section.seatsAvailable !== null
                           ? ` · ${opt.section.seatsAvailable} seats`
                           : ""}
+                        {(opt.section.waitCount ?? 0) > 0
+                          ? ` · WL ${opt.section.waitCount}${opt.section.waitCapacity != null ? `/${opt.section.waitCapacity}` : ""}`
+                          : ""}
                       </div>
                     </div>
                     <span
