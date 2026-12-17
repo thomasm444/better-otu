@@ -5,6 +5,7 @@ import { Geist, Geist_Mono, Outfit } from "next/font/google";
 import "./globals.css";
 import { AuthProvider } from "@/components/auth-provider";
 import { CookieBanner } from "@/components/cookie-banner";
+import { HelpTutorialButton } from "@/components/help-tutorial-button";
 import {
   FeedbackFooterTrigger,
   FeedbackProvider,
@@ -128,6 +129,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
               {children}
             </div>
             <CookieBanner />
+            <HelpTutorialButton />
             <footer className="fixed inset-x-0 bottom-0 z-30 flex h-[var(--site-footer-height,2.5rem)] items-center justify-between gap-3 border-t border-line-subtle bg-surface px-3 py-1 text-[10.5px] leading-tight text-ink-muted sm:justify-center sm:gap-4 sm:px-4 sm:text-[11px]">
               <span className="truncate">
                 Unofficial student project &mdash; not affiliated with Ontario Tech
