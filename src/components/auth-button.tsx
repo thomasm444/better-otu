@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAuth } from "@/components/auth-provider";
+import { useFeedback } from "@/components/feedback-provider";
 import { isAdminEmail } from "@/lib/admin-auth";
 import { signInWithOntarioTechGoogle, signOut } from "@/lib/auth";
 import { invalidateDegreePlansCache } from "@/lib/degree-plan-storage";
@@ -56,6 +57,7 @@ export function AuthButton({
     getServerSnapshot,
   );
   const { user, authReady, lastEvent } = useAuth();
+  const { isOpen: feedbackPopupOpen, openFeedback } = useFeedback();
   const prevLastEventRef = useRef(lastEvent);
   const loading = !isHydrated || !authReady;
   const [submitting, setSubmitting] = useState(false);
@@ -159,17 +161,18 @@ export function AuthButton({
               >
                 Settings
               </button>
-              <Link
-                href="/feedback"
-                aria-current={isFeedbackActive ? "page" : undefined}
+              <button
+                type="button"
+                onClick={openFeedback}
+                aria-expanded={feedbackPopupOpen}
                 className={`inline-flex h-7 cursor-pointer items-center whitespace-nowrap rounded-md border px-2 text-xs font-medium leading-none transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none ${
-                  isFeedbackActive
+                  feedbackPopupOpen || isFeedbackActive
                     ? "border-accent-line bg-accent-soft text-accent-ink"
                     : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
                 }`}
               >
                 Feedback
-              </Link>
+              </button>
               {isAdminEmail(user.email) && (
                 <Link
                   href="/admin"

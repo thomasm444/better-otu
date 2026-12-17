@@ -2,11 +2,11 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { SelectDropdown } from "@/components/select-dropdown";
+import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useAuth } from "@/components/auth-provider";
+import { SelectDropdown } from "@/components/select-dropdown";
 import {
   ALLOWED_ATTACHMENT_MIME_TYPES,
   FEEDBACK_ATTACHMENTS_BUCKET,
@@ -34,6 +34,18 @@ const PAGE_AREAS = [
   "Other",
 ] as const;
 
+function inferPageAreaFromPath(pathname: string | null): string {
+  if (!pathname) return "General";
+  if (pathname === "/") return "Home";
+  if (pathname.startsWith("/course-schedules")) return "Course Scheduler";
+  if (pathname.startsWith("/campus-map")) return "Campus Map";
+  if (pathname.startsWith("/degree-planner")) return "Degree Planner";
+  if (pathname.startsWith("/profile") || pathname.startsWith("/onboarding")) {
+    return "Settings / Account";
+  }
+  return "General";
+}
+
 interface AttachmentDraft {
   id: string;
   file: File;
@@ -54,8 +66,27 @@ interface FeedbackUsageState {
   remaining: number;
 }
 
-export function FeedbackForm() {
+export interface FeedbackFormProps {
+  mode?: "page" | "modal";
+  onClose?: () => void;
+  onRequestCapture?: (onCaptured: (file: File) => void) => void;
+  onEditAttachment?: (file: File, onEdited: (nextFile: File) => void) => void;
+  captureError?: string | null;
+  onClearCaptureError?: () => void;
+  onStepChange?: (step: 1 | 2 | 3) => void;
+}
+
+export function FeedbackForm({
+  mode = "page",
+  onClose,
+  onRequestCapture,
+  onEditAttachment,
+  captureError = null,
+  onClearCaptureError,
+  onStepChange,
+}: FeedbackFormProps = {}) {
   const router = useRouter();
+  const pathname = usePathname();
   const isHydrated = useSyncExternalStore(
     emptySubscribe,
     getClientSnapshot,
@@ -64,8 +95,13 @@ export function FeedbackForm() {
   const { user, authReady } = useAuth();
   const authLoading = !isHydrated || !authReady;
   const isSignedIn = isHydrated && authReady && Boolean(user);
+
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [submitted, setSubmitted] = useState(false);
   const [type, setType] = useState<FeedbackType>("feature");
-  const [pageArea, setPageArea] = useState<string>("General");
+  const [pageArea, setPageArea] = useState<string>(() =>
+    inferPageAreaFromPath(pathname),
+  );
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [attachments, setAttachments] = useState<AttachmentDraft[]>([]);
@@ -86,6 +122,10 @@ export function FeedbackForm() {
   const effectiveUsed = usage?.used ?? 0;
   const limitReached = usage !== null && usage.remaining <= 0;
   const formDisabled = submitting || limitReached;
+
+  useEffect(() => {
+    onStepChange?.(step);
+  }, [step, onStepChange]);
 
   useEffect(() => {
     attachmentsRef.current = attachments;
@@ -180,6 +220,7 @@ export function FeedbackForm() {
       setAttachments((prev) => [...prev, ...accepted]);
     }
     setErrorMessage(rejectionMessage);
+    onClearCaptureError?.();
   }
 
   function removeAttachment(id: string) {
@@ -191,7 +232,7 @@ export function FeedbackForm() {
   }
 
   function handlePaste(e: React.ClipboardEvent<HTMLFormElement>) {
-    if (formDisabled) return;
+    if (formDisabled || step !== 2) return;
     const pastedImages = Array.from(e.clipboardData.files).filter((file) =>
       file.type.startsWith("image/"),
     );
@@ -281,6 +322,23 @@ export function FeedbackForm() {
     return results;
   }
 
+  function handleNextFromStep2() {
+    setErrorMessage(null);
+    if (!title.trim()) {
+      setErrorMessage(
+        type === "bug"
+          ? "Please enter a short summary of the bug."
+          : "Please enter a feature title.",
+      );
+      return;
+    }
+    if (!description.trim()) {
+      setErrorMessage("Please describe your feedback before continuing.");
+      return;
+    }
+    setStep(3);
+  }
+
   async function handleSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!isSignedIn || limitReached) return;
@@ -288,12 +346,9 @@ export function FeedbackForm() {
 
     const trimmedTitle = title.trim();
     const trimmedDescription = description.trim();
-    if (!trimmedTitle) {
-      setErrorMessage("Please enter a short summary.");
-      return;
-    }
-    if (!trimmedDescription) {
-      setErrorMessage("Please enter some details before submitting.");
+    if (!trimmedTitle || !trimmedDescription) {
+      setStep(2);
+      setErrorMessage("Please fill in the title and description.");
       return;
     }
 
@@ -329,8 +384,6 @@ export function FeedbackForm() {
       const payload = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
-        anonymous?: boolean;
-        attachmentCount?: number;
         used?: number;
         limit?: number;
         remaining?: number;
@@ -356,7 +409,12 @@ export function FeedbackForm() {
       setAttachments([]);
       setTitle("");
       setDescription("");
-      router.push("/feedback/thank-you");
+
+      if (mode === "modal") {
+        setSubmitted(true);
+      } else {
+        router.push("/feedback/thank-you");
+      }
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : "Failed to submit feedback.",
@@ -367,6 +425,7 @@ export function FeedbackForm() {
   }
 
   const canAttachMore = attachments.length < MAX_FEEDBACK_ATTACHMENTS;
+  const activeError = errorMessage || captureError;
 
   if (authLoading) {
     return (
@@ -383,396 +442,538 @@ export function FeedbackForm() {
 
   if (!isSignedIn) {
     return (
-      <div
-        role="status"
-        className="rounded-xl border border-line bg-surface-subtle/60 p-5"
-      >
-        <h2 className="text-sm font-semibold text-ink">
-          Sign in required to give feedback
-        </h2>
-        <p className="mt-1.5 text-xs leading-relaxed text-ink-secondary">
-          You have to sign in with your{" "}
-          <code className="rounded bg-surface px-1 py-0.5 font-mono text-ink">
-            @ontariotechu.net
-          </code>{" "}
-          account to submit a bug report or feature suggestion. Submissions can
-          still be sent anonymously once you&apos;re signed in.
+      <div className="rounded-xl border border-line bg-surface-subtle/50 p-5 text-center sm:p-6">
+        <p className="text-sm font-semibold text-ink">
+          Sign in with your @ontariotechu.net account
+        </p>
+        <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-ink-muted">
+          Feedback submissions require an Ontario Tech student or staff sign-in
+          to prevent spam. You can still submit anonymously once signed in.
         </p>
         <Link
-          href="/login?next=/feedback"
-          className="mt-4 inline-flex items-center rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none"
+          href={`/login?next=${encodeURIComponent(pathname || "/feedback")}`}
+          onClick={onClose}
+          className="mt-4 inline-flex items-center justify-center rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover"
         >
-          Sign in to give feedback
+          Sign in to send feedback
         </Link>
       </div>
     );
   }
 
-  return (
-    <form onSubmit={handleSubmit} onPaste={handlePaste} className="space-y-6">
-      {/* Open Feedback Submission Cap Banner */}
-      <div
-        role={limitReached ? "status" : undefined}
-        className={`rounded-xl border px-4 py-3 ${
-          limitReached
-            ? "border-warning-line bg-warning-soft"
-            : "border-line bg-surface-subtle/50"
-        }`}
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span
-            className={`text-xs font-semibold ${
-              limitReached ? "text-warning" : "text-ink"
-            }`}
-          >
-            {limitReached
-              ? `Submission limit reached (${effectiveUsed}/${effectiveLimit})`
-              : "Feedback submission limit"}
-          </span>
-          <span
-            className={`font-mono text-xs font-medium tabular-nums ${
-              limitReached ? "text-warning" : "text-ink-secondary"
-            }`}
-          >
-            {usageLoading
-              ? `— / ${effectiveLimit} open`
-              : usage
-                ? `${usage.used} / ${usage.limit} open`
-                : `Max ${effectiveLimit} open`}
-          </span>
+  if (submitted) {
+    return (
+      <div className="space-y-4 py-3 text-center">
+        <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-emerald-500/15 text-lg font-bold text-emerald-600 dark:text-emerald-400">
+          ✓
         </div>
-
-        <div
-          aria-hidden="true"
-          className="mt-2 grid grid-cols-5 gap-1.5"
-        >
-          {Array.from({ length: effectiveLimit }).map((_, idx) => (
-            <span
-              key={idx}
-              className={`h-1.5 rounded-full transition-colors ${
-                usage && idx < usage.used
-                  ? limitReached
-                    ? "bg-warning"
-                    : "bg-accent"
-                  : "bg-line"
-              }`}
-            />
-          ))}
+        <div>
+          <h3 className="text-sm font-semibold text-ink">
+            Thanks for your feedback!
+          </h3>
+          <p className="mt-1 text-xs text-ink-muted">
+            Your {type === "bug" ? "bug report" : "feature suggestion"} has been
+            received.
+          </p>
         </div>
-
-        <p
-          className={`mt-2 text-xs leading-relaxed ${
-            limitReached ? "text-warning" : "text-ink-muted"
-          }`}
-        >
-          {limitReached
-            ? `You have ${effectiveUsed} unresolved feedback submissions across bug reports and feature suggestions. Wait until an existing submission is resolved before submitting another.`
-            : `Each user can have up to ${effectiveLimit} open submissions at a time (bugs and feature ideas combined). Slots free up once existing submissions are resolved.`}
-        </p>
-      </div>
-
-      {/* Feedback Type Selector — Feature Suggestion first & default */}
-      <fieldset disabled={formDisabled}>
-        <legend className="text-xs font-semibold text-ink">
-          What kind of feedback is this?
-        </legend>
-        <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+        <div className="flex items-center justify-center gap-2 pt-1">
           <button
             type="button"
-            onClick={() => setType("feature")}
-            aria-pressed={type === "feature"}
-            disabled={formDisabled}
-            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
-              type === "feature"
-                ? "border-accent-line bg-accent-soft text-ink ring-1 ring-inset ring-accent-line"
-                : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
-            }`}
-          >
-            <span className="text-sm font-semibold text-ink">
-              Feature Suggestion
-            </span>
-            <span className="mt-0.5 text-xs text-ink-muted">
-              An idea for a new tool, improvement, or quality-of-life change.
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setType("bug")}
-            aria-pressed={type === "bug"}
-            disabled={formDisabled}
-            className={`flex cursor-pointer flex-col items-start rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
-              type === "bug"
-                ? "border-accent-line bg-accent-soft text-ink ring-1 ring-inset ring-accent-line"
-                : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
-            }`}
-          >
-            <span className="text-sm font-semibold text-ink">Bug Report</span>
-            <span className="mt-0.5 text-xs text-ink-muted">
-              Something is broken, misaligned, or behaving unexpectedly.
-            </span>
-          </button>
-        </div>
-      </fieldset>
-
-      {/* Area / Page */}
-      <div>
-        <label
-          htmlFor="feedback-area"
-          className="block text-xs font-semibold text-ink"
-        >
-          Area of the app
-        </label>
-        <SelectDropdown
-          id="feedback-area"
-          ariaLabel="Area of the app"
-          value={pageArea}
-          onChange={setPageArea}
-          disabled={formDisabled}
-          className="mt-1.5 w-full"
-          buttonClassName="px-3 py-2 text-sm"
-          options={PAGE_AREAS.map((area) => ({
-            value: area,
-            label: area,
-          }))}
-        />
-      </div>
-
-      {/* Summary / Title */}
-      <div>
-        <div className="flex items-center justify-between gap-2">
-          <label
-            htmlFor="feedback-title"
-            className="block text-xs font-semibold text-ink"
-          >
-            {type === "bug" ? "Short summary of the bug" : "Feature title"}
-          </label>
-          <span className="text-[11px] text-ink-muted tabular-nums">
-            {title.length}/200
-          </span>
-        </div>
-        <input
-          id="feedback-title"
-          type="text"
-          required
-          maxLength={200}
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          disabled={formDisabled}
-          placeholder={
-            type === "bug"
-              ? "e.g. Course details modal closes immediately on phone"
-              : "e.g. Export degree plan as PDF"
-          }
-          className="mt-1.5 w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
-        />
-      </div>
-
-      {/* Details */}
-      <div>
-        <div className="flex items-center justify-between gap-2">
-          <label
-            htmlFor="feedback-description"
-            className="block text-xs font-semibold text-ink"
-          >
-            {type === "bug" ? "What happened?" : "Describe your idea"}
-          </label>
-          <span className="text-[11px] text-ink-muted tabular-nums">
-            {description.length}/4000
-          </span>
-        </div>
-        <textarea
-          id="feedback-description"
-          required
-          rows={5}
-          maxLength={4000}
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          disabled={formDisabled}
-          placeholder={
-            type === "bug"
-              ? "Include what you were doing, what you expected to happen, and whether you're on phone or computer..."
-              : "Explain how this feature would help and how you'd expect it to work..."
-          }
-          className="mt-1.5 w-full resize-y rounded-lg border border-line bg-surface px-3 py-2 text-sm leading-relaxed text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
-        />
-      </div>
-
-      {/* Screenshot */}
-      <div>
-        <div className="flex items-center justify-between gap-2">
-          <label
-            htmlFor="feedback-screenshots"
-            className="block text-xs font-semibold text-ink"
-          >
-            Screenshot (optional)
-          </label>
-          <span className="text-[11px] text-ink-muted tabular-nums">
-            {attachments.length}/{MAX_FEEDBACK_ATTACHMENTS} · Up to 5 MB
-          </span>
-        </div>
-
-        <input
-          ref={fileInputRef}
-          id="feedback-screenshots"
-          type="file"
-          accept={ALLOWED_ATTACHMENT_MIME_TYPES.join(",")}
-          disabled={formDisabled || !canAttachMore}
-          onChange={(e) => {
-            if (e.target.files) {
-              addFiles(e.target.files);
-            }
-            e.target.value = "";
-          }}
-          className="sr-only"
-        />
-
-        {canAttachMore && (
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              if (!formDisabled) setIsDragging(true);
+            onClick={() => {
+              setSubmitted(false);
+              setStep(1);
             }}
-            onDragLeave={() => setIsDragging(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setIsDragging(false);
-              if (!formDisabled && e.dataTransfer.files.length > 0) {
-                addFiles(e.dataTransfer.files);
-              }
-            }}
-            className={`mt-1.5 rounded-xl border border-dashed transition-colors ${
-              isDragging
-                ? "border-accent bg-accent-soft"
-                : "border-line bg-surface-subtle/40 hover:border-line-strong hover:bg-surface-subtle/70"
-            }`}
+            className="rounded-lg border border-line bg-surface px-3.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-surface-subtle"
           >
+            Send Another
+          </button>
+          {onClose && (
             <button
               type="button"
-              disabled={formDisabled}
-              onClick={() => fileInputRef.current?.click()}
-              className="flex w-full cursor-pointer flex-col items-center justify-center gap-1 px-4 py-5 text-center focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={onClose}
+              className="rounded-lg bg-brand px-4 py-1.5 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover"
             >
-              <span className="text-xs font-medium text-ink">
-                Click to upload a screenshot, drag &amp; drop, or paste
-              </span>
-              <span className="text-[11px] text-ink-muted">
-                PNG, JPEG, WebP, or GIF · max 1 file, 5 MB
-              </span>
+              Done
             </button>
-          </div>
-        )}
+          )}
+        </div>
+      </div>
+    );
+  }
 
-        {attachments.length > 0 && (
-          <ul className="mt-3 max-w-xs space-y-2.5">
-            {attachments.map((item) => (
-              <li
-                key={item.id}
-                className="overflow-hidden rounded-xl border border-line bg-surface"
+  return (
+    <form onSubmit={handleSubmit} onPaste={handlePaste} className="space-y-4">
+      {/* Step Progress Header */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          {[1, 2, 3].map((s) => (
+            <div key={s} className="flex items-center gap-1.5">
+              <span
+                className={`flex h-5 w-5 items-center justify-center rounded-full font-mono text-[10.5px] font-semibold transition-colors ${
+                  step === s
+                    ? "bg-accent text-accent-fg"
+                    : step > s
+                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                      : "bg-surface-subtle text-ink-muted"
+                }`}
               >
-                <div className="relative aspect-video w-full bg-surface-subtle">
-                  <Image
-                    src={item.previewUrl}
-                    alt={item.file.name}
-                    fill
-                    unoptimized
-                    sizes="(max-width: 640px) 90vw, 320px"
-                    className="object-cover"
-                  />
-                  <button
-                    type="button"
-                    disabled={formDisabled}
-                    onClick={() => removeAttachment(item.id)}
-                    aria-label={`Remove ${item.file.name}`}
-                    className="absolute top-1.5 right-1.5 inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-full bg-[#0b1018]/75 text-xs font-semibold text-white transition-colors hover:bg-[#0b1018] focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:opacity-50"
-                  >
-                    &times;
-                  </button>
-                </div>
-                <div className="px-2.5 py-1.5">
-                  <p className="truncate text-[11px] font-medium text-ink">
-                    {item.file.name}
-                  </p>
-                  <p className="text-[10px] text-ink-muted tabular-nums">
-                    {formatFileSize(item.file.size)}
-                  </p>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
+                {step > s ? "✓" : s}
+              </span>
+              <span
+                className={`text-[11px] font-medium ${
+                  step === s ? "text-ink" : "text-ink-muted"
+                }`}
+              >
+                {s === 1 ? "Type" : s === 2 ? "Details" : "Submit"}
+              </span>
+              {s < 3 && <span className="text-line-strong">·</span>}
+            </div>
+          ))}
+        </div>
+        <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+          {usageLoading
+            ? `—/${effectiveLimit} open`
+            : `${effectiveUsed}/${effectiveLimit} open`}
+        </span>
       </div>
 
-      {/* Optional Email / Anonymous Toggle */}
-      <div className="rounded-xl border border-line bg-surface-subtle/50 p-4">
-        <label className="flex cursor-pointer items-start gap-2.5">
-          <input
-            type="checkbox"
-            checked={includeEmail}
-            onChange={(e) => handleToggleIncludeEmail(e.target.checked)}
-            disabled={formDisabled}
-            className="mt-0.5 h-4 w-4 rounded border-line text-accent focus:ring-2 focus:ring-focus"
-          />
-          <span className="min-w-0">
-            <span className="block text-xs font-semibold text-ink">
-              Include an email address (optional)
-            </span>
-            <span className="mt-0.5 block text-xs text-ink-muted">
-              {includeEmail
-                ? "We'll only use this if we need more context or want to let you know when it's resolved. All submissions count toward your 5-item limit."
-                : "Leave unchecked to submit anonymously — your email won't be recorded, though this still counts toward your 5-item limit."}
-            </span>
-          </span>
-        </label>
-
-        {includeEmail && (
-          <div className="mt-3">
-            <label htmlFor="feedback-email" className="sr-only">
-              Contact email
-            </label>
-            <input
-              id="feedback-email"
-              type="email"
-              required={includeEmail}
-              maxLength={320}
-              value={contactEmail}
-              onChange={(e) => setContactEmail(e.target.value)}
-              disabled={formDisabled}
-              placeholder="name@ontariotechu.net"
-              className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
-            />
-          </div>
-        )}
-      </div>
-
-      {/* Error Banner */}
-      {errorMessage && (
-        <div
-          role="alert"
-          className="rounded-xl border border-danger-line bg-danger-soft px-4 py-3 text-xs text-danger"
-        >
-          {errorMessage}
+      {/* Limit reached banner */}
+      {limitReached && (
+        <div className="rounded-xl border border-warning-line bg-warning-soft p-3 text-xs text-warning">
+          Submission limit reached ({effectiveUsed}/{effectiveLimit} unresolved).
+          Wait until an existing submission is resolved before sending another.
         </div>
       )}
 
-      {/* Actions */}
-      <div className="flex justify-end pt-1">
-        <button
-          type="submit"
-          disabled={formDisabled}
-          className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-brand px-5 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          {limitReached
-            ? `Limit reached (${effectiveUsed}/${effectiveLimit})`
-            : submitPhase === "uploading"
-              ? "Uploading screenshot..."
-              : submitPhase === "submitting"
-                ? "Submitting..."
-                : type === "bug"
-                  ? "Submit Bug Report"
-                  : "Submit Feature Suggestion"}
-        </button>
-      </div>
+      {/* STEP 1: Feature Suggestion vs Bug Report */}
+      {step === 1 && (
+        <div className="space-y-4">
+          <fieldset disabled={formDisabled}>
+            <legend className="text-xs font-semibold text-ink">
+              What kind of feedback is this?
+            </legend>
+            <div className="mt-2 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => setType("feature")}
+                aria-pressed={type === "feature"}
+                disabled={formDisabled}
+                className={`flex cursor-pointer flex-col items-start rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
+                  type === "feature"
+                    ? "border-accent-line bg-accent-soft text-ink ring-1 ring-inset ring-accent-line"
+                    : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
+                }`}
+              >
+                <span className="text-sm font-semibold text-ink">
+                  Feature Suggestion
+                </span>
+                <span className="mt-0.5 text-xs text-ink-muted">
+                  An idea for a new tool, improvement, or quality-of-life change.
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setType("bug")}
+                aria-pressed={type === "bug"}
+                disabled={formDisabled}
+                className={`flex cursor-pointer flex-col items-start rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60 ${
+                  type === "bug"
+                    ? "border-accent-line bg-accent-soft text-ink ring-1 ring-inset ring-accent-line"
+                    : "border-line bg-surface text-ink-secondary hover:bg-surface-subtle hover:text-ink"
+                }`}
+              >
+                <span className="text-sm font-semibold text-ink">
+                  Bug Report
+                </span>
+                <span className="mt-0.5 text-xs text-ink-muted">
+                  Something is broken, misaligned, or behaving unexpectedly.
+                </span>
+              </button>
+            </div>
+          </fieldset>
+
+          <div className="flex justify-end pt-1">
+            <button
+              type="button"
+              disabled={formDisabled}
+              onClick={() => {
+                setErrorMessage(null);
+                setStep(2);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Next →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* STEP 2: Area, Title, Description, Screenshot (upload or built-in capture) */}
+      {step === 2 && (
+        <div className="space-y-3.5">
+          <div>
+            <label
+              htmlFor="feedback-area"
+              className="block text-xs font-semibold text-ink"
+            >
+              Area of the app
+            </label>
+            <SelectDropdown
+              id="feedback-area"
+              ariaLabel="Area of the app"
+              value={pageArea}
+              onChange={setPageArea}
+              disabled={formDisabled}
+              className="mt-1.5 w-full"
+              buttonClassName="px-3 py-2 text-xs"
+              options={PAGE_AREAS.map((area) => ({
+                value: area,
+                label: area,
+              }))}
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="feedback-title"
+                className="block text-xs font-semibold text-ink"
+              >
+                {type === "bug" ? "Short summary of the bug" : "Feature title"}
+              </label>
+              <span className="text-[11px] text-ink-muted tabular-nums">
+                {title.length}/200
+              </span>
+            </div>
+            <input
+              id="feedback-title"
+              type="text"
+              required
+              maxLength={200}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              disabled={formDisabled}
+              placeholder={
+                type === "bug"
+                  ? "e.g. Course details modal closes immediately on phone"
+                  : "e.g. Export degree plan as PDF"
+              }
+              className="mt-1.5 w-full rounded-lg border border-line bg-surface px-3 py-2 text-xs text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
+            />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="feedback-description"
+                className="block text-xs font-semibold text-ink"
+              >
+                {type === "bug" ? "What happened?" : "Describe your idea"}
+              </label>
+              <span className="text-[11px] text-ink-muted tabular-nums">
+                {description.length}/4000
+              </span>
+            </div>
+            <textarea
+              id="feedback-description"
+              required
+              rows={4}
+              maxLength={4000}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              disabled={formDisabled}
+              placeholder={
+                type === "bug"
+                  ? "Include what you were doing and what you expected to happen..."
+                  : "Explain how this feature would help and how you'd expect it to work..."
+              }
+              className="mt-1.5 w-full resize-y rounded-lg border border-line bg-surface px-3 py-2 text-xs leading-relaxed text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
+            />
+          </div>
+
+          {/* Screenshot: Upload or Built-in Screen Capture */}
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-ink">
+                Screenshot (optional)
+              </span>
+              <span className="text-[11px] text-ink-muted tabular-nums">
+                {attachments.length}/{MAX_FEEDBACK_ATTACHMENTS} · Max 5 MB
+              </span>
+            </div>
+
+            <input
+              ref={fileInputRef}
+              id="feedback-screenshots"
+              type="file"
+              accept={ALLOWED_ATTACHMENT_MIME_TYPES.join(",")}
+              disabled={formDisabled || !canAttachMore}
+              onChange={(e) => {
+                if (e.target.files) {
+                  addFiles(e.target.files);
+                }
+                e.target.value = "";
+              }}
+              className="sr-only"
+            />
+
+            {canAttachMore && (
+              <div className="mt-1.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (!formDisabled) setIsDragging(true);
+                  }}
+                  onDragLeave={() => setIsDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setIsDragging(false);
+                    if (!formDisabled && e.dataTransfer.files.length > 0) {
+                      addFiles(e.dataTransfer.files);
+                    }
+                  }}
+                  className={`rounded-xl border border-dashed transition-colors ${
+                    isDragging
+                      ? "border-accent bg-accent-soft"
+                      : "border-line bg-surface-subtle/40 hover:border-line-strong hover:bg-surface-subtle/70"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    disabled={formDisabled}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex h-full w-full cursor-pointer flex-col items-center justify-center gap-0.5 px-3 py-3 text-center disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span className="text-xs font-medium text-ink">
+                      Upload or Paste Image
+                    </span>
+                    <span className="text-[10.5px] text-ink-muted">
+                      PNG, JPEG, WebP, GIF
+                    </span>
+                  </button>
+                </div>
+
+                {onRequestCapture && (
+                  <button
+                    type="button"
+                    disabled={formDisabled}
+                    onClick={() => {
+                      setErrorMessage(null);
+                      onClearCaptureError?.();
+                      onRequestCapture((file) => addFiles([file]));
+                    }}
+                    className="flex cursor-pointer flex-col items-center justify-center gap-0.5 rounded-xl border border-line bg-surface-subtle/40 px-3 py-3 text-center transition-colors hover:border-accent-line hover:bg-accent-soft/40 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <span className="text-xs font-medium text-accent-ink">
+                      Take Screenshot
+                    </span>
+                    <span className="text-[10.5px] text-ink-muted">
+                      Minimizes popup to capture page
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {attachments.length > 0 && (
+              <ul className="mt-2.5 space-y-2">
+                {attachments.map((item) => (
+                  <li
+                    key={item.id}
+                    className="flex items-center gap-3 overflow-hidden rounded-xl border border-line bg-surface p-2"
+                  >
+                    <div className="relative h-14 w-24 shrink-0 overflow-hidden rounded-lg bg-surface-subtle">
+                      <Image
+                        src={item.previewUrl}
+                        alt={item.file.name}
+                        fill
+                        unoptimized
+                        sizes="96px"
+                        className="object-cover"
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-medium text-ink">
+                        {item.file.name}
+                      </p>
+                      <p className="text-[10.5px] text-ink-muted tabular-nums">
+                        {formatFileSize(item.file.size)}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {onEditAttachment && (
+                        <button
+                          type="button"
+                          disabled={formDisabled}
+                          onClick={() =>
+                            onEditAttachment(item.file, (editedFile) => {
+                              removeAttachment(item.id);
+                              addFiles([editedFile]);
+                            })
+                          }
+                          className="rounded-lg border border-line px-2 py-1 text-[11px] font-medium text-accent-ink hover:bg-accent-soft/40"
+                        >
+                          Draw / Crop
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={formDisabled}
+                        onClick={() => removeAttachment(item.id)}
+                        aria-label={`Remove ${item.file.name}`}
+                        className="rounded-lg border border-line px-2 py-1 text-[11px] font-medium text-ink-muted hover:bg-surface-subtle hover:text-ink"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
+          {activeError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-danger-line bg-danger-soft px-3.5 py-2.5 text-xs text-danger"
+            >
+              {activeError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setErrorMessage(null);
+                setStep(1);
+              }}
+              className="rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink"
+            >
+              ← Back
+            </button>
+            <button
+              type="button"
+              disabled={formDisabled}
+              onClick={handleNextFromStep2}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-brand px-4 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              Next →
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* STEP 3: Optional Email & Submit */}
+      {step === 3 && (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-line bg-surface-subtle/50 p-3.5">
+            <label className="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                checked={includeEmail}
+                onChange={(e) => handleToggleIncludeEmail(e.target.checked)}
+                disabled={formDisabled}
+                className="mt-0.5 h-4 w-4 rounded border-line text-accent focus:ring-2 focus:ring-focus"
+              />
+              <span className="min-w-0">
+                <span className="block text-xs font-semibold text-ink">
+                  Include an email address (optional)
+                </span>
+                <span className="mt-0.5 block text-[11px] text-ink-muted">
+                  {includeEmail
+                    ? "We'll only use this if we need more context or want to let you know when it's resolved."
+                    : "Leave unchecked to submit anonymously — your email won't be recorded."}
+                </span>
+              </span>
+            </label>
+
+            {includeEmail && (
+              <div className="mt-2.5">
+                <label htmlFor="feedback-email" className="sr-only">
+                  Contact email
+                </label>
+                <input
+                  id="feedback-email"
+                  type="email"
+                  required={includeEmail}
+                  maxLength={320}
+                  value={contactEmail}
+                  onChange={(e) => setContactEmail(e.target.value)}
+                  disabled={formDisabled}
+                  placeholder="name@ontariotechu.net"
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-xs text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:ring-2 focus:ring-focus focus:outline-none disabled:opacity-50"
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Summary Review */}
+          <div className="space-y-1 rounded-xl border border-line-subtle bg-surface-subtle/30 p-3 text-xs">
+            <div className="flex justify-between gap-2">
+              <span className="text-ink-muted">Type</span>
+              <span className="font-medium text-ink">
+                {type === "bug" ? "Bug Report" : "Feature Suggestion"}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-ink-muted">Area</span>
+              <span className="font-medium text-ink">{pageArea}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-ink-muted">Title</span>
+              <span className="max-w-[260px] truncate font-medium text-ink">
+                {title.trim()}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span className="text-ink-muted">Screenshot</span>
+              <span className="font-medium text-ink">
+                {attachments.length > 0 ? attachments[0].file.name : "None"}
+              </span>
+            </div>
+          </div>
+
+          {activeError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-danger-line bg-danger-soft px-3.5 py-2.5 text-xs text-danger"
+            >
+              {activeError}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between pt-1">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => {
+                setErrorMessage(null);
+                setStep(2);
+              }}
+              className="rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-subtle hover:text-ink disabled:opacity-50"
+            >
+              ← Back
+            </button>
+            <button
+              type="submit"
+              disabled={formDisabled}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-brand px-5 py-2 text-xs font-medium text-brand-fg transition-colors hover:bg-brand-hover focus-visible:ring-2 focus-visible:ring-focus focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {limitReached
+                ? `Limit reached (${effectiveUsed}/${effectiveLimit})`
+                : submitPhase === "uploading"
+                  ? "Uploading screenshot..."
+                  : submitPhase === "submitting"
+                    ? "Submitting..."
+                    : type === "bug"
+                      ? "Submit Bug Report"
+                      : "Submit Feature Suggestion"}
+            </button>
+          </div>
+        </div>
+      )}
     </form>
   );
 }

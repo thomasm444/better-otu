@@ -5,6 +5,10 @@ import { Geist, Geist_Mono, Outfit } from "next/font/google";
 import "./globals.css";
 import { AuthProvider } from "@/components/auth-provider";
 import { CookieBanner } from "@/components/cookie-banner";
+import {
+  FeedbackFooterTrigger,
+  FeedbackProvider,
+} from "@/components/feedback-provider";
 import { SiteNav, SiteNavFallback } from "@/components/site-nav";
 import { SITE_DESCRIPTION, SITE_NAME, SITE_URL } from "@/lib/site";
 
@@ -116,40 +120,40 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       </head>
       <body className="flex min-h-dvh flex-col font-sans">
         <AuthProvider>
-          <Suspense fallback={<SiteNavFallback />}>
-            <SiteNav />
-          </Suspense>
-          <div className="flex min-h-0 flex-1 flex-col pb-[var(--site-footer-height,2.5rem)]">
-            {children}
-          </div>
-          <CookieBanner />
+          <FeedbackProvider>
+            <Suspense fallback={<SiteNavFallback />}>
+              <SiteNav />
+            </Suspense>
+            <div className="flex min-h-0 flex-1 flex-col pb-[var(--site-footer-height,2.5rem)]">
+              {children}
+            </div>
+            <CookieBanner />
+            <footer className="fixed inset-x-0 bottom-0 z-30 flex h-[var(--site-footer-height,2.5rem)] items-center justify-between gap-3 border-t border-line-subtle bg-surface px-3 py-1 text-[10.5px] leading-tight text-ink-muted sm:justify-center sm:gap-4 sm:px-4 sm:text-[11px]">
+              <span className="truncate">
+                Unofficial student project &mdash; not affiliated with Ontario Tech
+                University
+              </span>
+              <nav
+                aria-label="Legal and contact links"
+                className="flex shrink-0 items-center gap-2.5 sm:gap-3"
+              >
+                <Link
+                  href="/privacy-policy"
+                  className="transition-colors hover:text-ink"
+                >
+                  Privacy
+                </Link>
+                <Link href="/terms" className="transition-colors hover:text-ink">
+                  Terms
+                </Link>
+                <FeedbackFooterTrigger />
+                <Link href="/contact" className="transition-colors hover:text-ink">
+                  Contact
+                </Link>
+              </nav>
+            </footer>
+          </FeedbackProvider>
         </AuthProvider>
-        <footer className="fixed inset-x-0 bottom-0 z-30 flex h-[var(--site-footer-height,2.5rem)] items-center justify-between gap-3 border-t border-line-subtle bg-surface px-3 py-1 text-[10.5px] leading-tight text-ink-muted sm:justify-center sm:gap-4 sm:px-4 sm:text-[11px]">
-          <span className="truncate">
-            Unofficial student project &mdash; not affiliated with Ontario Tech
-            University
-          </span>
-          <nav
-            aria-label="Legal and contact links"
-            className="flex shrink-0 items-center gap-2.5 sm:gap-3"
-          >
-            <Link
-              href="/privacy-policy"
-              className="transition-colors hover:text-ink"
-            >
-              Privacy
-            </Link>
-            <Link href="/terms" className="transition-colors hover:text-ink">
-              Terms
-            </Link>
-            <Link href="/feedback" className="transition-colors hover:text-ink">
-              Feedback
-            </Link>
-            <Link href="/contact" className="transition-colors hover:text-ink">
-              Contact
-            </Link>
-          </nav>
-        </footer>
       </body>
     </html>
   );
